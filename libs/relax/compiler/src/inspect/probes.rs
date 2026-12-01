@@ -43,8 +43,8 @@ struct Aggregates {
     emit_window: (u64, u64),
 }
 
-pub(super) struct Probe {
-    pub(super) id: u32,
+pub struct Probe {
+    pub id: u32,
     hook: String,
     /// the slots it is hooked into (empty: removed)
     slots: Mutex<Vec<u32>>,
@@ -353,7 +353,7 @@ fn fields_of(p: &Probe, line: u32, value: &str) -> Option<Vec<(String, String)>>
 // ------------------------------------------------------------------ adding a probe
 
 /// The probe call at the hook (entry: line None) with the hooked fn's own parameters.
-pub(super) fn edit(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, probe_slot: u32, line: Option<(u32, u32)>) -> bool {
+pub fn edit(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, probe_slot: u32, line: Option<(u32, u32)>) -> bool {
     // where: block b before instruction k
     let (b, k) = match line {
         None => (0usize, 0usize),
@@ -380,7 +380,7 @@ pub(super) fn edit(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: 
 
 /// A by-name probe's calls, lowered into the body already (lower.rs ProbePoint): each becomes the
 /// guarded invoke.
-pub(super) fn wrap_calls(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, probe_slot: u32) -> bool {
+pub fn wrap_calls(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, idx: u64, probe_slot: u32) -> bool {
     use relax_backend::rir::{Callee, Inst, Term};
     let mut found = false;
     let mut b = 0;

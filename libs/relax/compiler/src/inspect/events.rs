@@ -123,7 +123,7 @@ fn emit_record(kind: &'static str, key: &str, fields: &str) -> (u64, std::sync::
 
 /// (tests) the newest event, as sent
 #[cfg(test)]
-pub(crate) fn newest() -> Option<std::sync::Arc<str>> {
+pub fn newest() -> Option<std::sync::Arc<str>> {
     EVENTS.lock().unwrap_or_else(|e| e.into_inner()).back().map(|e| e.json.clone())
 }
 
@@ -363,7 +363,7 @@ pub extern "C" fn relax_retry_leave() {
 }
 
 /// The recovery point entered now is a retry boundary's catch (clears the mark).
-pub(crate) fn take_retry_next() -> bool {
+pub fn take_retry_next() -> bool {
     RETRY_NEXT.try_with(|r| r.replace(false)).unwrap_or(false)
 }
 
@@ -378,7 +378,7 @@ thread_local! {
 /// A resume_unwind of this message: where the panic began, when it is the one this thread's
 /// program caught last without parking (it may park now). A rethrow of a panic that parked, or
 /// of an older one, parks no more.
-pub(crate) fn rethrow_of_caught(message: &str) -> Option<String> {
+pub fn rethrow_of_caught(message: &str) -> Option<String> {
     CAUGHT_UNPARKED.try_with(|c| c.borrow_mut().take()).ok().flatten().filter(|(m, _)| m == message).map(|(_, at)| at)
 }
 
@@ -904,7 +904,7 @@ pub fn cmd_resume(req: &Req, out: &mut Out) {
 }
 
 /// A run's end began: what is parked stops waiting for a decision.
-pub(crate) fn run_ends() {
+pub fn run_ends() {
     RESUME.notify_all();
     super::instrument::run_ends();
     super::pstream::run_ends();

@@ -35,33 +35,33 @@ pub fn viewing() -> bool {
 /// static string's pointer (47 bits) | its length << 48; `a`, `b` per kind (a wait's detail
 /// string packed like `label`; an owner service's request site: a `Location` pointer | SITE).
 #[derive(Clone, Copy)]
-pub(super) struct Rec {
+pub struct Rec {
     tk: u64,
     label: u64,
-    pub(super) a: u64,
-    pub(super) b: u64,
+    pub a: u64,
+    pub b: u64,
 }
 
 /// `b` of an owner service begin: a `&'static Location` (the request's call site)
-pub(crate) const SITE: u64 = 1 << 63;
+pub const SITE: u64 = 1 << 63;
 
 impl Rec {
-    pub(super) fn t(&self) -> u64 {
+    pub fn t(&self) -> u64 {
         self.tk & ((1 << 60) - 1)
     }
-    pub(super) fn kind(&self) -> u8 {
+    pub fn kind(&self) -> u8 {
         (self.tk >> 60) as u8
     }
 }
 
-pub(crate) fn pack_str(s: &'static str) -> u64 {
+pub fn pack_str(s: &'static str) -> u64 {
     if s.is_empty() {
         return 0;
     }
     (s.as_ptr() as u64 & ((1 << 47) - 1)) | ((s.len().min(0x7fff) as u64) << 48)
 }
 
-pub(crate) fn unpack_str(w: u64) -> &'static str {
+pub fn unpack_str(w: u64) -> &'static str {
     let (p, n) = (w & ((1 << 47) - 1), ((w >> 48) & 0x7fff) as usize);
     if p == 0 || n == 0 {
         return "";
@@ -75,12 +75,12 @@ pub(crate) fn unpack_str(w: u64) -> &'static str {
 const RING_LEN: [usize; 3] = [1 << 11, 1 << 14, 1 << 18];
 const GROW_NS: u64 = 60_000_000_000;
 /// ring memory at most (a thread past it records nothing; threads that exit give their ring back)
-pub(super) const RINGS_MAX_BYTES: usize = 48 << 20;
+pub const RINGS_MAX_BYTES: usize = 48 << 20;
 /// a span shorter than this with nothing recorded inside it is dropped at its end (most of a
 /// frame's widget draws: the rings keep minutes instead of seconds); 0: keep all
 static ELIDE_NS: AtomicU64 = AtomicU64::new(250_000);
 
-pub(super) struct Ring {
+pub struct Ring {
     recs: Box<[UnsafeCell<Rec>]>,
     /// records written so far (the slot of record n is n % len); stored after the write
     head: AtomicU64,
@@ -93,7 +93,7 @@ pub(super) struct Ring {
     /// when it last wrapped (or was taken): a ring that wraps faster than GROW_NS grows
     wrap_t: AtomicU64,
     /// short spans dropped (ELIDE_NS)
-    pub(super) elided: AtomicU64,
+    pub elided: AtomicU64,
     /// the head when the last run ended: the records before it are not read (their labels may be
     /// that run's, whose memory is gone)
     floor: AtomicU64,
@@ -124,7 +124,7 @@ static RINGS: Mutex<Vec<&'static Ring>> = Mutex::new(Vec::new());
 static FREE: Mutex<Vec<&'static Ring>> = Mutex::new(Vec::new());
 static RING_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// threads that found no ring (the memory cap)
-pub(super) static NO_RING: AtomicU64 = AtomicU64::new(0);
+pub static NO_RING: AtomicU64 = AtomicU64::new(0);
 /// the threads that recorded: (os id, handle, name), for lanes of threads gone
 static NAMES: Mutex<Vec<(u64, u64, String)>> = Mutex::new(Vec::new());
 
@@ -260,33 +260,33 @@ pub fn push(kind: u8, label: &'static str, a: u64, b: u64) {
 }
 
 /// RELAX_FLIGHTREC_ELIDE_US: the short-span threshold (0: keep every span).
-pub(super) fn set_elide_us(us: u64) {
+pub fn set_elide_us(us: u64) {
     ELIDE_NS.store(us * 1000, Relaxed);
 }
 
-pub(super) fn elide_us() -> u64 {
+pub fn elide_us() -> u64 {
     ELIDE_NS.load(Relaxed) / 1000
 }
 
 /// Every ring: (ring, head now).
-pub(super) fn rings() -> Vec<&'static Ring> {
+pub fn rings() -> Vec<&'static Ring> {
     RINGS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Ring memory in use and the rings (flight recorder status).
-pub(super) fn ring_stats() -> (usize, usize) {
+pub fn ring_stats() -> (usize, usize) {
     (RING_BYTES.load(Relaxed), RINGS.lock().unwrap_or_else(|e| e.into_inner()).len())
 }
 
 /// A thread's name as it was when it recorded, by os id or by handle ("" unknown).
-pub(super) fn name_of(os_id: u64, handle: u64) -> String {
+pub fn name_of(os_id: u64, handle: u64) -> String {
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|n| (os_id != 0 && n.0 == os_id) || (handle != 0 && n.1 == handle)).map(|n| n.2.clone()).unwrap_or_default()
 }
 
 /// Reads ring `r`'s records `from..` its head (at most its length back), each with the thread
 /// that wrote it: `f(os_id, handle, rec)`. Returns (the head read up to, records lost: overwritten
 /// before or while they were read).
-pub(super) fn read_ring(r: &Ring, from: u64, f: &mut dyn FnMut(u64, u64, &Rec)) -> (u64, u64) {
+pub fn read_ring(r: &Ring, from: u64, f: &mut dyn FnMut(u64, u64, &Rec)) -> (u64, u64) {
     let len = r.len() as u64;
     let head = r.head.load(Acquire);
     let mut lost = 0;
@@ -414,7 +414,7 @@ pub fn register(endpoint: &makepad_remote::Endpoint) {
     );
 }
 
-pub(super) fn role_of(handle: u64, name: &str) -> u8 {
+pub fn role_of(handle: u64, name: &str) -> u8 {
     if handle != 0 && handle == crate::jit::MAIN_TID.load(Relaxed) {
         return ps::role::MAIN;
     }
@@ -438,7 +438,7 @@ pub(super) fn role_of(handle: u64, name: &str) -> u8 {
 /// per viewer samples every program thread in 250 ms windows (inspect prof) and hands the
 /// expanded stacks (JIT inline levels as frames, tier per frame) to the viewer's thread.
 struct Sampler {
-    queue: std::sync::Arc<Mutex<Vec<(u64, u64, Vec<super::calltree::XFrame>, u64)>>>,
+    queue: std::sync::Arc<Mutex<Vec<(u64, u64, Vec<super::sample::XFrame>, u64)>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ev: u8,
     /// ns of CPU one CPU-time sample stands for
@@ -457,7 +457,7 @@ fn start_sampler(args: &str) -> Option<Sampler> {
     if hz == 0 {
         return None;
     }
-    let ev = super::prof::Ev::parse(&get("ev=").unwrap_or_else(|| "cpu".into())).unwrap_or(super::prof::Ev::Cpu);
+    let ev = super::sample::Ev::parse(&get("ev=").unwrap_or_else(|| "cpu".into())).unwrap_or(super::sample::Ev::Cpu);
     let queue = std::sync::Arc::new(Mutex::new(Vec::new()));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (q, st) = (queue.clone(), stop.clone());
@@ -465,9 +465,9 @@ fn start_sampler(args: &str) -> Option<Sampler> {
     crate::run_threads::spawn("run-inspect-psamp", move || {
             super::heap::exclude_this_thread();
             while !st.load(Relaxed) && !crate::run_threads::ending() {
-                let run = super::prof::collect_ev(0.25, hz, ev, &|_| true, &|| st.load(Relaxed) || crate::run_threads::ending());
+                let run = super::sample::collect_ev(0.25, hz, ev, &|_| true, &|| st.load(Relaxed) || crate::run_threads::ending());
                 let mut partial = Vec::new();
-                let v = super::calltree::expanded_raw(&run, &mut partial);
+                let v = super::sample::expand(&run, &mut partial);
                 let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
                 // a viewer that stopped reading: keep the newest 64k samples
                 if g.len() > 1 << 16 {
@@ -479,16 +479,16 @@ fn start_sampler(args: &str) -> Option<Sampler> {
         })
         .ok()?;
     let ev_code = match ev {
-        super::prof::Ev::Cpu => 0,
-        super::prof::Ev::Cycles => 1,
-        super::prof::Ev::Instructions => 2,
-        super::prof::Ev::BranchMisses => 3,
-        super::prof::Ev::CacheMisses => 4,
+        super::sample::Ev::Cpu => 0,
+        super::sample::Ev::Cycles => 1,
+        super::sample::Ev::Instructions => 2,
+        super::sample::Ev::BranchMisses => 3,
+        super::sample::Ev::CacheMisses => 4,
     };
     Some(Sampler { queue, stop, ev: ev_code, ns_per: 1_000_000_000 / hz.max(1) })
 }
 
-pub(super) fn tier_code(t: &str) -> u8 {
+pub fn tier_code(t: &str) -> u8 {
     match t {
         "native" => ps::tier::NATIVE,
         "baseline" => ps::tier::BASELINE,
@@ -503,7 +503,7 @@ pub(super) fn tier_code(t: &str) -> u8 {
 /// Turns ring records into stream records: one string table, one stream tid per thread (lanes
 /// are threads, found by os id: a reused ring holds several), names interned once per (label,
 /// detail). Shared by the live stream and the flight recorder's dumps.
-pub(super) struct StreamEnc {
+pub struct StreamEnc {
     pub strings: ps::Interner,
     by_key: std::collections::HashMap<(u64, u64, u64), u32>,
     /// (os id, stream tid)
@@ -636,14 +636,14 @@ impl StreamEnc {
 }
 
 /// The HELLO and CLOCK records a stream or recording starts with.
-pub(super) fn hello(body: &mut Vec<u8>) {
+pub fn hello(body: &mut Vec<u8>) {
     let app = super::APP.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let hello = ps::Hello { app, host: String::new(), pid: std::process::id() as u64, build: crate::jit::PROVENANCE.to_string(), device: String::new(), refresh_mhz: 0, flags: 1, start_mono: (ps::mono_ns() as i128 - crate::clock::wall_ns() as i128).max(0) as u64 };
     ps::record(body, ps::kind::HELLO, &hello.payload());
     clock(body);
 }
 
-pub(super) fn clock(body: &mut Vec<u8>) {
+pub fn clock(body: &mut Vec<u8>) {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     ps::record(body, ps::kind::CLOCK, &ps::clock_payload(ps::mono_ns(), now_ms));
 }
@@ -717,7 +717,7 @@ fn serve(ch: &makepad_remote::Channel, args: &str) {
         // CPU stack samples (hz=): per thread one SAMPLES batch; a thread without a lane gets one
         let mut samples: Vec<Vec<u8>> = Vec::new();
         if let Some(sm) = &sampler {
-            let got: Vec<(u64, u64, Vec<super::calltree::XFrame>, u64)> = std::mem::take(&mut *sm.queue.lock().unwrap_or_else(|e| e.into_inner()));
+            let got: Vec<(u64, u64, Vec<super::sample::XFrame>, u64)> = std::mem::take(&mut *sm.queue.lock().unwrap_or_else(|e| e.into_inner()));
             let mut per: Vec<(u32, Vec<ps::SampleRec>)> = Vec::new();
             for (os_id, t, frames, w) in got {
                 let tid = enc.tid(os_id, 0);
@@ -764,7 +764,7 @@ fn serve(ch: &makepad_remote::Channel, args: &str) {
 }
 
 /// A run's end began: nothing reads a label until `reset_statics` cut the run's records.
-pub(crate) fn run_ends() {
+pub fn run_ends() {
     *LABELS.write().unwrap_or_else(|e| e.into_inner()) = false;
 }
 

@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 /// Source lines a slot's own fn spans: (file, first line, last line). Closures and twins are
 /// their parent's / base's fn (a closure's source lies inside its parent fn).
-pub(crate) fn fn_lines(u: &Unit, id: u32) -> Option<(u32, u32, u32)> {
+pub fn fn_lines(u: &Unit, id: u32) -> Option<(u32, u32, u32)> {
     fn_lines_depth(u, id, 0)
 }
 
@@ -32,7 +32,7 @@ fn fn_lines_depth(u: &Unit, id: u32, depth: u32) -> Option<(u32, u32, u32)> {
 }
 
 /// The lines of fn item `d` (None: not a fn with a body in a loaded file).
-pub(crate) fn def_lines(u: &Unit, d: crate::program::DefId) -> Option<(u32, u32, u32)> {
+pub fn def_lines(u: &Unit, d: crate::program::DefId) -> Option<(u32, u32, u32)> {
     let def = u.prog.def(d);
     let file = u.prog.files.get(def.file as usize)?;
     let item = file.ast.item(def.item);
@@ -43,7 +43,7 @@ pub(crate) fn def_lines(u: &Unit, d: crate::program::DefId) -> Option<(u32, u32,
 }
 
 /// (file, line) of a RIR / pc-map position.
-pub(crate) fn pos_line(u: &Unit, p: u64) -> Option<(u32, u32)> {
+pub fn pos_line(u: &Unit, p: u64) -> Option<(u32, u32)> {
     if p == 0 {
         return None;
     }
@@ -53,13 +53,13 @@ pub(crate) fn pos_line(u: &Unit, p: u64) -> Option<(u32, u32)> {
 }
 
 /// Same source file (any loaded version of the path).
-pub(crate) fn same_file(u: &Unit, a: u32, b: u32) -> bool {
+pub fn same_file(u: &Unit, a: u32, b: u32) -> bool {
     a == b || matches!((u.prog.file_paths.get(a as usize), u.prog.file_paths.get(b as usize)), (Some(x), Some(y)) if x == y)
 }
 
 /// A source range code is looked for in: a fn's lines or one line.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Lines {
+pub struct Lines {
     pub file: u32,
     pub lo: u32,
     pub hi: u32,
@@ -72,7 +72,7 @@ impl Lines {
 }
 
 /// Whether a code body's pc map has an instruction in `lines`.
-pub(crate) fn map_holds(u: &Unit, map: &PcMap, lines: &[Lines]) -> bool {
+pub fn map_holds(u: &Unit, map: &PcMap, lines: &[Lines]) -> bool {
     let mut hit = false;
     map.each(|o, p| {
         // (the variable table's entries hold no positions)
@@ -86,7 +86,7 @@ pub(crate) fn map_holds(u: &Unit, map: &PcMap, lines: &[Lines]) -> bool {
 }
 
 /// One code body of a slot.
-pub(crate) struct Body<'a> {
+pub struct Body<'a> {
     pub start: u64,
     pub len: u32,
     pub map: &'a PcMap,
@@ -97,7 +97,7 @@ pub(crate) struct Body<'a> {
 }
 
 /// Every code body of slot `id`: its code now first, then the replaced and retired ones.
-pub(crate) fn bodies(u: &Unit, id: u32) -> Vec<Body<'_>> {
+pub fn bodies(u: &Unit, id: u32) -> Vec<Body<'_>> {
     let f = &u.fns[id as usize];
     let mut v = Vec::new();
     if f.compiled && f.code_len > 0 {
@@ -117,17 +117,17 @@ pub(crate) fn bodies(u: &Unit, id: u32) -> Vec<Body<'_>> {
 }
 
 /// The kind of the code body at `start` (the code tables: a leaf lock).
-pub(crate) fn kind_at(u: &Unit, start: u64) -> CodeKind {
+pub fn kind_at(u: &Unit, start: u64) -> CodeKind {
     u.code.read().unwrap_or_else(|e| e.into_inner()).kind_of(start)
 }
 
 /// A short label of a code version: "O3 warm-cache", "O1 fresh", "instrumented inspect".
-pub(crate) fn label(k: CodeKind) -> String {
+pub fn label(k: CodeKind) -> String {
     format!("{} {}", k.tier_name(), k.origin_name())
 }
 
 /// One code body as a JSON object: slot, fn, tier, origin, address range, state, patch generation.
-pub(crate) fn body_json(u: &Unit, id: u32, start: u64, len: u32, state: &str, gen: u32) -> String {
+pub fn body_json(u: &Unit, id: u32, start: u64, len: u32, state: &str, gen: u32) -> String {
     let k = kind_at(u, start);
     let f = &u.fns[id as usize];
     let mut s = format!(
@@ -151,7 +151,7 @@ pub(crate) fn body_json(u: &Unit, id: u32, start: u64, len: u32, state: &str, ge
 }
 
 /// The installed code of slot `id` as JSON (`body_json` of its code now; "none" when it has none).
-pub(crate) fn installed_json(u: &Unit, id: u32) -> String {
+pub fn installed_json(u: &Unit, id: u32) -> String {
     let f = &u.fns[id as usize];
     if f.borrowed && !f.compiled {
         // SPEC-V: it runs its twin's code until its own build (background) is installed
@@ -165,14 +165,14 @@ pub(crate) fn installed_json(u: &Unit, id: u32) -> String {
 }
 
 /// Slot `id`'s installed code before a change: its JSON and kind.
-pub(crate) fn snapshot(u: &Unit, id: u32) -> (String, Option<CodeKind>) {
+pub fn snapshot(u: &Unit, id: u32) -> (String, Option<CodeKind>) {
     let f = &u.fns[id as usize];
     (installed_json(u, id), (f.compiled && f.code_len > 0).then(|| kind_at(u, f.code)))
 }
 
 /// The fields of an answer row about a slot inspect rebuilt: the code it replaced, the code now,
 /// and what that means for the diagnosis.
-pub(crate) fn patched_row(u: &Unit, id: u32, before: &(String, Option<CodeKind>), r: &Result<bool, String>) -> String {
+pub fn patched_row(u: &Unit, id: u32, before: &(String, Option<CodeKind>), r: &Result<bool, String>) -> String {
     use crate::jit::tier;
     let now = installed_json(u, id);
     let mut s = format!("\"replaced\":{},\"now\":{}", before.0, now);
@@ -198,7 +198,7 @@ pub(crate) fn patched_row(u: &Unit, id: u32, before: &(String, Option<CodeKind>)
 }
 
 /// The lines a target covers: a fn's (None) or one line of its file.
-pub(crate) fn target_lines(u: &Unit, targets: &[(u32, Option<u32>)]) -> Vec<Lines> {
+pub fn target_lines(u: &Unit, targets: &[(u32, Option<u32>)]) -> Vec<Lines> {
     let mut v: Vec<Lines> = Vec::new();
     for &(id, line) in targets {
         if let Some((file, lo, hi)) = fn_lines(u, id) {
@@ -218,7 +218,7 @@ pub(crate) fn target_lines(u: &Unit, targets: &[(u32, Option<u32>)]) -> Vec<Line
 /// for `owner`: without inlining (probes, counters, breakpoints: they then call the instrumented
 /// code) or, `pin`, at O1 (the pinned fn runs at O1 in them too). Later installs with a copy are
 /// watched (patches::code_installed). On the owner. Returns one answer row per inliner.
-pub(crate) unsafe fn cover_inliners(up: *mut Unit, owner: super::patches::Owner, targets: &[(u32, Option<u32>)], pin: bool) -> Vec<String> {
+pub unsafe fn cover_inliners(up: *mut Unit, owner: super::patches::Owner, targets: &[(u32, Option<u32>)], pin: bool) -> Vec<String> {
     let u = &*up;
     let ids: Vec<u32> = targets.iter().map(|t| t.0).collect();
     let lines = target_lines(u, targets);
@@ -264,7 +264,7 @@ pub(crate) unsafe fn cover_inliners(up: *mut Unit, owner: super::patches::Owner,
 
 /// What a JIT pc is in: its slot's code version and, when its source position lies outside the
 /// slot's own fn, the fn whose inlined copy it is.
-pub(crate) struct PcCode {
+pub struct PcCode {
     pub slot: u32,
     pub start: u64,
     pub len: u32,
@@ -281,7 +281,7 @@ pub(crate) struct PcCode {
 }
 
 /// The fn an inlined copy comes from.
-pub(crate) struct Inlined {
+pub struct Inlined {
     /// its slot, when the code's inlined slots name it
     pub slot: Option<u32>,
     pub name: String,
@@ -295,7 +295,7 @@ pub(crate) struct Inlined {
 
 /// Finds which fn an inlined position belongs to: the slots the code inlined (O3 bodies record
 /// them; O1 code its slot's body_deps), else any fn item of the file spanning the line.
-pub(crate) struct Resolver {
+pub struct Resolver {
     by_file: std::collections::HashMap<u32, Vec<(u32, u32, crate::program::DefId)>>,
     /// a file's fn items by byte span (lo, hi, def)
     by_file_bytes: std::collections::HashMap<u32, Vec<(u32, u32, crate::program::DefId)>>,
@@ -530,7 +530,7 @@ impl Resolver {
 }
 
 /// What JIT pc `pc` is in (on the owner or with the unit otherwise stable: reads slots).
-pub(crate) fn describe_pc(u: &Unit, r: &mut Resolver, pc: u64) -> Option<PcCode> {
+pub fn describe_pc(u: &Unit, r: &mut Resolver, pc: u64) -> Option<PcCode> {
     let (start, len, id, kind, part) = {
         let t = u.code.read().unwrap_or_else(|e| e.into_inner());
         let (start, len, id) = t.entry_at(pc)?;
@@ -554,7 +554,7 @@ pub(crate) fn describe_pc(u: &Unit, r: &mut Resolver, pc: u64) -> Option<PcCode>
 }
 
 /// Whether pc `pc` of slot `id`'s code body at `start` lies in a split body's patched path.
-pub(crate) fn in_patched_path(u: &Unit, id: u32, start: u64, pc: u64) -> bool {
+pub fn in_patched_path(u: &Unit, id: u32, start: u64, pc: u64) -> bool {
     {
         let t = u.code.read().unwrap_or_else(|e| e.into_inner());
         if !t.entry_at(pc).is_some_and(|(s, _, slot)| s == start && slot == id) { return false; }
@@ -564,7 +564,7 @@ pub(crate) fn in_patched_path(u: &Unit, id: u32, start: u64, pc: u64) -> bool {
 }
 
 /// The frame fields of a described pc: (fn name, file:line:col, module label, code JSON).
-pub(crate) fn frame_fields(u: &Unit, c: &PcCode) -> (String, String, String, String) {
+pub fn frame_fields(u: &Unit, c: &PcCode) -> (String, String, String, String) {
     let slot_name = super::display_name(u, c.slot, 0);
     let mut module = format!("jit/{}", label(c.kind));
     if c.state != "installed" {
@@ -625,7 +625,7 @@ pub(crate) fn frame_fields(u: &Unit, c: &PcCode) -> (String, String, String, Str
 }
 
 /// Without the owner (it is busy): the code tables still name the version.
-pub(crate) fn frame_fields_no_owner(u: &Unit, pc: u64) -> Option<(String, String, String, String)> {
+pub fn frame_fields_no_owner(u: &Unit, pc: u64) -> Option<(String, String, String, String)> {
     let t = u.code.try_read().ok()?;
     let (start, len, id) = t.entry_at(pc)?;
     let k = t.kind_of(start);
@@ -638,7 +638,7 @@ pub(crate) fn frame_fields_no_owner(u: &Unit, pc: u64) -> Option<(String, String
 }
 
 /// A report uses the slot's stored diagnostic name; resolving its display name needs the owner.
-pub(super) fn report_name(u: &Unit, pc: u64) -> Option<String> {
+pub fn report_name(u: &Unit, pc: u64) -> Option<String> {
     let t = u.code.try_read().ok()?;
     let Some((start, _, id)) = t.entry_at(pc) else {
         return t.glue_at(pc).map(|(_, name)| name.to_string());
@@ -650,7 +650,7 @@ pub(super) fn report_name(u: &Unit, pc: u64) -> Option<String> {
 /// JIT code that is no fn body: a shared runtime entry, a slot's thunk, its lazy stub, or a veneer
 /// (a branch to a host function or a far target): (name, module label). A profile sample on one
 /// is the cost of reaching the callee (a fetch of a thunk line that is not in the i-cache).
-pub(crate) fn glue_name(u: &Unit, pc: u64) -> Option<(String, &'static str)> {
+pub fn glue_name(u: &Unit, pc: u64) -> Option<(String, &'static str)> {
     if let Some((_, name)) = u.code.read().unwrap_or_else(|e| e.into_inner()).glue_at(pc) {
         return Some((name.to_string(), "jit/glue"));
     }
@@ -695,7 +695,7 @@ pub(crate) fn glue_name(u: &Unit, pc: u64) -> Option<(String, &'static str)> {
 
 /// Slots (other than `skip`) whose code holds an instruction of `lines` (their installed code;
 /// also an older body a thread may still run, when `all` is set): (slot, body start, state).
-pub(crate) fn holders(u: &Unit, lines: &[Lines], skip: &[u32], all: bool) -> Vec<(u32, u64, &'static str)> {
+pub fn holders(u: &Unit, lines: &[Lines], skip: &[u32], all: bool) -> Vec<(u32, u64, &'static str)> {
     let mut out = Vec::new();
     if lines.is_empty() {
         return out;
@@ -724,7 +724,7 @@ pub(crate) fn holders(u: &Unit, lines: &[Lines], skip: &[u32], all: bool) -> Vec
 
 /// The slots that are the target fn itself for `lines` of a fn query: the target slots and their
 /// twins and closures (whose source is inside the fn).
-pub(crate) fn own_slot(u: &Unit, id: u32, targets: &[u32]) -> bool {
+pub fn own_slot(u: &Unit, id: u32, targets: &[u32]) -> bool {
     let mut s = id;
     for _ in 0..8 {
         if targets.contains(&s) {
@@ -930,12 +930,12 @@ static NEXT_PIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 
 
 /// The pin a slot is under: "o1 (pin<n>)" / "o3 (pin<n>)".
-pub(crate) fn pin_of(id: u32) -> Option<String> {
+pub fn pin_of(id: u32) -> Option<String> {
     PINS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.3.contains(&id)).map(|p| format!("{} (pin{}: tier {} {})", p.2, p.0, p.1, p.2))
 }
 
 /// The live pins as owners (`probes` lists their slots).
-pub(crate) fn pin_owners() -> Vec<(super::patches::Owner, String)> {
+pub fn pin_owners() -> Vec<(super::patches::Owner, String)> {
     PINS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| p.2 == "o1").map(|p| (super::patches::Owner::Pin(p.0), format!("tier {} o1", p.1))).collect()
 }
 
@@ -1126,7 +1126,7 @@ pub fn cmd_tier(req: &Req, out: &mut Out) {
 /// `probes`: per probe / group / pin, the code versions it is on -- every slot it rebuilt (the fn
 /// itself, inliners rebuilt to call it, pinned inliners), the code there now and the code it
 /// replaced. Asks the owner briefly (2 s); None when it is busy.
-pub(crate) fn owner_rows(owners: Vec<(super::patches::Owner, String)>) -> Option<Vec<String>> {
+pub fn owner_rows(owners: Vec<(super::patches::Owner, String)>) -> Option<Vec<String>> {
     if owners.is_empty() {
         return Some(Vec::new());
     }
@@ -1236,7 +1236,7 @@ fn slot_def(u: &Unit, id: u32) -> Option<crate::program::DefId> {
 
 /// What `cache verify` found in the code of a set of slots.
 #[derive(Default)]
-pub(crate) struct CopyCheck {
+pub struct CopyCheck {
     /// slots with installed code
     pub checked: u64,
     /// inlined copies their line tables name (one per inlined fn per slot)
@@ -1264,7 +1264,7 @@ pub(crate) struct CopyCheck {
 
 /// The inlined copies in the installed code of `targets` that no edit of the inlined fn
 /// rebuilds (see cmd_cache_verify), the first `n` of them listed. On the owner.
-pub(crate) fn check_copies(u: &Unit, targets: &[u32], n: usize) -> CopyCheck {
+pub fn check_copies(u: &Unit, targets: &[u32], n: usize) -> CopyCheck {
     let mut by_def: std::collections::HashMap<crate::program::DefId, Vec<u32>> = Default::default();
     // the reload's host walk the other way round: per slot, the slots an edit of which builds
     // it again -- those whose `inlined_into` names it, and the base of a twin (reload: a

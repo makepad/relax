@@ -12,79 +12,12 @@
 //! they wait for).
 
 use super::{frame_json, json_str, now_ms, short, Out, Req};
-
-pub struct Sample {
-    pub os_id: u64,
-    pub frames: Vec<u64>,
-    /// events this sample stands for (hardware events: the period the kernel sampled at; CPU
-    /// time: 1)
-    pub weight: u64,
-    /// when it was taken (clock::wall_ns; Linux: when its ring was drained, within 10 ms)
-    pub t: u64,
-    /// the thread was on a CPU (false only for `wall=1` samples of a waiting thread)
-    pub on_cpu: bool,
-}
+pub use relax_compiler::inspect::sample::{Ev, Run};
+#[cfg(not(windows))]
+use relax_compiler::inspect::sample::Sample;
 
 /// The activity bucket of a `wall=1` sample of a waiting thread (the native sampler's too).
 const OFF_CPU: &str = "off CPU (waiting)";
-
-/// What a sample counts. CPU time works everywhere; the hardware events need Linux perf_event
-/// (macOS gives an unprivileged process no per-thread hardware sampling).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Ev {
-    Cpu,
-    Cycles,
-    Instructions,
-    BranchMisses,
-    CacheMisses,
-}
-
-impl Ev {
-    pub fn parse(s: &str) -> Result<Ev, String> {
-        Ok(match s {
-            "cpu" | "time" | "task-clock" => Ev::Cpu,
-            "cycles" => Ev::Cycles,
-            "instructions" | "ins" => Ev::Instructions,
-            "branch-misses" | "branches" => Ev::BranchMisses,
-            "cache-misses" | "cache" => Ev::CacheMisses,
-            _ => return Err(format!("ev={}: cpu | cycles | instructions | branch-misses | cache-misses", s)),
-        })
-    }
-    /// The sampling period of a hardware event for about `hz` samples per second of a busy
-    /// thread (~4 G cycles or instructions a second; misses far fewer). Linux only (perf_event).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn period(self, hz: u64) -> u64 {
-        let per_s: u64 = match self {
-            Ev::Cpu => 1_000_000_000,
-            Ev::Cycles | Ev::Instructions => 4_000_000_000,
-            Ev::BranchMisses => 40_000_000,
-            Ev::CacheMisses => 4_000_000,
-        };
-        (per_s / hz.max(1)).max(1)
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Ev::Cpu => "CPU time",
-            Ev::Cycles => "cycles",
-            Ev::Instructions => "instructions",
-            Ev::BranchMisses => "branch misses",
-            Ev::CacheMisses => "cache misses",
-        }
-    }
-}
-
-pub struct Run {
-    pub samples: Vec<Sample>,
-    pub threads: Vec<super::threads::Thread>,
-    pub secs: f64,
-    pub hz: u64,
-    pub lost: u64,
-    /// why sampling stopped early or skipped rounds (client gone, capture lock busy)
-    pub notes: Vec<String>,
-    /// what the samples count (a hardware event falls back to CPU time where it cannot be opened)
-    pub ev: Ev,
-}
 
 /// Collects samples for `secs` at `hz` per thread of CPU time, from the threads `want` picks
 /// (never inspect's own: the caller would suspend itself). Stops early once `cancel` says the

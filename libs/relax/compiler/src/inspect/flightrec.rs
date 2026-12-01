@@ -86,7 +86,7 @@ pub fn init() {
 /// A ring of `T` slots any thread writes without a lock: a writer takes a sequence number, marks
 /// its slot busy, writes, and stores the number + 1 (a seqlock); a reader keeps a slot only when
 /// that number is the same before and after its copy. Overwritten when full.
-pub(super) struct Slots<T: Copy> {
+pub struct Slots<T: Copy> {
     head: AtomicU64,
     seq: Box<[AtomicU64]>,
     data: Box<[UnsafeCell<std::mem::MaybeUninit<T>>]>,
@@ -95,12 +95,12 @@ pub(super) struct Slots<T: Copy> {
 unsafe impl<T: Copy + Send> Sync for Slots<T> {}
 
 impl<T: Copy> Slots<T> {
-    pub(super) fn new(n: usize) -> Slots<T> {
+    pub fn new(n: usize) -> Slots<T> {
         assert!(n.is_power_of_two());
         Slots { head: AtomicU64::new(0), seq: (0..n).map(|_| AtomicU64::new(0)).collect(), data: (0..n).map(|_| UnsafeCell::new(std::mem::MaybeUninit::uninit())).collect() }
     }
 
-    pub(super) fn push(&self, v: T) {
+    pub fn push(&self, v: T) {
         let n = self.head.fetch_add(1, Relaxed);
         let i = n as usize & (self.seq.len() - 1);
         self.seq[i].store(0, Relaxed);
@@ -111,7 +111,7 @@ impl<T: Copy> Slots<T> {
 
     /// Entries `from..` (at most a ring back): `f(n, entry)`. Returns the cursor to read from next
     /// time and the entries lost (overwritten before or while they were read).
-    pub(super) fn read(&self, from: u64, f: &mut dyn FnMut(u64, T)) -> (u64, u64) {
+    pub fn read(&self, from: u64, f: &mut dyn FnMut(u64, T)) -> (u64, u64) {
         let len = self.seq.len() as u64;
         let head = self.head.load(Acquire);
         let mut lost = 0;
@@ -307,7 +307,7 @@ fn push_ev(ring: &Slots<Ev>, cat: &str, text: &str, a: u64, b: u64) {
 /// The recorded events of category `cat` (a test's check of what a path recorded: progsig_tests,
 /// built where that module is).
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
-pub(crate) fn count_events(cat: &str) -> usize {
+pub fn count_events(cat: &str) -> usize {
     let mut n = 0;
     events().read(0, &mut |_, e: Ev| n += (&e.cat[..e.cat_len as usize] == cat.as_bytes()) as usize);
     n
@@ -381,7 +381,7 @@ static IDLE_PARK: AtomicBool = AtomicBool::new(false);
 /// The UI thread got busy (a root phase, a JIT wait): an idle-parked recorder watches for stalls
 /// again. One relaxed load when it is not parked.
 #[inline]
-pub(crate) fn ui_busy() {
+pub fn ui_busy() {
     if IDLE_PARK.load(Relaxed) && IDLE_PARK.swap(false, Relaxed) {
         if let Some(t) = THREAD.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             t.unpark();
@@ -590,7 +590,7 @@ fn watch() {
         if stalled() {
             let t0 = std::time::Instant::now();
             while stalled() && t0.elapsed().as_secs() < 30 && !crate::run_threads::ending() {
-                let run = super::prof::collect(0.1, 200, &is_ui_or_owner, &|| !stalled() || crate::run_threads::ending());
+                let run = super::sample::collect_ev(0.1, 200, super::sample::Ev::Cpu, &is_ui_or_owner, &|| !stalled() || crate::run_threads::ending());
                 let mut log = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
                 for s in run.samples {
                     log.push(RawSample { os_id: s.os_id, t: s.t, pcs: s.frames, w: s.weight });
@@ -603,7 +603,7 @@ fn watch() {
 // ------------------------------------------------------------------ recordings
 
 /// Per-reader positions in the rings (a live viewer keeps one; a recording starts from 0).
-pub(super) struct Cursors {
+pub struct Cursors {
     ev: u64,
     app_ev: u64,
     input: u64,
@@ -645,7 +645,7 @@ impl Cursors {
 
 /// The recorder's records from `cur` on (and at or after `min_t`, the rings' clock): FRAME,
 /// JIT, EVENT, INPUT, SAMPLES, COUNTERS and DROP records appended to `body`.
-pub(super) fn encode(cur: &mut Cursors, enc: &mut super::pstream::StreamEnc, min_t: u64, body: &mut Vec<u8>) {
+pub fn encode(cur: &mut Cursors, enc: &mut super::pstream::StreamEnc, min_t: u64, body: &mut Vec<u8>) {
     if !on() {
         return;
     }
@@ -767,18 +767,18 @@ pub(super) fn encode(cur: &mut Cursors, enc: &mut super::pstream::StreamEnc, min
     };
     let mut samples = Vec::new();
     if !raw.is_empty() {
-        let run = super::prof::Run {
-            samples: raw.into_iter().map(|s| super::prof::Sample { os_id: s.os_id, frames: s.pcs, weight: s.w, t: s.t, on_cpu: true }).collect(),
+        let run = super::sample::Run {
+            samples: raw.into_iter().map(|s| super::sample::Sample { os_id: s.os_id, frames: s.pcs, weight: s.w, t: s.t, on_cpu: true }).collect(),
             threads: Vec::new(),
             secs: 0.0,
             hz: 200,
             lost: 0,
             notes: Vec::new(),
-            ev: super::prof::Ev::Cpu,
+            ev: super::sample::Ev::Cpu,
         };
         let mut partial = Vec::new();
         let mut per: Vec<(u32, Vec<ps::SampleRec>)> = Vec::new();
-        for (os_id, t, fr, w) in super::calltree::expanded_raw(&run, &mut partial) {
+        for (os_id, t, fr, w) in super::sample::expand(&run, &mut partial) {
             let tid = enc.tid(os_id, 0);
             let rec = ps::SampleRec { t: enc.map(t), weight: w * 5_000_000, frames: fr.iter().map(|f| (enc.strings.id(&f.name), super::pstream::tier_code(&f.tier))).collect() };
             match per.iter_mut().find(|x| x.0 == tid) {

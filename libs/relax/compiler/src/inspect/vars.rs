@@ -17,7 +17,7 @@ use relax_backend::rir::{pos_ctx, POS_CTX_LOST};
 
 /// A stopped thread's JIT frames: (lookup pc, frame pointer), innermost first, and the
 /// callee-saved register block at the innermost one (jit.rs REG_WORDS layout; None: not known).
-pub(crate) struct Stop {
+pub struct Stop {
     pub frames: Vec<(u64, u64)>,
     pub regs: Vec<Option<u64>>,
     /// the innermost frame is stopped at a call (its pc is a return address minus one)
@@ -124,7 +124,7 @@ impl Stop {
 }
 
 /// A local's value as found at the stop.
-pub(crate) enum Got {
+pub enum Got {
     /// its bytes (the type's size)
     Bytes(Vec<u8>, String),
     /// why it has none
@@ -132,7 +132,7 @@ pub(crate) enum Got {
 }
 
 /// One local of one inline level of a frame.
-pub(crate) struct Local {
+pub struct Local {
     pub name: String,
     pub ty: String,
     pub t: Option<crate::types::TyId>,
@@ -140,7 +140,7 @@ pub(crate) struct Local {
 }
 
 /// One inline level of a frame: its fn, where it is, its locals.
-pub(crate) struct Level {
+pub struct Level {
     pub level: usize,
     pub name: String,
     pub at: String,
@@ -255,7 +255,7 @@ fn instance_of(u: &Unit, id: u32, start: u64, d: crate::program::DefId) -> Resul
 /// Every inline level of every frame of `stop` (`only`: that frame), innermost first, with each
 /// local's bytes as the variable table places them. On the owner (reads the code tables, the
 /// checked bodies and the stopped thread's stack).
-pub(crate) fn levels(u: &Unit, stop: &Stop, only: Option<usize>) -> Vec<(usize, Vec<Level>)> {
+pub fn levels(u: &Unit, stop: &Stop, only: Option<usize>) -> Vec<(usize, Vec<Level>)> {
     let regs = stop.frame_regs(u);
     let mut res = super::codever::Resolver::new();
     let mut out = Vec::new();
@@ -416,7 +416,7 @@ fn read_var(u: &Unit, t: crate::types::TyId, vi: u32, v: &dbgloc::Var, site: Opt
 }
 
 /// Debug formatting: `std::relax::probe::__eval::<T>` (T: Debug) entries, compiled on the owner.
-pub(crate) fn debug_entry(u: &Unit, t: crate::types::TyId) -> Option<u64> {
+pub fn debug_entry(u: &Unit, t: crate::types::TyId) -> Option<u64> {
     let fmt = def_in(u, "core", &["fmt", "Debug", "fmt"])?;
     let env = crate::tcx::TypingEnv::fully_monomorphized(&u.prog);
     u.tcx.resolve_instance_raw(&u.prog, env, fmt, &[t]).ok()?;
@@ -427,7 +427,7 @@ pub(crate) fn debug_entry(u: &Unit, t: crate::types::TyId) -> Option<u64> {
 
 /// The JSON of one local: name, type, then its value (`{:#?}` of a copy, or its bytes) or why
 /// there is none.
-pub(crate) fn local_json(l: &Local, shown: Option<&Result<String, String>>) -> String {
+pub fn local_json(l: &Local, shown: Option<&Result<String, String>>) -> String {
     let head = format!("{{\"name\":{},\"type\":{}", json_str(&l.name), json_str(&short(&l.ty, 160)));
     match &l.got {
         Got::No(why) => format!("{},\"value\":null,\"why\":{}}}", head, json_str(why)),

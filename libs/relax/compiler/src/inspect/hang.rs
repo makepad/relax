@@ -130,7 +130,7 @@ fn on_jit(kind: Kind) -> bool {
 /// app token on the JIT's own threads so far (`waits::jit_token_waits`), and the program's threads
 /// asleep on the JIT now, by what they wait for, with the oldest wait. Asleep on the JIT is the one
 /// way the pools meet; a token wait on a JIT thread is a wait the other way, and with it a cycle.
-pub(crate) fn boundary_line(token_waits: u64, waits: &[Wait], now_ns: u64) -> String {
+pub fn boundary_line(token_waits: u64, waits: &[Wait], now_ns: u64) -> String {
     let asleep: Vec<&Wait> = waits.iter().filter(|w| !w.jit && on_jit(w.kind)).collect();
     let mut line = format!("token waits on JIT threads: {token_waits}   program threads asleep on the JIT: {}", asleep.len());
     if !asleep.is_empty() {
@@ -145,7 +145,7 @@ pub(crate) fn boundary_line(token_waits: u64, waits: &[Wait], now_ns: u64) -> St
 }
 
 /// The JIT's own threads asleep on other JIT work now: its suspended jobs, and the owner's pump.
-pub(crate) fn jit_asleep(waits: &[Wait]) -> usize {
+pub fn jit_asleep(waits: &[Wait]) -> usize {
     waits.iter().filter(|w| w.jit && on_jit(w.kind)).count()
 }
 

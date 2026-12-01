@@ -9,19 +9,8 @@
 //! the expanded stacks as folded text (thread;outer;...;inner count) for flame graphs.
 
 use super::{json_str, now_ms, short, Out, Req};
+pub(crate) use relax_compiler::inspect::sample::XFrame;
 use std::collections::HashMap;
-
-/// One frame of an expanded stack.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct XFrame {
-    pub name: String,
-    /// "O3", "O1", "baseline", ... for JIT code; "inl" for an inlined level; "native" for host code
-    pub tier: String,
-    /// file:line of the pc in this frame (JIT frames)
-    pub at: String,
-    /// JIT frames: the slot's build version now (installs so far, `versions <fn>`); 0 otherwise
-    pub gen: u32,
-}
 
 /// Expanded frames of each pc (innermost first, as stacks are): JIT pcs by the code tables on the
 /// owner (inline stack from the pc map), host pcs by the symbol tables. `pcs`: (pc, is_leaf).

@@ -46,16 +46,16 @@ mod imp {
     }
 
     /// Leaf-pc sampling of thread `tid` (another process's): ip + period only.
-    fn open(tid: i32, ev: crate::inspect::prof::Ev, hz: u64) -> Option<Ring> {
+    fn open(tid: i32, ev: crate::prof::Ev, hz: u64) -> Option<Ring> {
         let mut attr = [0u8; 128];
         let put = |a: &mut [u8; 128], off: usize, v: &[u8]| a[off..off + v.len()].copy_from_slice(v);
         let flags = (1u64 << 5) | (1u64 << 6); // exclude_kernel | exclude_hv
         let (ty, config) = match ev {
-            crate::inspect::prof::Ev::Cpu => (1u32, 1u64),
-            crate::inspect::prof::Ev::Cycles => (0, 0),
-            crate::inspect::prof::Ev::Instructions => (0, 1),
-            crate::inspect::prof::Ev::CacheMisses => (0, 3),
-            crate::inspect::prof::Ev::BranchMisses => (0, 5),
+            crate::prof::Ev::Cpu => (1u32, 1u64),
+            crate::prof::Ev::Cycles => (0, 0),
+            crate::prof::Ev::Instructions => (0, 1),
+            crate::prof::Ev::CacheMisses => (0, 3),
+            crate::prof::Ev::BranchMisses => (0, 5),
         };
         // a fixed period, the same as this process's own sampling (prof::Ev::period)
         put(&mut attr, 16, &ev.period(hz).to_ne_bytes());
@@ -161,11 +161,11 @@ mod imp {
         let warm = req.num("warm_ms", 3000).min(120_000);
         let hz = req.num("hz", 1000).clamp(50, 4000);
         let n = req.num("n", 20) as usize;
-        let ev = match crate::inspect::prof::Ev::parse(req.get("ev").unwrap_or("instructions")) {
+        let ev = match crate::prof::Ev::parse(req.get("ev").unwrap_or("instructions")) {
             Ok(e) => e,
             Err(e) => return out.err(&e),
         };
-        let native = match req.get("native").map(|s| s.to_string()).map(Ok).unwrap_or_else(|| crate::inspect::asm::native_for(req)) {
+        let native = match req.get("native").map(|s| s.to_string()).map(Ok).unwrap_or_else(|| crate::asm::native_for(req)) {
             Ok(p) => p,
             Err(e) => return out.err(&e),
         };
@@ -242,7 +242,7 @@ mod imp {
             let _ = child.wait();
             return out.err("cannot start the sampling thread");
         }
-        let run = crate::inspect::prof::collect_ev(secs, hz, ev, &|t| !t.name.starts_with("run-"), &*gone);
+        let run = crate::prof::collect_ev(secs, hz, ev, &|t| !t.name.starts_with("run-"), &*gone);
         let nat = rx.recv_timeout(std::time::Duration::from_secs_f64(secs + 10.0)).unwrap_or_default();
         let map = Map::of(pid, &native);
         let _ = child.kill();
@@ -253,17 +253,17 @@ mod imp {
         if run.ev != ev {
             return out.err(&format!("this process could not be sampled for {} ({} instead) while the native build was: the two sides are in different units", ev.name(), run.ev.name()));
         }
-        let cpu = ev == crate::inspect::prof::Ev::Cpu;
+        let cpu = ev == crate::prof::Ev::Cpu;
         // native: per fn
         let mut nat_fn: HashMap<String, u64> = HashMap::new();
         let mut nat_total = 0u64;
         let mut unnamed = 0u64;
-        let named = crate::inspect::asm::with_native_bin(&native, |nb| {
+        let named = crate::asm::with_native_bin(&native, |nb| {
             for &(pc, w) in &nat {
                 let w = if cpu { 1 } else { w };
                 nat_total += w;
                 match map.vaddr(pc).and_then(|va| nb.fn_at(va)) {
-                    Some(f) => *nat_fn.entry(crate::inspect::asm_plain(&f.name)).or_default() += w,
+                    Some(f) => *nat_fn.entry(crate::asm_plain(&f.name)).or_default() += w,
                     None => unnamed += w,
                 }
             }
@@ -281,7 +281,7 @@ mod imp {
             let w = s.weight.max(1);
             jit_total += w;
             if let Some(f) = f.first() {
-                let e = jit_fn.entry(crate::inspect::asm_plain(&f.name)).or_insert((0, f.module.clone()));
+                let e = jit_fn.entry(crate::asm_plain(&f.name)).or_insert((0, f.module.clone()));
                 e.0 += w;
             }
         }
@@ -314,7 +314,7 @@ mod imp {
             .collect();
         rows.sort_by(|a, b| b.0.abs().partial_cmp(&a.0.abs()).unwrap_or(std::cmp::Ordering::Equal));
         let unit = match ev {
-            crate::inspect::prof::Ev::Cpu => "CPU samples",
+            crate::prof::Ev::Cpu => "CPU samples",
             e => e.name(),
         };
         out.line(&format!(
@@ -387,7 +387,7 @@ mod stacks {
         };
         let n = n.split(" (inlined").next().unwrap_or(&n).to_string();
         let n = n.trim_end_matches(" [unverified]").to_string();
-        let p = crate::inspect::asm_plain(&n);
+        let p = crate::asm_plain(&n);
         let p = p.replace("::{closure}::{closure}", "::{closure}");
         let segs: Vec<&str> = p.split("::").filter(|x| !x.is_empty()).collect();
         let k = segs.len().saturating_sub(if segs.last() == Some(&"{closure}") { 3 } else { 2 });
@@ -396,8 +396,8 @@ mod stacks {
 
     /// This process's samples as expanded stacks, outermost first: (name, code) where code is the
     /// tier and build version of JIT code (`O3 v2`), `inl` for an inlined level, else the frame kind.
-    fn jit_frames(run: &crate::inspect::prof::Run, partial: &mut Vec<String>) -> Vec<(Vec<(String, String)>, u64)> {
-        crate::inspect::calltree::expanded_raw(run, partial).into_iter().map(|(_, _, f, w)| (f.into_iter().map(|x| {
+    fn jit_frames(run: &crate::prof::Run, partial: &mut Vec<String>) -> Vec<(Vec<(String, String)>, u64)> {
+        crate::calltree::expanded_raw(run, partial).into_iter().map(|(_, _, f, w)| (f.into_iter().map(|x| {
             let jit = !matches!(x.tier.as_str(), "inl" | "native" | "glue" | "jit" | "?");
             let code = if jit { format!("{} v{}", x.tier, x.gen) } else { x.tier };
             (x.name, code)
@@ -407,7 +407,7 @@ mod stacks {
     /// The JIT-vs-native tables of `ours` (this process's run, expanded) and `theirs` (the native
     /// build's stacks over `tn` s, named by its DWARF inline tree), keyed alike, cut at `roots=`.
     /// Returns (unit, native all, native under roots, JIT all, JIT under roots, JIT secs).
-    fn compare(req: &Req, out: &mut Out, run: &crate::inspect::prof::Run, ours: &[(Vec<(String, String)>, u64)], theirs: &[(Vec<(String, String)>, u64)], tn: f64) -> (String, f64, f64, f64, f64, f64) {
+    fn compare(req: &Req, out: &mut Out, run: &crate::prof::Run, ours: &[(Vec<(String, String)>, u64)], theirs: &[(Vec<(String, String)>, u64)], tn: f64) -> (String, f64, f64, f64, f64, f64) {
         let n = req.num("n", 30) as usize;
         let depth = req.num("tree", 0) as usize;
         let min = req.get("min").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.1);
@@ -416,7 +416,7 @@ mod stacks {
         let secs = tn;
         let roots: Vec<String> = req.get("roots").map(|r| r.split(',').map(key).collect()).unwrap_or_default();
         // keyed stacks under the roots (cut at the outermost root), weights in ms of CPU (cpu) or events
-        let unit_ms = if ev == crate::inspect::prof::Ev::Cpu { 1000.0 / hz as f64 } else { 1.0 };
+        let unit_ms = if ev == crate::prof::Ev::Cpu { 1000.0 / hz as f64 } else { 1.0 };
         // per leaf key: the physical code it ran in (itself, or the fn it is inlined into) with that code's tier
         let mut owners: HashMap<String, HashMap<String, f64>> = HashMap::new();
         let mut keyed = |v: &[(Vec<(String, String)>, u64)], tiers: &mut HashMap<String, HashMap<String, u64>>, own: bool| -> (Vec<(Vec<String>, f64)>, f64) {
@@ -470,7 +470,7 @@ mod stacks {
         let (js, ji, jtot) = tables(&j);
         let (ns, ni, ntot) = tables(&nv);
         let (jr, nr) = (jtot / tj, ntot / tn);
-        let unit = if ev == crate::inspect::prof::Ev::Cpu { "ms/s".to_string() } else { format!("{}/s", ev.name()) };
+        let unit = if ev == crate::prof::Ev::Cpu { "ms/s".to_string() } else { format!("{}/s", ev.name()) };
         let gap = jr - nr;
         let tier_of = |k: &str| jt.get(k).map(|m| {
             let mut v: Vec<(&String, &u64)> = m.iter().collect();
@@ -598,12 +598,12 @@ mod stacks {
         if hz != fhz {
             return out.err(&format!("hz={} differs from the native samples' {} Hz (CPU-time weights must match)", hz, fhz));
         }
-        let ev = match crate::inspect::prof::Ev::parse(req.get("ev").unwrap_or("cpu")) {
+        let ev = match crate::prof::Ev::parse(req.get("ev").unwrap_or("cpu")) {
             Ok(e) => e,
             Err(e) => return out.err(&e),
         };
         let gone = out.gone();
-        let run = crate::inspect::prof::collect_ev(secs, hz, ev, &*crate::inspect::prof::pick(req.get("threads").unwrap_or("main")), &*gone);
+        let run = crate::prof::collect_ev(secs, hz, ev, &*crate::prof::pick(req.get("threads").unwrap_or("main")), &*gone);
         if gone() {
             return;
         }
@@ -611,9 +611,9 @@ mod stacks {
         let ours: Vec<(Vec<(String, String)>, u64)> = jit_frames(&run, &mut partial);
         // native frames, innermost first in the file: `@<file vaddr>` in the executable, `!<name>` elsewhere
         let mut theirs: Vec<(Vec<(String, String)>, u64)> = Vec::new();
-        let named = crate::inspect::asm::with_native_bin(&native, |nb| {
+        let named = crate::asm::with_native_bin(&native, |nb| {
             let mut names: HashMap<u64, Vec<String>> = HashMap::new();
-            let mut inl: HashMap<u64, Vec<crate::inspect::natbin::InlinedCall>> = HashMap::new();
+            let mut inl: HashMap<u64, Vec<crate::natbin::InlinedCall>> = HashMap::new();
             for (w, frames) in &raw {
                 let mut fr: Vec<(String, String)> = Vec::new();
                 for (i, x) in frames.iter().enumerate().rev() {
@@ -627,7 +627,7 @@ mod stacks {
                     let v = names.entry(look).or_insert_with(|| {
                         let Some(f) = nb.fn_at(look) else { return vec![format!("{}+{:#x}", native.rsplit('/').next().unwrap_or(&native), look)] };
                         let calls = inl.entry(f.addr).or_insert_with(|| nb.inlined(f.addr, f.addr + f.size));
-                        let mut here: Vec<&crate::inspect::natbin::InlinedCall> = calls.iter().filter(|c| c.ranges.iter().any(|r| look >= r.0 && look < r.1)).collect();
+                        let mut here: Vec<&crate::natbin::InlinedCall> = calls.iter().filter(|c| c.ranges.iter().any(|r| look >= r.0 && look < r.1)).collect();
                         here.sort_by_key(|c| std::cmp::Reverse(c.depth));
                         let mut v: Vec<String> = here.iter().map(|c| c.name.clone()).collect();
                         v.push(f.name.clone());
@@ -686,7 +686,7 @@ mod stacks {
         let Ok(pid) = pid.parse::<u32>() else { return out.err("pid=<the native build's process id>") };
         let secs = req.get("s").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0).clamp(0.5, 60.0);
         let hz = req.num("hz", 1000).clamp(50, 4000);
-        let ev = match crate::inspect::prof::Ev::parse(req.get("ev").unwrap_or("cpu")) {
+        let ev = match crate::prof::Ev::parse(req.get("ev").unwrap_or("cpu")) {
             Ok(e) => e,
             Err(e) => return out.err(&e),
         };
@@ -713,7 +713,7 @@ mod stacks {
             let _k = crate::zone_alloc::kept();
             crate::run_threads::spawn("run-inspect-vsnative", move || {
                 crate::inspect::heap::exclude_this_thread();
-                let r = crate::inspect::prof::collect_foreign(&ids, secs, hz, ev, &cfi, &|| false);
+                let r = crate::prof::collect_foreign(&ids, secs, hz, ev, &cfi, &|| false);
                 let _ = tx.send((r, cfi));
             })
         };
@@ -724,13 +724,13 @@ mod stacks {
         // samples see user time only (perf_event_paranoid 2), a meter of wall time sees all of it
         let me = std::process::id();
         let mine: Vec<u64> = {
-            let sel = crate::inspect::prof::pick(req.get("threads").unwrap_or("main"));
+            let sel = crate::prof::pick(req.get("threads").unwrap_or("main"));
             let mut ts = crate::inspect::threads::list();
             crate::inspect::name_handles(&mut ts);
             ts.into_iter().filter(|t| sel(t)).map(|t| t.os_id).collect()
         };
         let st0: Vec<(f64, f64, u64, u64)> = mine.iter().map(|&t| tstat(me, t)).chain(tids.iter().map(|t| tstat(pid, t.0))).collect();
-        let run = crate::inspect::prof::collect_ev(secs, hz, ev, &*crate::inspect::prof::pick(req.get("threads").unwrap_or("main")), &*gone);
+        let run = crate::prof::collect_ev(secs, hz, ev, &*crate::prof::pick(req.get("threads").unwrap_or("main")), &*gone);
         let st1: Vec<(f64, f64, u64, u64)> = mine.iter().map(|&t| tstat(me, t)).chain(tids.iter().map(|t| tstat(pid, t.0))).collect();
         let Ok(((nat, lost, mut notes), cfi)) = rx.recv_timeout(std::time::Duration::from_secs_f64(secs + 30.0)) else {
             return out.err("the native sampling thread did not finish");
@@ -745,8 +745,8 @@ mod stacks {
         let map = super::imp::Map::of(pid, &exe);
         let mut names: HashMap<u64, Vec<String>> = HashMap::new();
         let mut theirs: Vec<(Vec<(String, String)>, u64)> = Vec::new();
-        let named = crate::inspect::asm::with_native_bin(&exe, |nb| {
-            let mut inl: HashMap<u64, Vec<crate::inspect::natbin::InlinedCall>> = HashMap::new();
+        let named = crate::asm::with_native_bin(&exe, |nb| {
+            let mut inl: HashMap<u64, Vec<crate::natbin::InlinedCall>> = HashMap::new();
             for smp in &nat {
                 let mut fr: Vec<(String, String)> = Vec::new();
                 for (i, &pc) in smp.frames.iter().enumerate().rev() {
@@ -757,7 +757,7 @@ mod stacks {
                         };
                         let Some(f) = nb.fn_at(va) else { return vec![format!("{}+{:#x}", exe.rsplit('/').next().unwrap_or(&exe), va)] };
                         let calls = inl.entry(f.addr).or_insert_with(|| nb.inlined(f.addr, f.addr + f.size));
-                        let mut here: Vec<&crate::inspect::natbin::InlinedCall> = calls.iter().filter(|c| c.ranges.iter().any(|r| va >= r.0 && va < r.1)).collect();
+                        let mut here: Vec<&crate::natbin::InlinedCall> = calls.iter().filter(|c| c.ranges.iter().any(|r| va >= r.0 && va < r.1)).collect();
                         here.sort_by_key(|c| std::cmp::Reverse(c.depth));
                         // innermost first, the concrete fn last
                         let mut v: Vec<String> = here.iter().map(|c| c.name.clone()).collect();

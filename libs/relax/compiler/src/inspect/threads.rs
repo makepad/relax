@@ -186,7 +186,7 @@ pub fn capture_self(out: &mut Vec<u64>) {
 }
 
 #[inline(never)]
-pub(super) fn capture_self_with(out: &mut Vec<u64>, _nowait: bool) -> Option<&'static str> {
+pub fn capture_self_with(out: &mut Vec<u64>, _nowait: bool) -> Option<&'static str> {
     let (lo, hi) = crate::os::fault::stack_bounds_of_self();
     #[cfg(any(target_arch = "aarch64", target_vendor = "apple"))]
     {
@@ -1104,7 +1104,7 @@ mod x64_walk {
     /// loader_symbol). A walk of the process's threads stopped at the first such frame, and every
     /// layout patch of a unit this compiler ran there was a restart (the post-land tests bucket's
     /// enum_reload_snapshots, 11-08).
-    pub(super) mod host {
+    pub mod host {
         #[cfg(relax)]
         extern "C" {
             fn __relax_host_jit_code(pc: u64) -> u32;

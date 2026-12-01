@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::Arc;
 
-include!("../rt_abi.rs");
+include!("../../compiler/src/rt_abi.rs");
 
 struct Site {
     slot: u32,
@@ -51,13 +51,13 @@ fn count_pending(ws: &[Arc<Watch>]) {
 }
 
 /// Does a watch wait for writers that have no code yet?
-pub(super) fn waiting() -> bool {
+pub(crate) fn waiting() -> bool {
     PENDING.load(Relaxed) != 0
 }
 
 /// Every install (patches::code_installed): a fn that first gets code over a line a watch is
 /// waiting for is watched too (posted to the owner). Cheap when no watch waits.
-pub(super) fn code_installed(u: &crate::jit::Unit, id: u32) {
+pub(crate) fn code_installed(u: &crate::jit::Unit, id: u32) {
     if !waiting() {
         return;
     }
@@ -202,7 +202,7 @@ fn rt_watch_hit(idx: u64, addr: u64, ks: u64, pos: u64) {
 }
 
 /// The relowering of `slot` for watch `idx` instrumented the writes at `watched` (patches::rebuild).
-pub(super) fn note_sites(idx: u64, slot: u32, watched: &[(u32, u64)]) {
+pub(crate) fn note_sites(idx: u64, slot: u32, watched: &[(u32, u64)]) {
     let _k = crate::zone_alloc::kept();
     let Some(w) = watch_at(idx) else { return };
     let mut s = w.sites.lock().unwrap_or_else(|e| e.into_inner());

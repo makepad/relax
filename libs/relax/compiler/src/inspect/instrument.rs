@@ -206,7 +206,7 @@ enum Shape {
 /// A slot's fn key, through a SPEC-V or constant-evaluation twin to the slot it
 /// twins: the twin is the same fn body, so its item, scope and signature are the base's. (Probes
 /// and line hooks of unverified code -- most of a relaxed app -- refused "not a fn instance".)
-pub(super) fn base_key(u: &crate::jit::Unit, id: u32) -> &crate::jit::FnKey {
+pub fn base_key(u: &crate::jit::Unit, id: u32) -> &crate::jit::FnKey {
     match &u.fns[id as usize].key {
         crate::jit::FnKey::Plain(b) | crate::jit::FnKey::Ctfe(b) => &u.fns[*b as usize].key,
         k => k,
@@ -382,7 +382,7 @@ fn targetable(f: &crate::jit::FnEntry, inlined_too: bool) -> bool {
 /// Does slot `id`'s fn span `line` of its file? A fn instance by its item, a closure by its
 /// own expression, a twin (SPEC-V `[unverified]`, sandbox) by its base's fn: a twin is often the
 /// only slot with code (unverified callers run it), so it is the one a line probe must reach.
-pub(super) fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
+pub fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
     let mut id = id;
     for _ in 0..8 {
         if id as usize >= u.fns.len() {
@@ -404,7 +404,7 @@ pub(super) fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
     false
 }
 
-pub(super) fn find_all(u: &crate::jit::Unit, query: &str, max: usize) -> Vec<(u32, Option<u32>, String)> {
+pub fn find_all(u: &crate::jit::Unit, query: &str, max: usize) -> Vec<(u32, Option<u32>, String)> {
     find_in(u, query, max, true)
 }
 
@@ -466,7 +466,7 @@ fn find_in(u: &crate::jit::Unit, query: &str, max: usize, inlined_too: bool) -> 
 /// distance <= 2), then by the segment before it (the type), so `ActorSystem::follower_travel`
 /// finds `ActorKit::follower_travel`; a `file:line` query lists the files of that name. Run on
 /// the owner.
-pub(super) fn closest(u: &crate::jit::Unit, query: &str) -> String {
+pub fn closest(u: &crate::jit::Unit, query: &str) -> String {
     let q = query.trim();
     if let Some((file, _)) = q.rsplit_once(':').filter(|(f, l)| !f.ends_with(':') && l.parse::<u32>().is_ok()) {
         let base = file.rsplit('/').next().unwrap_or(file);
@@ -549,7 +549,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 #[derive(PartialEq, Debug)]
-pub(super) enum Match {
+pub enum Match {
     None,
     /// a substring of the name
     Loose,
@@ -598,7 +598,7 @@ fn collapse_qself(n: &str) -> String {
 /// How a fn query names slot `name`: the whole path (`ttf_parser::Face::parse`), its last
 /// segments (`Face::parse`; `crate::Face::parse` is the same), `<Face as Trait>::method` or
 /// `Face::method` for a trait impl's method, else any substring.
-pub(super) fn name_match(name: &str, query: &str) -> Match {
+pub fn name_match(name: &str, query: &str) -> Match {
     let q = query.trim();
     let q = q.strip_prefix("crate::").or_else(|| q.strip_prefix("::")).unwrap_or(q);
     let crate_rel = query.trim().starts_with("crate::");
@@ -629,7 +629,7 @@ pub(super) fn name_match(name: &str, query: &str) -> Match {
 
 /// Whether RIR position `p` is on `line` of `file` (any loaded version of the file's path: an
 /// inlined callee of another file has its own line numbers).
-pub(super) fn on_line(u: &crate::jit::Unit, p: u64, (file, line): (u32, u32)) -> bool {
+pub fn on_line(u: &crate::jit::Unit, p: u64, (file, line): (u32, u32)) -> bool {
     matches!(super::codever::pos_line(u, p), Some((f, l)) if l == line && super::codever::same_file(u, f, file))
 }
 
@@ -928,14 +928,14 @@ fn edit_restart(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u6
 }
 
 /// `count`'s edit: entry (and with `time`, exit) calls.
-pub(super) fn edit_count(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64, time: bool) -> bool {
+pub fn edit_count(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64, time: bool) -> bool {
     let mut hit = false;
     edit(f, u, site, ("inspect_enter", rt_inspect_enter as *const () as u64), time.then_some(rt_inspect_exit as *const () as u64), None, false, &mut hit);
     hit
 }
 
 /// `break`'s edit: the parking call with the fn's argument words at the entry or a line.
-pub(super) fn edit_break(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, slot: u32, site: u64, line: Option<(u32, u32)>) -> bool {
+pub fn edit_break(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, slot: u32, site: u64, line: Option<(u32, u32)>) -> bool {
     if let Some(s) = self::site(site) {
         // kept state (the site outlives the compiler arena); this edit runs inside a compile
         let _ = s.args.set(crate::zone_alloc::kept_with(|| arg_plan(u, slot, f)));
@@ -951,7 +951,7 @@ pub(super) fn edit_break(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit,
 }
 
 /// `restartable`'s edit.
-pub(super) fn edit_restart_site(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64) -> bool {
+pub fn edit_restart_site(f: &mut relax_backend::rir::Func, u: &crate::jit::Unit, site: u64) -> bool {
     let n = edit_restart(f, u, site);
     if let Some(s) = self::site(site) {
         let _ = s.returns.set(n);
@@ -1108,32 +1108,32 @@ fn remove_rows(group: Option<u32>) -> Result<(usize, Vec<String>), String> {
 
 /// `ab per=call`: a timed count group on slot `id` (its code rebuilt with entry/exit probes at
 /// the tier of the code it replaces): (group, site ids).
-pub(crate) fn count_slot(id: u32) -> Result<(u32, Vec<u64>), String> {
+pub fn count_slot(id: u32) -> Result<(u32, Vec<u64>), String> {
     add_to(Kind::Count, Target::Slot(id), true, false).map(|(g, rows, _)| (g, rows.iter().map(|r| r.0).collect()))
 }
 
 /// (hits, inclusive ns) of count sites `sites` together.
-pub(crate) fn site_totals(sites: &[u64]) -> (u64, u64) {
+pub fn site_totals(sites: &[u64]) -> (u64, u64) {
     sites.iter().filter_map(|&si| site(si)).fold((0, 0), |a, s| (a.0 + s.hits.load(Relaxed), a.1 + s.ns.load(Relaxed)))
 }
 
 /// Removes count group `group` (the code it replaced comes back).
-pub(crate) fn remove_group(group: u32) -> Result<usize, String> {
+pub fn remove_group(group: u32) -> Result<usize, String> {
     remove_rows(Some(group)).map(|r| r.0)
 }
 
 #[cfg(test)]
-pub(crate) fn count_for_test(query: &str) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
+pub fn count_for_test(query: &str) -> Result<(u32, Vec<(u64, String, u32, String)>, Vec<String>), String> {
     add(Kind::Count, query, false, false)
 }
 
 #[cfg(test)]
-pub(crate) fn site_hits_for_test(si: u64) -> u64 {
+pub fn site_hits_for_test(si: u64) -> u64 {
     site(si).map_or(0, |s| s.hits.load(Relaxed))
 }
 
 #[cfg(test)]
-pub(crate) fn remove_for_test(group: u32) -> Result<usize, String> {
+pub fn remove_for_test(group: u32) -> Result<usize, String> {
     remove_rows(Some(group)).map(|r| r.0)
 }
 
@@ -1177,7 +1177,7 @@ static PATCH_PAUSE: AtomicBool = AtomicBool::new(false);
 /// and Windows x64 pause, the Linux and Android aarch64 hold handler (inspect/threads.rs);
 /// elsewhere a pause holds no thread.
 #[cfg(any(target_vendor = "apple", all(windows, target_arch = "x86_64"), target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
-pub(crate) fn pause_lets_front_readers_go() -> bool {
+pub fn pause_lets_front_readers_go() -> bool {
     PAUSED.load(Relaxed) && !PATCH_PAUSE.load(Relaxed)
 }
 
@@ -1188,7 +1188,7 @@ pub fn paused() -> bool {
 
 /// A quit was asked for (inspect::events::quit_releases): a program paused for a report or an
 /// inspection goes on, so its quit runs to the end. A patch's pause ends with its install.
-pub(crate) fn quit_resumes() {
+pub fn quit_resumes() {
     if paused() {
         eprintln!("relax: a quit: the paused program goes on so that it can quit");
         resume_program();
@@ -1197,7 +1197,7 @@ pub(crate) fn quit_resumes() {
 
 /// A run's end began: the program's threads go on so they can be ended, and a parked hit stops
 /// waiting.
-pub(crate) fn run_ends() {
+pub fn run_ends() {
     GO.notify_all();
     resume_program();
 }
@@ -1221,7 +1221,7 @@ pub fn stopped(t: &super::threads::Thread) -> bool {
 }
 
 /// Program threads (main and the threads the program started; not Relax's own, not inspect's).
-pub(crate) fn program_thread(t: &super::threads::Thread) -> bool {
+pub fn program_thread(t: &super::threads::Thread) -> bool {
     let main = crate::jit::MAIN_TID.load(Relaxed);
     if (t.handle != 0 && t.handle == main) || t.os_id == std::process::id() as u64 {
         return true;
@@ -1364,7 +1364,7 @@ fn pause_holds(t: &super::threads::Thread) -> bool {
 }
 
 /// Whether the pause holds thread `os_id` now: `makepad inspect threads`.
-pub(crate) fn held_now(os_id: u64) -> bool {
+pub fn held_now(os_id: u64) -> bool {
     pause_imp::holds(os_id)
 }
 

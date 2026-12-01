@@ -270,7 +270,7 @@ mod imp {
 
 // ------------------------------------------------------------------ tracking state
 
-pub(crate) const DEPTH: usize = 24;
+pub const DEPTH: usize = 24;
 /// Stack ids: the live table's record keeps one in its bits above 40 (24 bits).
 const MAX_STACKS: usize = 1 << 24;
 /// Stacks are allocated in chunks of this many as ids are handed out: a cold compile of a large
@@ -569,7 +569,7 @@ fn life_free(t: &Tables, id: usize, rec: (&[u64; LIFE_FRAMES], u64, u64), fp: u6
 }
 
 /// The thread switched stacks (jit::program_stack_changed): the cached top is read again.
-pub(crate) fn stack_changed() {
+pub fn stack_changed() {
     let _ = STACK_HI.try_with(|h| h.set(0));
 }
 
@@ -577,7 +577,7 @@ pub(crate) fn stack_changed() {
 /// on macOS arm64, CFI on Linux x86_64 (never refreshing the module index here: a dlopen in
 /// progress may hold the loader lock and be allocating). Return addresses only.
 #[inline(never)]
-pub(crate) fn capture_host(out: &mut [u64; DEPTH]) -> u8 {
+pub fn capture_host(out: &mut [u64; DEPTH]) -> u8 {
     #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
     {
         let mut f: u64;
@@ -1537,7 +1537,7 @@ pub fn cmd_heap(req: &Req, out: &mut Out) {
 
 /// Wholesale domain teardown has no individual free calls. Retire its samples before the
 /// address reservation can be reused, so inspect never attributes a later allocation to it.
-pub(crate) fn forget_range(base: usize, size: usize) {
+pub fn forget_range(base: usize, size: usize) {
     if let Some(t) = PROGRAM.tables() {
         for key in t.keys.iter() {
             let p = key.load(Acquire) as usize;

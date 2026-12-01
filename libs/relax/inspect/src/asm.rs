@@ -13,7 +13,7 @@
 //! plain release build), its DWARF line table and inline tree (inspect::natbin).
 
 use super::natbin::NativeBin;
-use super::{short, Out, Req};
+use super::{plain_name, short, Out, Req};
 use relax_backend::asm::dis::{self, Class, Insn};
 use relax_backend::asm::Arch;
 use std::collections::HashMap;
@@ -195,61 +195,6 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// A fn path without generic arguments, with `<T as Trait>::f` as `T::f` and the legacy hash
-/// gone: the form both sides' names are compared in.
-pub(crate) fn plain_name(n: &str) -> String {
-    let mut out = String::with_capacity(n.len());
-    let mut depth = 0i32;
-    let b = n.as_bytes();
-    let mut k = 0;
-    while k < b.len() {
-        let c = b[k] as char;
-        if c == '<' {
-            // `<T as Trait>::` / rustc's `<T>::` at depth 0: keep T. After `::` it is the JIT's
-            // `module::<T as Trait>::m` only with an ` as ` in it: rustc's `f::<T>` is a turbofish
-            // (generic arguments, dropped)
-            let qualified = k == 0 || n[..k].ends_with(' ') || (n[..k].ends_with("::") && matching_angle(n, k).is_some_and(|end| top_level_as(&n[k + 1..end])));
-            if depth == 0 && qualified {
-                if let Some(end) = matching_angle(n, k) {
-                    let inner = &n[k + 1..end];
-                    let ty = inner.split(" as ").next().unwrap_or(inner);
-                    out.push_str(&plain_name(ty));
-                    k = end + 1;
-                    continue;
-                }
-            }
-            depth += 1;
-        } else if c == '>' {
-            depth -= 1;
-        } else if depth == 0 {
-            out.push(c);
-        }
-        k += 1;
-    }
-    let out = out.replace("::::", "::");
-    let out = out.trim_end_matches("::").to_string();
-    match out.rsplit_once("::h") {
-        Some((a, h)) if h.len() == 16 && h.bytes().all(|c| c.is_ascii_hexdigit()) => a.to_string(),
-        _ => out,
-    }
-}
-
-/// `T as Trait` (an ` as ` outside nested angle brackets): a qualified path's inside, not a list
-/// of generic arguments.
-fn top_level_as(inner: &str) -> bool {
-    let mut d = 0i32;
-    let b = inner.as_bytes();
-    for k in 0..b.len() {
-        match b[k] {
-            b'<' => d += 1,
-            b'>' => d -= 1,
-            b' ' if d == 0 && inner[k..].starts_with(" as ") => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
 /// A fn name in the segments both sides spell alike: generic arguments dropped, `<T as Trait>::m`
 /// and rustc's `<T>::m` as `T::m`, the JIT's `{closure} in f` as rustc's `f::{closure#k}`, every
 /// closure as `{closure}`, Relax's `__relax_crate_core` as `core`.
@@ -290,22 +235,6 @@ fn rustc_fns<'a>(nb: &'a NativeBin, ours: &str) -> Vec<&'a super::natbin::Native
     nb.find_like(ours)
 }
 
-fn matching_angle(s: &str, open: usize) -> Option<usize> {
-    let mut d = 0;
-    for (k, c) in s[open..].char_indices() {
-        match c {
-            '<' => d += 1,
-            '>' => {
-                d -= 1;
-                if d == 0 {
-                    return Some(open + k);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
 
 
 // ------------------------------------------------------------------ our side (on the owner)
@@ -351,7 +280,7 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
                 }
                 continue;
             }
-            let pgo: Option<HashMap<(u32, u32), u64>> = u.pgo_counts(id).map(|v| {
+            let pgo: Option<HashMap<(u32, u32), u64>> = crate::jit::pgo_counts(u, id).map(|v| {
                 let mut m = HashMap::new();
                 for (p, c) in v {
                     if let Some(fl) = super::codever::pos_line(u, p) {
@@ -418,7 +347,7 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
                 // far-call stub (`ldr x16, =target; br x16`, `jmp [rip+target]`) is followed to
                 // what it jumps to.
                 let code_tab = u.code.read().unwrap_or_else(|e| e.into_inner());
-                let veneers: HashMap<u64, u64> = u.veneers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(t, v)| (*v, *t)).collect();
+                let veneers: HashMap<u64, u64> = crate::jit::veneers(u).into_iter().collect();
                 // the unit's own runtime entries (trampolines in front of host fns)
                 let rt = &u.rt;
                 let entries: [(u64, &str); 13] = [
@@ -432,8 +361,8 @@ fn our_sides(q: &str, max: usize) -> Result<(Vec<(u32, Side)>, Vec<String>), Str
                     (rt.memset, "memset"),
                     (rt.str_eq, "str equality (runtime)"),
                     (rt.panicking, "std::thread::panicking"),
-                    (u.lazy_entry, "relax run: lazy compile entry (first call of a slot)"),
-                    (u.hot_entry, "relax run: tier-up counter entry"),
+                    (crate::jit::lazy_entry(u), "relax run: lazy compile entry (first call of a slot)"),
+                    (crate::jit::hot_entry(u), "relax run: tier-up counter entry"),
                     (u.env.tls_slow, "relax run: thread-local slow path"),
                 ];
                 let (lo, hi) = (b.start, b.start + b.len as u64);

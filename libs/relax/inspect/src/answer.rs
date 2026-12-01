@@ -11,7 +11,7 @@ fn renders(line: &str) -> bool {
     // (`src`, `vm`, `verbs`, `script`: the Splash VM's host commands, makepad_script::inspect_query;
     // `game`: an app's query)
     matches!(c, "frames" | "frame" | "top" | "path" | "hang" | "panics" | "resume" | "rm" | "continue" | "pause" | "src" | "vm" | "verbs" | "script" | "game")
-        || super::COMMANDS.iter().chain(makepad_gpu_trace::query::COMMANDS).any(|x| x.0 == c)
+        || super::server::COMMANDS.iter().chain(makepad_gpu_trace::query::COMMANDS).any(|x| x.0 == c)
 }
 
 /// Renders the answer to request `line` from its JSON lines (the `end` line left out); lines of

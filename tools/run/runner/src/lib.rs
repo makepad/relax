@@ -284,6 +284,8 @@ pub fn start_host(host: &'static Host) {
     assert!(std::ptr::eq(linked, host), "this binary links host `{}`; it was started as `{}`", linked.tool, host.tool);
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        // before any run starts its endpoint
+        relax_inspect::install();
         relax_compiler::reload::snapshot_loader();
         // the entry point's ahead level, unless the environment names one; RELAX_AHEAD
         // carries it to the session (options.rs) and to every process this one starts
@@ -547,7 +549,7 @@ fn run(raw_args: Vec<Vec<u8>>, installation_start: bool) {
         }
         Some("help") => std::process::exit(help::help(&args[2..])),
         // `inspect <pid|app|all|list> <command>`: ask a running app (no compiler started here)
-        Some("inspect") => std::process::exit(relax_compiler::inspect::client::main(&args[2..])),
+        Some("inspect") => std::process::exit(relax_inspect::client::main(&args[2..])),
         // the remote hub: `hub [--listen <addr>]`, `remote-relay [--dial ..]`, `remote add|pair|list`
         Some("hub") => std::process::exit(remote::hub(&args[2..])),
         Some("remote-relay") => std::process::exit(remote::relay(&args[2..])),

@@ -50,13 +50,11 @@ enum Instances {
     Any(Box<HashMap<ItemKey, FnVerdict>>),
 }
 
-static CLEAN: FnVerdict = FnVerdict::Clean;
-
 impl Instances {
     fn get(&self, key: &ItemKey) -> Option<&FnVerdict> {
         match self {
             Instances::None => None,
-            Instances::Clean(k) => (k == key).then_some(&CLEAN),
+            Instances::Clean(k) => (k == key).then_some(&FnVerdict::Clean),
             Instances::Any(m) => m.get(key),
         }
     }

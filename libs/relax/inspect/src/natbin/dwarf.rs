@@ -3,7 +3,7 @@
 //! compile unit on demand and cached; nothing walks the whole of a big binary's debug info.
 
 use super::{InlinedCall, LineRow};
-use crate::inspect::symbols::demangle;
+use relax_compiler::inspect::symbols::demangle;
 use std::collections::HashMap;
 use std::sync::Arc;
 

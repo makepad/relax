@@ -46,7 +46,7 @@ pub fn refresh() {
     refresh_index();
 }
 
-pub(super) fn refresh_nowait() {
+pub fn refresh_nowait() {
     if let Ok(_g) = REFRESH.try_lock() { refresh_index(); }
 }
 
@@ -521,7 +521,7 @@ pub fn step(r: &mut Regs, is_top: bool, read: &dyn Fn(u64) -> Option<u64>) -> St
 /// leave frame records on the stack, so the shape of one proves nothing; the call does. `ra_off`:
 /// where the return address is from the frame pointer. Ok(None): no call proves one; an error: a
 /// call's stub chain ran past `STUB_HOPS` with nothing else proven.
-pub(super) fn rbp_of_its_call(lo: u64, hi: u64, rsp: u64, ra_off: i64, read: &dyn Fn(u64) -> Option<u64>) -> Result<Option<u64>, &'static str> {
+pub fn rbp_of_its_call(lo: u64, hi: u64, rsp: u64, ra_off: i64, read: &dyn Fn(u64) -> Option<u64>) -> Result<Option<u64>, &'static str> {
     // past a frame's locals: what a libc function blocking in a syscall keeps
     const REACH: u64 = 512;
     let mut why = Ok(None);

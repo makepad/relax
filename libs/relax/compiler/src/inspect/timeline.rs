@@ -43,7 +43,7 @@ pub static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// (default 50) or `hitch ms=<n>|off`
 static HITCH_NS: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn flag_update() {
+pub fn flag_update() {
     let rec = RINGS_ON.load(Relaxed) || super::pstream::on();
     RELAX_RECORDING.store(rec || FRAME_WATCH.load(Relaxed) || HITCH_NS.load(Relaxed) > 0, Release);
     // the wait hook: the timeline's rings, the prof stream and the UI thread's frame log want waits
