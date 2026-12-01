@@ -1,14 +1,15 @@
 //! Immutable Rust source snapshots, outline reuse and parse diagnostics.
 use crate::{builtins::FileCtx, source::{SourceRegistry, SourceSpan}};
-use std::{collections::BTreeMap, path::{Path, PathBuf}, rc::Rc, sync::{Arc, OnceLock}};
+use crate::fxhash::HashMap;
+use std::{path::{Path, PathBuf}, rc::Rc, sync::{Arc, OnceLock}};
 use relax_session::sync::Mutex;
 
 pub struct Context {
     sources: Arc<SourceRegistry>,
     reads: Arc<crate::vfs::ReadSnapshot>,
     session: crate::Session,
-    rust_outlines: Mutex<BTreeMap<(String, u16), Arc<OnceLock<Option<Arc<crate::rs_outline::Outline>>>>>>,
-    outline_reuse: Mutex<BTreeMap<String, Arc<crate::parse_work::Reuse>>>,
+    rust_outlines: Mutex<HashMap<(String, u16), Arc<OnceLock<Option<Arc<crate::rs_outline::Outline>>>>>>,
+    outline_reuse: Mutex<HashMap<String, Arc<crate::parse_work::Reuse>>>,
     demand_identity: OnceLock<u128>,
     fingerprint: OnceLock<u128>,
     /// made by the thread that builds the macro world (macro_reg world_builder), for a crate of

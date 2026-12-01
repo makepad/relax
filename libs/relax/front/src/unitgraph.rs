@@ -1432,7 +1432,7 @@ fn script_units(bs: &BuildScript, raw: &[RawUnit], rewrite: Option<&noop::Rewrit
         seen.push(i);
         stack.extend(raw[i].deps.iter().map(|d| d.0));
     }
-    seen.sort();
+    seen.sort_unstable();
     // compile units of build scripts: deps[0] of a run unit
     let compile: Vec<usize> = seen.iter().filter(|&&i| raw[i].run_script).filter_map(|&i| raw[i].deps.first().map(|d| d.0)).collect();
     let idx = |i: usize| seen.iter().position(|&x| x == i);
@@ -1585,7 +1585,7 @@ fn script_folders(pkg_dir: &str, script: Option<&RawUnit>, run_dir: &str) -> (Ve
     if let Ok(t) = crate::resolve::target_dir(pkg_dir) {
         excluded.push(t);
     }
-    excluded.sort();
+    excluded.sort_unstable();
     excluded.dedup();
     (vec![read], excluded)
 }
@@ -2384,7 +2384,7 @@ fn content(p: &std::path::Path, pkg: bool, follow: bool) -> u128 {
         }
         ancestors.push(id);
         let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
-        names.sort();
+        names.sort_unstable();
         for n in names {
             let name = n.to_string_lossy();
             if pkg && (name.starts_with("target") || name.starts_with('.')) {
@@ -2486,7 +2486,7 @@ fn names_checkout(stdout: &str, out_dir: &str) -> bool {
             disks.push(crate::vfs::normalize_path(&c.to_string_lossy()));
         }
     }
-    disks.sort();
+    disks.sort_unstable();
     disks.dedup();
     if disks.iter().any(|d| stdout.contains(d.as_str())) {
         return true;
@@ -2560,7 +2560,7 @@ fn declared_inputs(output: &str) -> String {
         let rest = l.strip_prefix("cargo::").or_else(|| l.strip_prefix("cargo:")).unwrap_or("");
         rest.starts_with("rerun-if-changed=") || rest.starts_with("rerun-if-env-changed=")
     }).collect();
-    lines.sort();
+    lines.sort_unstable();
     lines.dedup();
     lines.join("\n")
 }
@@ -2588,7 +2588,7 @@ fn script_build_dir(base_dir: &str, declared: &str, key_of: &dyn Fn(&str) -> Str
     let mut others: Vec<String> = std::fs::read_dir(parent)
         .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix)).collect())
         .unwrap_or_default();
-    others.sort();
+    others.sort_unstable();
     for other in others {
         let at = format!("{parent}/{other}");
         if at == named {
@@ -2725,7 +2725,7 @@ impl BuildRoot {
     /// The pass is over: its root names exactly what it took, and is fresh (`ROOT_UNUSED`).
     pub fn finish(&self) {
         let mut names = self.names.lock().unwrap();
-        names.1.sort();
+        names.1.sort_unstable();
         names.0 = names.1.clone();
         self.write(&names.0);
         if let Ok(f) = std::fs::File::options().write(true).open(&self.path) {
@@ -2981,7 +2981,7 @@ fn self_stamp_text(pkg: &str, features: &[String]) -> String {
     put(b"relax-src-stamp 2", &mut buf);
     put(pkg.as_bytes(), &mut buf);
     let mut fs: Vec<String> = features.iter().map(|f| format!("CARGO_FEATURE_{}", f.to_uppercase().replace('-', "_"))).collect();
-    fs.sort();
+    fs.sort_unstable();
     for f in &fs {
         put(f.as_bytes(), &mut buf);
     }
@@ -3028,7 +3028,7 @@ fn stable_pkg_stamp(name: &str, version: &str, mut features: Vec<&str>) -> u128 
 /// The compiler's library closure, including the dependencies used on the host for macros.
 fn compiler_codegen_parts(g: &Graph, ci: usize, relax_dir: &std::path::Path) -> String {
     let mut stamped = Vec::new();
-    let mut packages: std::collections::BTreeMap<(&str, &str), Vec<&str>> = Default::default();
+    let mut packages: crate::fxhash::HashMap<(&str, &str), Vec<&str>> = Default::default();
     let mut seen = vec![false; g.crates.len()];
     let mut stack = vec![ci];
     while let Some(k) = stack.pop() {

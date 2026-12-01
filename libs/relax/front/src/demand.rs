@@ -194,15 +194,11 @@ impl Names {
     pub fn new(crates: &[PreCrate]) -> Self { Self { crates: crates.into(), ..Self::default() } }
 
     pub fn fork(&self) -> Self { Self { crates: self.crates.clone(), ..Self::default() } }
-    pub fn merge(&mut self, other: Self, keep_bindings: bool) {
+    pub fn merge(&mut self, other: Self) {
         self.reset_view();
-        // prepare() discards these namespace surfaces for unrelated crates.
-        // Do that before merging thousands of names into the global tables.
-        if keep_bindings {
-            self.symbols.extend(other.symbols);
-            self.modules.extend(other.modules);
-            for (module, uses) in other.uses { self.uses.entry(module).or_default().extend(uses); }
-        }
+        self.symbols.extend(other.symbols);
+        self.modules.extend(other.modules);
+        for (module, uses) in other.uses { self.uses.entry(module).or_default().extend(uses); }
         self.type_symbols.extend(other.type_symbols);
         self.trait_symbols.extend(other.trait_symbols);
         self.value_symbols.extend(other.value_symbols);
@@ -473,7 +469,7 @@ impl Names {
         // their qualified spellings again on each fixed-point visit.
         let profile = self.crates.first().is_some_and(|c| c.cfg.session.runtime.profile);
         let imports_profile = crate::load_profile::span(profile, "rust-demand-imports", &krate);
-        let mut watchers = HashMap::<(usize, Option<usize>), BTreeSet<usize>>::default();
+        let mut watchers = HashMap::<(usize, Option<usize>), Vec<usize>>::default();
         // A glob subscribes to changes in its target module. After its first
         // visit it only reads bindings changed since that visit, rather than
         // enumerating the entire target to test a revision on every binding.
@@ -491,11 +487,11 @@ impl Names {
         while let Some(id) = pending.pop_front() {
             queued[id] = false;
             evaluated += 1;
-            let mut watched = BTreeSet::new();
+            let mut watched = Vec::new();
             let mut additions = Vec::new();
             let scope = match &imports[id] {
                 Import::Use { scope, target, name, public } => {
-                    let mut binding = self.bindings.watched(target, |module, name| { watched.insert((module, Some(name))); });
+                    let mut binding = self.bindings.watched(target, |module, name| { watched.push((module, Some(name))); });
                     binding.public = *public;
                     if !binding.targets.is_empty() {
                         if let Some(name) = name {
@@ -508,7 +504,7 @@ impl Names {
                                 routes[id] = Some(binding.clone());
                             }
                             for module in &binding.targets {
-                                watched.insert((module, None));
+                                watched.push((module, None));
                                 // A child can glob its parent's private imports
                                 // (`use super::*`); outsiders see public names.
                                 let private = within(self.bindings.spelling(*scope), self.bindings.spelling(module));
@@ -555,7 +551,7 @@ impl Names {
                     *scope
                 }
                 Import::Macros { scope, target, external } => {
-                    watched.insert((*target, None));
+                    watched.push((*target, None));
                     for (&name, &source) in self.bindings.modules.get(target).into_iter().flatten() {
                         visits += 1;
                         full_visits += 1;
@@ -568,7 +564,13 @@ impl Names {
                     *scope
                 }
             };
-            for module in watched { watchers.entry(module).or_default().insert(id); }
+            watched.sort_unstable();
+            watched.dedup();
+            // each key's subscribers in id order, each once
+            for module in watched {
+                let ids = watchers.entry(module).or_default();
+                if let Err(at) = ids.binary_search(&id) { ids.insert(at, id); }
+            }
             let mut changed = Vec::new();
             contributions += additions.len();
             for (name, mut value) in additions {
@@ -1190,8 +1192,8 @@ impl Lookups {
     pub fn cache(&mut self) -> &mut SymCache { &mut self.cache }
 }
 
-pub fn fixed_function_macros(src: &[u8], toks: &[Tok]) -> BTreeMap<String, Vec<String>> {
-    let mut out = BTreeMap::new();
+pub fn fixed_function_macros(src: &[u8], toks: &[Tok]) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::default();
     let mut i = 0;
     while i + 3 < toks.len() {
         if !is_word(src, &toks[i], "macro_rules") { i += 1; continue; }
@@ -1363,7 +1365,7 @@ impl BindingImage {
         let strings = rendered.iter().map(|&(_, id)| id).collect::<Vec<_>>();
         let ids = strings.iter().enumerate().map(|(local, &id)| (id, local)).collect::<HashMap<_, _>>();
         // entries in spelling order = in local order (a binding is its own spelling's only owner)
-        entries.sort_by_key(|id| ids[id]);
+        entries.sort_unstable_by_key(|id| ids[id]);
         // each distinct set once, as the key of its id (no second copy in a list)
         let mut set_ids = HashMap::<Vec<usize>, usize>::default();
         let mut intern = |set: &bindings::Names| {
@@ -1573,7 +1575,7 @@ impl Names {
             self.externs.retain(|entry| !within(&entry.0, krate));
             self.empty_rules.retain(|name, _| !within(name, krate));
         }
-        self.merge(local, true);
+        self.merge(local);
         self.prepare_crate_with(ci, Some(bindings));
         Some(())
     }
@@ -1719,7 +1721,7 @@ pub(super) fn namespace_legacy_size(bytes: &[u8]) -> Option<usize> {
 impl Names {
     pub fn closure_delta(&self, before: &Self) -> NamespaceDelta {
         let additions = |after: &HashSet<String>, before: &HashSet<String>| {
-            let mut out = after.difference(before).cloned().collect::<Vec<_>>(); out.sort(); out
+            let mut out = after.difference(before).cloned().collect::<Vec<_>>(); out.sort_unstable(); out
         };
         let t0 = std::time::Instant::now();
         let mut bindings = Vec::new();

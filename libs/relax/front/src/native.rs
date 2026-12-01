@@ -269,7 +269,7 @@ fn hash_dir(dir: &std::path::Path, h: &mut u64) {
         Ok(rd) => rd.flatten().collect(),
         Err(_) => return,
     };
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_unstable_by_key(|e| e.file_name());
     for e in entries {
         let n = e.file_name();
         let n = n.to_string_lossy();
@@ -295,11 +295,11 @@ fn hash_dir(dir: &std::path::Path, h: &mut u64) {
 fn resolved_packages_key<'a>(raw: impl IntoIterator<Item = &'a crate::unitgraph::RawUnit>) -> u64 {
     let mut packages: Vec<_> = raw.into_iter().map(|unit| {
         let mut features = unit.features.clone();
-        features.sort();
+        features.sort_unstable();
         features.dedup();
         ((crate::dirs::anchored(&unit.pkg.0).into_owned(), unit.pkg.1.clone(), unit.pkg.2.clone()), features)
     }).collect();
-    packages.sort();
+    packages.sort_unstable();
     packages.dedup();
     fnv(format!("{packages:?}").as_bytes(), 0xcbf29ce484222325)
 }
@@ -312,7 +312,7 @@ fn closure_path_dirs(raw: &[crate::unitgraph::RawUnit], names: &[String], native
         .filter(|u| u.path_source && names.binary_search(&u.pkg.1).is_ok() && !natives.contains(&u.pkg.0.as_str()))
         .map(|u| u.pkg.0.clone())
         .collect();
-    dirs.sort();
+    dirs.sort_unstable();
     dirs.dedup();
     dirs
 }
@@ -372,8 +372,8 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
             }
         }
     }
-    script_pkgs.sort();
-    lib_pkgs.sort();
+    script_pkgs.sort_unstable();
+    lib_pkgs.sort_unstable();
     // cargo flags without `--release` (cargo check runs the release profile below)
     let flags: Vec<String> = req.cargo_flags.iter().filter(|f| f.as_str() != "--release").cloned().collect();
 
@@ -404,7 +404,7 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
         // (vfs: a shared workspace's config is a folder mount's file)
         native_env.push((file.clone(), crate::vfs::read_to_string(&file).unwrap_or_default().into_bytes()));
     }
-    native_env.sort();
+    native_env.sort_unstable();
     for (k, v) in native_env {
         h = fnv(k.as_bytes(), h);
         h = fnv(b"\0", h);
@@ -423,11 +423,11 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     let mut native_packages: Vec<_> = seeds.iter().map(|&s| {
         let bs = &g.build_scripts[s];
         let mut features = bs.features.clone();
-        features.sort();
+        features.sort_unstable();
         features.dedup();
         (pk(bs), features, g.crates[bs.krate].registry)
     }).collect();
-    native_packages.sort();
+    native_packages.sort_unstable();
     native_packages.dedup();
     let mut names: Vec<String> = Vec::new();
     for ((dir, name, ver), features, registry) in native_packages {
@@ -445,7 +445,7 @@ fn plan(g: &Graph, seeds: &[usize], req: &Request) -> Plan {
     for dir in closure_path_dirs(&g.raw, &script_pkgs, &native_dirs) {
         hash_package_dir(&dir, &mut h);
     }
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     let dir = format!("{}/native/{:016x}", req.relax_dir, h);
     let messages_path = format!("{}/messages.jsonl", dir);
@@ -725,7 +725,7 @@ fn declared_env(out_dir: &str) -> Vec<(String, Option<String>)> {
     let mut names: Vec<&str> = output.lines().filter_map(|l| {
         l.strip_prefix("cargo::").or_else(|| l.strip_prefix("cargo:"))?.strip_prefix("rerun-if-env-changed=")
     }).map(str::trim_end).collect();
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     names.into_iter().map(|k| (k.to_string(), std::env::var(k).ok())).collect()
 }
@@ -876,7 +876,7 @@ fn optimize_later(g: &Graph, req: &Request, exe: std::path::PathBuf, flags: &[&S
     let (workspace, package, relax_dir, triple, resolvable) = (req.workspace.to_string(), req.package.to_string(), req.relax_dir.to_string(), req.triple.to_string(), req.resolvable);
     let said = |o: &Outputs| -> Vec<(usize, bool, Vec<String>, Vec<(String, String)>)> {
         let mut v: Vec<_> = o.scripts.iter().map(|s| (s.krate, s.host, s.cfgs.clone(), s.env.clone())).collect();
-        v.sort();
+        v.sort_unstable();
         v
     };
     let want = said(fast);
@@ -1112,7 +1112,7 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<St
                 let is_lib = j.get("target").and_then(|t| t.get("kind")).is_some_and(|k| k.arr().iter().any(|x| x.str() == "lib" || x.str() == "rlib"));
                 if is_lib {
                     let mut cargo_feats: Vec<String> = j.get("features").map(|a| a.arr().iter().map(|x| x.str().to_string()).collect()).unwrap_or_default();
-                    cargo_feats.sort();
+                    cargo_feats.sort_unstable();
                     cargo_sets.push((n.clone(), v.clone(), cargo_feats));
                 }
             }
@@ -1126,7 +1126,7 @@ fn run_cargo_with(pkg: &[(String, String, String)], scripts_of: &[(usize, Vec<St
             continue;
         }
         let mut ours = scripts_of[s].1.clone();
-        ours.sort();
+        ours.sort_unstable();
         if !built.iter().any(|c| **c == ours) {
             return Err(format!("--allow-c: cargo and Relax resolve `{} {}` with different features (cargo {:?}, relax {:?})", p.1, p.2, built, ours));
         }

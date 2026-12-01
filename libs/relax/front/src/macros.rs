@@ -998,7 +998,7 @@ impl MacroTable {
         let mut mods = old.mods.clone();
         let mut externs = old.externs.clone();
         let mut binds: Vec<_> = eu.into_iter().flat_map(|u| u.iter()).collect();
-        binds.sort_by(|a, b| a.0.cmp(b.0));
+        binds.sort_unstable_by(|a, b| a.0.cmp(b.0));
         for ((m, b), entries) in binds {
             // Glob-only generated modules need their parent bindings too.
             let mut p = m.as_str();
@@ -1429,7 +1429,7 @@ impl CrateScope {
                 mods.push(m.clone());
             }
         }
-        mods.sort();
+        mods.sort_unstable();
         mods.dedup();
         // child modules
         for m in &mods {

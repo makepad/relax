@@ -174,7 +174,7 @@ fn scan(ast: &Ast, toks: &[crate::lexer::Tok], items: &[ItemId], fns: &mut Vec<F
 
 /// The surface text of one source file, given the bodies to remove.
 fn emit(src: &[u8], commit: &str, mut ranges: Vec<(u32, u32)>) -> Result<Vec<u8>, String> {
-    ranges.sort();
+    ranges.sort_unstable();
     let mut out = header(commit).into_bytes();
     let mut at = 0usize;
     for (lo, hi) in ranges {
@@ -267,7 +267,7 @@ pub fn surface_text(sess: &std::sync::Arc<crate::Session>, src: &[u8], commit: &
         }
     }
     // a body nested in a removed body goes with it
-    ranges.sort();
+    ranges.sort_unstable();
     let mut outer: Vec<(u32, u32)> = Vec::new();
     for r in ranges {
         if outer.last().map_or(true, |o| r.0 >= o.1) {
