@@ -9,6 +9,7 @@
 //! walker (`W`) serves both; it keeps the attributes of the enclosing statements, arms, fields
 //! and parameters so lint levels follow rustc's lint level builder.
 
+use crate::ast::{GenericArgKind, GenericArgsKind};
 use crate::ast::*;
 use crate::lint::{self, Lint};
 use crate::parser::{ExpnKind, ParsedFile};
@@ -175,7 +176,7 @@ fn item_lints(prog: &Program, d: DefId) {
                 emit(prog, d, &NO_MANGLE_CONST_ITEMS, def.file, item.lo, "const items should never be `#[no_mangle]`");
             }
             // `pub const _: () = ..;`: the visibility has no effect
-            if pf.text(item.name) == "_" && !matches!(item.vis, Vis::Private)
+            if pf.text(item.name) == "_" && !item.vis().is_private()
                 && pf.hyg_ctxt(item.name.lo) == pf.hyg_ctxt(item.lo)
                 && !lint::external(prog, def.file, item.lo) {
                 emit(prog, d, &UNUSED_VISIBILITIES, def.file, item.lo, "visibility qualifiers have no effect on `const _` declarations");
@@ -813,12 +814,12 @@ impl<'a> W<'a> {
                 ExprKind::Block(b, label) if label.is_none() => {
                     let blk = *self.ast.block(b);
                     let stmts = self.ast.stmts(b);
-                    if stmts.len() != 1 || !self.ast.list(blk.attrs).is_empty() { return; }
+                    if stmts.len() != 1 || blk.has_attrs() { return; }
                     let expr = match stmts[0] {
                         Stmt::Expr(false, e) => e,
                         Stmt::Attrs(r) => {
                             let a = *self.ast.row(r);
-                            if a.semi { return; }
+                            if a.semi() { return; }
                             a.expr
                         }
                         _ => return,
@@ -1101,10 +1102,10 @@ impl<'a> W<'a> {
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
                 self.path(&s.path);
-                for f in ast.list(s.fields) {
-                    self.enter(f.attrs);
+                for f in ast.list(s.fields()) {
+                    self.enter(f.attrs());
                     self.expr(f.expr);
-                    self.leave(f.attrs);
+                    self.leave(f.attrs());
                 }
                 if let Some(x) = s.base.get() { self.expr(x); }
             }
@@ -1156,11 +1157,12 @@ impl<'a> W<'a> {
 
     fn block(&mut self, b: BlockId) {
         let ast = self.ast;
+        let attrs = ast.block_attrs(b);
         let blk = *ast.block(b);
-        self.enter(blk.attrs);
+        self.enter(attrs);
         self.redundant_semicolons(b, &blk);
         for s in ast.stmts(b) { self.stmt(s, &blk); }
-        self.leave(blk.attrs);
+        self.leave(attrs);
     }
 
     fn stmt(&mut self, s: &Stmt, blk: &Block) {
@@ -1168,7 +1170,7 @@ impl<'a> W<'a> {
         match *s {
             Stmt::Let(r) => {
                 let l = *ast.row(r);
-                self.enter(l.attrs);
+                self.enter(l.attrs());
                 // UnusedParens::check_stmt
                 self.pat_parens(l.pat, true, false, blk.lo);
                 if let Some(init) = l.init.get() {
@@ -1183,7 +1185,7 @@ impl<'a> W<'a> {
                 if let Some(t) = l.ty.get() { self.ty(t); }
                 if let Some(x) = l.init.get() { self.expr(x); }
                 if let Some(e) = l.else_.get() { self.block(e); }
-                self.leave(l.attrs);
+                self.leave(l.attrs());
             }
             Stmt::Expr(semi, e) => {
                 // the lint attributes of an expression statement survive cfg stripping
@@ -1205,10 +1207,10 @@ impl<'a> W<'a> {
             }
             Stmt::Attrs(r) => {
                 let a = *ast.row(r);
-                self.enter(a.attrs);
-                if !a.semi { self.both(a.expr, Ctx::BlockRetValue, false); }
+                self.enter(a.attrs());
+                if !a.semi() { self.both(a.expr, Ctx::BlockRetValue, false); }
                 self.expr(a.expr);
-                self.leave(a.attrs);
+                self.leave(a.attrs());
             }
             Stmt::Item(it) => {
                 let item = *ast.item(it);
@@ -1355,9 +1357,9 @@ impl<'a> W<'a> {
             Pat::Struct(_, path, fs) => {
                 self.path(&path);
                 for f in ast.list(fs) {
-                    self.enter(f.attrs);
+                    self.enter(f.attrs());
                     self.pat(f.pat, at);
-                    self.leave(f.attrs);
+                    self.leave(f.attrs());
                 }
             }
             Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for &x in ast.list(ps) { self.pat(x, at); },
@@ -1455,7 +1457,8 @@ impl<'a> W<'a> {
                     let Bound::Trait { path, .. } = *b else { continue };
                     let mut fn_with_explicit_ret_ty = false;
                     if let Some(seg) = ast.segs(path.segs).last() {
-                        if let Some(GenericArgs::Paren(_, ret)) = ast.gargs(seg.args()) {
+                        if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(seg.args()) {
+                            let ret = ast.row(row).ret;
                             if let Some(ret) = ret.get() {
                                 self.nb.insert(ret.0, if is_last { Nb::OneBound } else { Nb::None });
                                 fn_with_explicit_ret_ty = true;
@@ -1551,25 +1554,27 @@ impl<'a> W<'a> {
     fn generic_args(&mut self, id: GenericArgsId) {
         let ast = self.ast;
         let Some(g) = ast.gargs(id) else { return };
-        match *g {
-            GenericArgs::Angle(l) => {
+        match g.kind() {
+            GenericArgsKind::Angle(l) => {
                 for a in ast.list(l) {
-                    match *a {
-                        GenericArg::Lifetime(l) => self.lt_use(l),
-                        GenericArg::Type(t) => self.ty(t),
-                        GenericArg::Const(e) => {
+                    match a.kind() {
+                        GenericArgKind::Lifetime(l) => self.lt_use(l),
+                        GenericArgKind::Type(t) => self.ty(t),
+                        GenericArgKind::Const(e) => {
                             self.delims(false, e, Ctx::AnonConst, false);
                             self.expr(e);
                         }
-                        GenericArg::Binding(_, ga, t) => {
+                        GenericArgKind::Binding(row) => {
+                            let crate::ast::GenericBindingRow { args: ga, ty: t, .. } = *ast.row(row);
                             self.generic_args(ga);
                             self.ty(t);
                         }
-                        GenericArg::Constraint(_, _, b) => self.bounds(b),
+                        GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                     }
                 }
             }
-            GenericArgs::Paren(tys, ret) => {
+            GenericArgsKind::Paren(row) => {
+                let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
                 // `Fn(A) -> B`: the inputs are the anonymous lifetimes of a binder of the sugar
                 let binder = self.lt_fresh();
                 self.lt_rib(LRib::Anon(binder));
@@ -1993,8 +1998,8 @@ impl Collector<'_, '_> {
             match *b {
                 Bound::Lifetime(lt) => self.written(lt, Source::Outlives),
                 Bound::Use(args) => {
-                    if let Some(GenericArgs::Angle(l)) = ast.gargs(args) {
-                        for a in ast.list(*l) { if let GenericArg::Lifetime(lt) = *a { self.written(lt, Source::Precise); } }
+                    if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(args) {
+                        for a in ast.list(l) { if let GenericArgKind::Lifetime(lt) = a.kind() { self.written(lt, Source::Precise); } }
                     }
                 }
                 Bound::Trait { .. } => {}
@@ -2018,20 +2023,21 @@ impl Collector<'_, '_> {
                 self.push(Some(res), Syntax::Implicit, Source::Path, pos);
                 k += 1;
             }
-            match ast.gargs(seg.args()) {
-                Some(GenericArgs::Angle(l)) => {
-                    for a in ast.list(*l) { if let GenericArg::Lifetime(lt) = *a { self.written(lt, Source::Path); } }
-                    for a in ast.list(*l) { if let GenericArg::Type(t) = *a { self.ty(t); } }
-                    for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Binding(_, _, t) => self.ty(t),
-                            GenericArg::Constraint(_, _, b) => self.bounds(b, owner),
+            match ast.gargs_kind(seg.args()) {
+                Some(GenericArgsKind::Angle(l)) => {
+                    for a in ast.list(l) { if let GenericArgKind::Lifetime(lt) = a.kind() { self.written(lt, Source::Path); } }
+                    for a in ast.list(l) { if let GenericArgKind::Type(t) = a.kind() { self.ty(t); } }
+                    for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Binding(row) => self.ty(ast.row(row).ty),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds, owner),
                             _ => {}
                         }
                     }
                 }
-                Some(GenericArgs::Paren(tys, ret)) => {
-                    for &t in ast.list(*tys) { self.ty(t); }
+                Some(GenericArgsKind::Paren(row)) => {
+                    let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                    for &t in ast.list(tys) { self.ty(t); }
                     if let Some(r) = &ret.get() { self.ty(*r); }
                 }
                 None => {}
@@ -2146,18 +2152,20 @@ fn opaque_types(ast: &Ast, t: TyId, out: &mut Vec<TyId>) {
             }
         }
         for seg in ast.segs(p.segs) {
-            match ast.gargs(seg.args()) {
-                Some(GenericArgs::Angle(l)) => {
-                    for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Type(t) | GenericArg::Binding(_, _, t) => opaque_types(ast, t, out),
-                            GenericArg::Constraint(_, _, b) => bounds(ast, b, out),
+            match ast.gargs_kind(seg.args()) {
+                Some(GenericArgsKind::Angle(l)) => {
+                    for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Type(t) => opaque_types(ast, t, out),
+                            GenericArgKind::Binding(row) => opaque_types(ast, ast.row(row).ty, out),
+                            GenericArgKind::Constraint(row) => bounds(ast, ast.row(row).bounds, out),
                             _ => {}
                         }
                     }
                 }
-                Some(GenericArgs::Paren(tys, ret)) => {
-                    for &t in ast.list(*tys) { opaque_types(ast, t, out); }
+                Some(GenericArgsKind::Paren(row)) => {
+                    let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                    for &t in ast.list(tys) { opaque_types(ast, t, out); }
                     if let Some(r) = &ret.get() { opaque_types(ast, *r, out); }
                 }
                 None => {}
@@ -2221,16 +2229,16 @@ fn impl_trait_redundant_captures(prog: &Program, tcx: &Tcx, d: DefId) {
     for t in opaques {
         let Ty::ImplTrait(b) = *ast.ty(t) else { continue };
         let Some(args) = ast.list(b).iter().find_map(|x| if let Bound::Use(a) = *x { Some(a) } else { None }) else { continue };
-        let Some(GenericArgs::Angle(l)) = ast.gargs(args) else { continue };
+        let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(args) else { continue };
         let mut lifetimes = Vec::new();
         let mut named: Vec<String> = Vec::new();
-        for a in ast.list(*l) {
-            match *a {
-                GenericArg::Lifetime(lt) => if let Some(LifetimeRes::Param(id)) = names.named(lt.lo, lt.hi) { lifetimes.push(id) },
-                GenericArg::Type(ty) => if let Ty::Path(p) = *ast.ty(ty) {
+        for a in ast.list(l) {
+            match a.kind() {
+                GenericArgKind::Lifetime(lt) => if let Some(LifetimeRes::Param(id)) = names.named(lt.lo, lt.hi) { lifetimes.push(id) },
+                GenericArgKind::Type(ty) => if let Ty::Path(p) = *ast.ty(ty) {
                     if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.text(sg.name).to_string()); }
                 },
-                GenericArg::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind {
+                GenericArgKind::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind {
                     if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.text(sg.name).to_string()); }
                 },
                 _ => {}
@@ -2315,17 +2323,19 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
             for (i, seg) in ast.segs(p.segs).iter().enumerate() {
                 let mut k = 0;
                 while let Some(r) = self.nm.path(p.segs.lo + i as u32, k) { self.record(Some(r), xform(ctx, V::Inv)); k += 1; }
-                match ast.gargs(seg.args()) {
-                    Some(GenericArgs::Angle(l)) => for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Lifetime(lt) => { let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, V::Inv)); }
-                            GenericArg::Type(t) | GenericArg::Binding(_, _, t) => self.inv(t, ctx),
-                            GenericArg::Constraint(_, _, b) => self.bounds(b, ctx),
+                match ast.gargs_kind(seg.args()) {
+                    Some(GenericArgsKind::Angle(l)) => for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Lifetime(lt) => { let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, V::Inv)); }
+                            GenericArgKind::Type(t) => self.inv(t, ctx),
+                            GenericArgKind::Binding(row) => self.inv(ast.row(row).ty, ctx),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds, ctx),
                             _ => {}
                         }
                     },
-                    Some(GenericArgs::Paren(tys, ret)) => {
-                        for &t in ast.list(*tys) { self.inv(t, ctx); }
+                    Some(GenericArgsKind::Paren(row)) => {
+                        let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                        for &t in ast.list(tys) { self.inv(t, ctx); }
                         if let Some(r) = &ret.get() { self.inv(*r, ctx); }
                     }
                     None => {}
@@ -2351,18 +2361,18 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
                                 let v = idx.lifetimes.get(li).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                 self.record(Some(r), xform(ctx, v)); li += 1; k += 1;
                             }
-                            if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                                for a in ast.list(*l) {
-                                    match *a {
-                                        GenericArg::Lifetime(lt) => {
+                            if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                                for a in ast.list(l) {
+                                    match a.kind() {
+                                        GenericArgKind::Lifetime(lt) => {
                                             let v = idx.lifetimes.get(li).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                             let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, v)); li += 1;
                                         }
-                                        GenericArg::Type(t) => {
+                                        GenericArgKind::Type(t) => {
                                             let v = idx.types_consts.get(ti).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                             self.walk(t, xform(ctx, v)); ti += 1;
                                         }
-                                        GenericArg::Const(_) => ti += 1,
+                                        GenericArgKind::Const(_) => ti += 1,
                                         _ => {}
                                     }
                                 }
@@ -2494,16 +2504,18 @@ fn impl_trait_overcaptures(prog: &Program, tcx: &Tcx, d: DefId) {
             let ast = self.ast;
             if let Some(q) = ast.qself(&p) { self.ty(q.ty); if let Some(tp) = q.trait_path.get() { self.path(tp); } }
             for seg in ast.segs(p.segs) {
-                match ast.gargs(seg.args()) {
-                    Some(GenericArgs::Angle(l)) => for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Type(t) | GenericArg::Binding(_, _, t) => self.ty(t),
-                            GenericArg::Constraint(_, _, b) => self.bounds(b),
+                match ast.gargs_kind(seg.args()) {
+                    Some(GenericArgsKind::Angle(l)) => for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Type(t) => self.ty(t),
+                            GenericArgKind::Binding(row) => self.ty(ast.row(row).ty),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                             _ => {}
                         }
                     },
-                    Some(GenericArgs::Paren(tys, ret)) => {
-                        for &t in ast.list(*tys) { self.ty(t); }
+                    Some(GenericArgsKind::Paren(row)) => {
+                        let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
+                        for &t in ast.list(tys) { self.ty(t); }
                         if let Some(r) = &ret.get() { self.ty(*r); }
                     }
                     None => {}
@@ -2575,11 +2587,11 @@ fn ty_regions(ast: &Ast, names: &LifetimeResolution, t: TyId, out: &mut Vec<Life
             for (i, seg) in ast.segs(p.segs).iter().enumerate() {
                 let mut k = 0;
                 while let Some(r) = names.path(p.segs.lo + i as u32, k) { out.push(r); k += 1; }
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                    for a in ast.list(*l) {
-                        match *a {
-                            GenericArg::Lifetime(lt) => if let Some(r) = names.named(lt.lo, lt.hi) { out.push(r) },
-                            GenericArg::Type(t) => ty_regions(ast, names, t, out),
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                    for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Lifetime(lt) => if let Some(r) = names.named(lt.lo, lt.hi) { out.push(r) },
+                            GenericArgKind::Type(t) => ty_regions(ast, names, t, out),
                             _ => {}
                         }
                     }
@@ -2610,7 +2622,7 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
             let segs = ast.segs(p.segs);
             if let ([seg], false) = (segs, p.has_qself()) {
                 let (prog, module, file) = *cx;
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
                     let name = prog.syms.intern_late(prog.files[file as usize].text(seg.name));
                     if let Some(a) = prog.lookup_in_scope(module, name, true) {
                         let adef = prog.def(a);
@@ -2623,7 +2635,7 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
                                 _ => None,
                             };
                             if let Some(g) = g {
-                                let targs: Vec<TyId> = ast.list(*l).iter().filter_map(|a| if let GenericArg::Type(t) = *a { Some(t) } else { None }).collect();
+                                let targs: Vec<TyId> = ast.list(l).iter().filter_map(|a| if let GenericArgKind::Type(t) = a.kind() { Some(t) } else { None }).collect();
                                 let tparams: Vec<&GenericParam> = aast.list(g.params).iter().filter(|p| matches!(p.kind, GenericParamKind::Type(..))).collect();
                                 let apf = &prog.files[adef.file as usize];
                                 for (t, p) in targs.iter().zip(tparams) {
@@ -2641,8 +2653,8 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
                 }
             }
             for seg in segs {
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                    for a in ast.list(*l) { if let GenericArg::Type(t) = *a { wf_edges(cx, names, t, edges); } }
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                    for a in ast.list(l) { if let GenericArgKind::Type(t) = a.kind() { wf_edges(cx, names, t, edges); } }
                 }
             }
         }

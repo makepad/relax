@@ -1374,10 +1374,10 @@ impl<'a> Fcx<'a> {
         // rustc probe.rs keeps such candidates for diagnostics only, so an accessible trait item wins)
         if def.is_pub {
             // `pub`, `pub(super)`, `pub(in path)`: inside that module only
-            let vis = &self.prog.files[def.file as usize].ast.item(def.item).vis;
+            let vis = &self.prog.files[def.file as usize].ast.item(def.item).vis();
             // (no written visibility on a pub def: inherited -- a trait's items, a variant)
-            return match vis {
-                crate::ast::Vis::Pub | crate::ast::Vis::Private => true,
+            return match vis.kind() {
+                crate::ast::VisKind::Pub | crate::ast::VisKind::Private => true,
                 _ => match self.prog.vis_module(def.file, def.scope, vis) {
                     Some(m) => self.prog.mod_within(self.module, m),
                     None => true,
@@ -3356,7 +3356,9 @@ impl<'a> Fcx<'a> {
                 }
             }
             ExprKind::Struct(row) => {
-                let crate::ast::StructRow { path, fields, .. } = *self.ast().row(row);
+                let row = self.ast().row(row);
+                let crate::ast::StructRow { path, .. } = *row;
+                let fields = row.fields();
                 let r = self.resolve_struct_path(&path);
                 self.b.res.insert(a.0, r);
                 if let Res::Def(d) = r {
@@ -3493,10 +3495,10 @@ impl<'a> Fcx<'a> {
     /// The lifetime arguments written on segment `i` of `path`.
     fn seg_lifetimes(&mut self, path: &Path, i: usize) -> Vec<crate::types::RegionId> {
         let mut out = Vec::new();
-        let Some(GenericArgs::Angle(v)) = self.ast().segs(path.segs).get(i).and_then(|s| self.ast().gargs(s.args())) else { return out };
-        for a in self.ast().list(*v) {
-            if let GenericArg::Lifetime(lt) = a {
-                out.push(self.env.regions.resolve(Some(&self.infcx), &self.tcx.tys, self.prog, self.file, Some(*lt)));
+        let Some(GenericArgsKind::Angle(v)) = self.ast().segs(path.segs).get(i).and_then(|s| self.ast().gargs_kind(s.args())) else { return out };
+        for a in self.ast().list(v) {
+            if let GenericArgKind::Lifetime(lt) = a.kind() {
+                out.push(self.env.regions.resolve(Some(&self.infcx), &self.tcx.tys, self.prog, self.file, Some(lt)));
             }
         }
         out
@@ -4293,9 +4295,9 @@ impl<'a> Fcx<'a> {
             let env = self.env.clone();
             let explicit = self.tcx.lower_generic_args(&self.cx.with_infcx(&self.infcx), prog, self.file, self.module, &env, tp);
             // `<T as Trait<_>>`: an inferred trait argument is an inference variable
-            let written: Vec<crate::ast::TyId> = match self.ast().segs(tp.segs).last().and_then(|s| self.ast().gargs(s.args())) {
-                Some(GenericArgs::Angle(v)) => self.ast().list(*v).iter().filter_map(|g| match g {
-                    GenericArg::Type(t) => Some(*t),
+            let written: Vec<crate::ast::TyId> = match self.ast().segs(tp.segs).last().and_then(|s| self.ast().gargs_kind(s.args())) {
+                Some(GenericArgsKind::Angle(v)) => self.ast().list(v).iter().filter_map(|g| match g.kind() {
+                    GenericArgKind::Type(t) => Some(t),
                     _ => None,
                 }).collect(),
                 _ => Vec::new(),
@@ -5241,7 +5243,7 @@ impl<'a> Fcx<'a> {
         use crate::tcx::arg_count::ArgPosition;
         let prog = self.prog;
         // (only a crate whose errors are reported validates; a call without written arguments has nothing to count)
-        if !matches!(self.ast().gargs(args), Some(GenericArgs::Angle(_))) || !self.tcx.validates(prog, self.file) { return true; }
+        if !matches!(self.ast().gargs_kind(args), Some(GenericArgsKind::Angle(_))) || !self.tcx.validates(prog, self.file) { return true; }
         let mut def = def;
         let mut kind = prog.def(def).kind;
         if kind == DefKind::Variant { def = prog.def(def).parent; kind = prog.def(def).kind; }
@@ -5260,8 +5262,8 @@ impl<'a> Fcx<'a> {
         let ast = self.ast();
         // prohibit_explicit_late_bound_lifetimes
         if late_bound {
-            if let Some(GenericArgs::Angle(v)) = ast.gargs(args) {
-                let lts: Vec<Ident> = ast.list(*v).iter().filter_map(|a| if let GenericArg::Lifetime(l) = *a { Some(l) } else { None }).collect();
+            if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(args) {
+                let lts: Vec<Ident> = ast.list(v).iter().filter_map(|a| if let GenericArgKind::Lifetime(l) = a.kind() { Some(l) } else { None }).collect();
                 if let Some(first) = lts.first() {
                     let msg = "cannot specify lifetime arguments explicitly if late bound lifetime parameters are present";
                     if !method && Some(lts.len()) != early {
@@ -5273,12 +5275,12 @@ impl<'a> Fcx<'a> {
             }
         }
         let counts = self.tcx.own_generic_counts(prog, def, early);
-        let errs = self.tcx.check_generic_arg_count(prog, def, ast.gargs(args), ast, counts, pos, !matches!(ast.gargs(args), Some(GenericArgs::Angle(_))), late_bound);
+        let errs = self.tcx.check_generic_arg_count(prog, def, ast.gargs(args), ast, counts, pos, !matches!(ast.gargs_kind(args), Some(GenericArgsKind::Angle(_))), late_bound);
         for e in &errs { self.err(lo, e.clone()); }
         let mut ok = errs.is_empty();
         // associated item constraints belong to trait paths only
-        if let Some(GenericArgs::Angle(v)) = ast.gargs(args) {
-            if ast.list(*v).iter().any(|a| matches!(a, GenericArg::Binding(..) | GenericArg::Constraint(..))) {
+        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(args) {
+            if ast.list(v).iter().any(|a| matches!(a.kind(), GenericArgKind::Binding(..) | GenericArgKind::Constraint(..))) {
                 self.err(lo, "E0229: associated item constraints are not allowed here".to_string());
                 ok = false;
             }
@@ -5292,12 +5294,12 @@ impl<'a> Fcx<'a> {
         let (args_id, lo) = (seg.args(), seg.name.lo);
         if !self.check_seg_arg_count(args_id, def, lo, false) { return None; }
         let mut out = Vec::new();
-        if let GenericArgs::Angle(v) = a {
+        if let GenericArgsKind::Angle(v) = a.kind() {
             // hir_ty_lowering/generics.rs: arguments beyond the declared parameters are not
             // lowered (E0107 reports them)
             let declared = self.tcx.generic_indices_of(self.prog, def).types_consts.len();
-            for g in self.ast().list(*v) {
-                if offset + out.len() >= declared && !matches!(g, GenericArg::Lifetime(_) | GenericArg::Binding(..) | GenericArg::Constraint(..)) {
+            for g in self.ast().list(v) {
+                if offset + out.len() >= declared && !matches!(g.kind(), GenericArgKind::Lifetime(_) | GenericArgKind::Binding(..) | GenericArgKind::Constraint(..)) {
                     break;
                 }
                 if let Some(lt) = self.generic_arg(g, def, offset + out.len()) {
@@ -5312,20 +5314,20 @@ impl<'a> Fcx<'a> {
     fn generic_arg(&mut self, g: &GenericArg, def: DefId, index: usize) -> Option<TyId> {
         let prog = self.prog;
         let env = self.env.clone();
-        match g {
-            GenericArg::Type(t) => {
-                if let Ty::Infer = prog.files[self.file as usize].ast.ty(*t) {
+        match g.kind() {
+            GenericArgKind::Type(t) => {
+                if let Ty::Infer = prog.files[self.file as usize].ast.ty(t) {
                     return Some(self.fresh_arg(def, index));
                 }
                 // a generic parameter a constant may not name (`size_of::<T>()`, `id::<N>()` in an
                 // array length): collection reported it, and rustc lowers the argument as an error
-                let restricted = match prog.files[self.file as usize].ast.ty(*t) {
+                let restricted = match prog.files[self.file as usize].ast.ty(t) {
                     Ty::Path(p) => prog.const_param_restricted(self.b.def, self.file, p.lo),
                     _ => false,
                 };
                 let (lt, errors) = if restricted { self.infcx.set_tainted_by_errors(); (self.tcx.tys.error, Vec::new()) }
                     else { self.tcx.with_errors(&self.cx.with_infcx(&self.infcx), ||
-                        self.tcx.type_or_const_arg(&self.cx.with_infcx(&self.infcx), prog, self.file, self.module, &env, *t)) };
+                        self.tcx.type_or_const_arg(&self.cx.with_infcx(&self.infcx), prog, self.file, self.module, &env, t)) };
                 let clean = errors.is_empty();
                 for error in errors { if !self.b.errors.contains(&error) { self.b.errors.push(error); } }
                 // FnCtxt::lower_ty: every explicit type argument is well formed
@@ -5340,21 +5342,21 @@ impl<'a> Fcx<'a> {
                         else { "E0747: type provided when a constant was expected" }
                     } else { "E0747: constant provided when a type was expected" };
                     // (generics.rs generic_arg_mismatch_err: at the argument, a path's start)
-                    let at = match prog.files[self.file as usize].ast.ty(*t) { Ty::Path(p) => p.lo, _ => self.last_lo };
+                    let at = match prog.files[self.file as usize].ast.ty(t) { Ty::Path(p) => p.lo, _ => self.last_lo };
                     self.err(at, message.into());
                     return Some(if expected_const { self.tcx.tys.intern(TyKind::Const(self.tcx.tys.intern_const(crate::consts::ConstKind::Error))) } else { self.tcx.tys.error });
                 }
                 Some(lt)
             }
-            GenericArg::Const(e) => {
+            GenericArgKind::Const(e) => {
                 let declaration = self.tcx.declaration_env(prog, def);
                 let Some(&(_, file, ty)) = declaration.consts.iter().find(|c| c.0 as usize == index) else {
                     self.err(self.last_lo, "E0747: constant provided when a type was expected".into());
                     return Some(self.tcx.tys.error);
                 };
                 let expected = self.tcx.lower_ty(&self.cx.with_infcx(&self.infcx), prog, file, prog.def(def).scope, &declaration, ty);
-                let ct = if crate::tcx::is_infer_len(self.ast(), *e) { self.infcx.next_const_var() }
-                    else { self.tcx.lower_const_arg(prog, self.file, &env, *e, expected) };
+                let ct = if crate::tcx::is_infer_len(self.ast(), e) { self.infcx.next_const_var() }
+                    else { self.tcx.lower_const_arg(prog, self.file, &env, e, expected) };
                 let lt = self.tcx.tys.intern(TyKind::Const(ct));
                 Some(lt)
             }
@@ -5520,7 +5522,7 @@ impl<'a> Fcx<'a> {
         let st = self.shallow(ty);
         if matches!(self.tcx.tys.kind(st), TyKind::Never) { return; }
         let blk = self.ast().block(b);
-        let tail = match self.ast().list(blk.stmts).last() { Some(Stmt::Expr(false, e)) => Some(*e), _ => None };
+        let tail = match self.ast().list(blk.stmts()).last() { Some(Stmt::Expr(false, e)) => Some(*e), _ => None };
         let pos = match tail { Some(e) => self.ast().expr(e).lo, None => blk.lo };
         self.coerce_or_unify(ty, unit, tail, pos);
     }
@@ -5541,16 +5543,18 @@ impl<'a> Fcx<'a> {
             self.item_blocks.push((m, saved_scope));
         }
         let mut result = self.tcx.tys.unit;
-        let n = blk.stmts.len();
+        let n = blk.stmts().len();
         let mut diverged = false;
-        for (i, s) in self.ast().list(blk.stmts).iter().enumerate() {
+        for (i, s) in self.ast().list(blk.stmts()).iter().enumerate() {
             if i > 0 {
                 self.retry_goals(false);
             }
             match s {
                 Stmt::Let(r) => {
-                    let crate::ast::LetStmt { attrs, pat, ty, init, else_, .. } = self.ast().row(*r);
-                    if !self.active(*attrs) {
+                    let row = self.ast().row(*r);
+                    let crate::ast::LetStmt { pat, ty, init, else_, .. } = row;
+                    let attrs = row.attrs();
+                    if !self.active(attrs) {
                         continue;
                     }
                     // the annotation normalized in this body's inference context (rustc
@@ -5682,7 +5686,7 @@ impl<'a> Fcx<'a> {
         self.item_blocks.truncate(saved_blocks);
         if diverged {
             self.diverges = true;
-            let tail_is_expr = n > 0 && matches!(self.ast().list(blk.stmts)[n - 1], Stmt::Expr(false, _));
+            let tail_is_expr = n > 0 && matches!(self.ast().list(blk.stmts())[n - 1], Stmt::Expr(false, _));
             if !tail_is_expr {
                 return self.tcx.tys.never;
             }
@@ -6788,7 +6792,10 @@ impl<'a> Fcx<'a> {
                 self.check_method(e, *recv, *name, *turbofish, self.ast().list(*args), lo)
             }
             ExprKind::Struct(row) => {
-                let crate::ast::StructRow { path, fields, base, rest } = self.ast().row(*row);
+                let row = self.ast().row(*row);
+                let crate::ast::StructRow { path, base, .. } = row;
+                let fields = row.fields();
+                let rest = row.rest();
                 let r = self.resolve_struct_path(path);
                 self.b.res.insert(e.0, r);
                 let d = match r {
@@ -6821,7 +6828,7 @@ impl<'a> Fcx<'a> {
                 }
                 let base = base.get();
                 let mut given: Vec<u32> = Vec::new();
-                for fe in self.ast().list(*fields).iter() {
+                for fe in self.ast().list(fields).iter() {
                     let fname = self.sym(fe.name);
                     let fname = if fe.name.hi > fe.name.lo && self.text(fe.name).as_bytes()[0].is_ascii_digit() {
                         crate::ast::tuple_index(self.text(fe.name)).map_or(u32::MAX - 1, |n| n | 0x8000_0000)
@@ -6881,10 +6888,10 @@ impl<'a> Fcx<'a> {
                         }
                     }
                 }
-                if *rest {
+                if rest {
                     self.struct_defaults(e, d, adt_ty, vi, &given, lo);
                 } else if base.is_none() {
-                    let n = self.ast().list(*fields).len();
+                    let n = self.ast().list(fields).len();
                     self.missing_fields(adt_ty, vi, &given, n, lo);
                 }
                 adt_ty
@@ -6980,7 +6987,7 @@ impl<'a> Fcx<'a> {
         let ast = self.ast();
         let blk = ast.block(b);
         let mut found = false;
-        for s in ast.list(blk.stmts) {
+        for s in ast.list(blk.stmts()) {
             match s {
                 Stmt::Expr(_, e) => found = found || self.expr_has_break(*e, 0, label),
                 Stmt::Let(r) => if let Some(e) = &ast.row(*r).init.get() { found = found || self.expr_has_break(*e, 0, label) },
@@ -8169,8 +8176,8 @@ impl<'a> Fcx<'a> {
         let own = sig.n_generics - sig.n_parent_generics;
         let mut tf = Vec::new();
         let turbofish_ok = self.check_seg_arg_count(turbofish, item, lo, true);
-        if let (true, Some(GenericArgs::Angle(v))) = (turbofish_ok, self.ast().gargs(turbofish)) {
-            for g in self.ast().list(*v) {
+        if let (true, Some(GenericArgsKind::Angle(v))) = (turbofish_ok, self.ast().gargs_kind(turbofish)) {
+            for g in self.ast().list(v) {
                 if let Some(lt) = self.generic_arg(g, item, self.tcx.fn_sig(self.prog, item).unwrap().n_parent_generics as usize + tf.len()) {
                     tf.push(lt);
                 }
@@ -8524,8 +8531,8 @@ impl<'a> Fcx<'a> {
         let error = self.tcx.tys.error;
         let mut tf = Vec::new();
         let turbofish_ok = self.check_seg_arg_count(turbofish, item, lo, true);
-        if let (true, Some(GenericArgs::Angle(v))) = (turbofish_ok, self.ast().gargs(turbofish)) {
-            for g in self.ast().list(*v) {
+        if let (true, Some(GenericArgsKind::Angle(v))) = (turbofish_ok, self.ast().gargs_kind(turbofish)) {
+            for g in self.ast().list(v) {
                 if let Some(lt) = self.generic_arg(g, item, self.tcx.fn_sig(self.prog, item).unwrap().n_parent_generics as usize + tf.len()) {
                     tf.push(lt);
                 }

@@ -154,7 +154,7 @@ fn unparen(ast: &Ast, mut e: ExprId) -> ExprId {
 fn block_tail(ast: &Ast, b: BlockId) -> Option<ExprId> {
     match *ast.stmts(b).last()? {
         Stmt::Expr(false, e) => Some(e),
-        Stmt::Attrs(r) => { let a = *ast.row(r); if a.semi { None } else { Some(a.expr) } }
+        Stmt::Attrs(r) => { let a = *ast.row(r); if a.semi() { None } else { Some(a.expr) } }
         _ => None,
     }
 }
@@ -471,10 +471,10 @@ impl<'a> Visitor<'a> for L2<'a> {
     fn block(&mut self, b: BlockId) {
         let ast = self.ast;
         let reset = std::mem::replace(&mut self.reset_block, false);
-        let blk = *ast.block(b);
+        let attrs = ast.block_attrs(b);
         let saved_module = self.module;
         if let Some(&m) = self.prog.block_mods.get(&(self.body.file, b.0)) { self.module = m; }
-        self.enter_attrs(blk.attrs);
+        self.enter_attrs(attrs);
         let saved = self.inside_call_args;
         let stmts = ast.stmts(b);
         for (i, s) in stmts.iter().enumerate() {
@@ -485,7 +485,7 @@ impl<'a> Visitor<'a> for L2<'a> {
             self.stmt(s, b);
         }
         self.inside_call_args = saved;
-        self.leave_attrs(blk.attrs);
+        self.leave_attrs(attrs);
         self.module = saved_module;
     }
 
@@ -813,7 +813,7 @@ impl<'a> L2<'a> {
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => kids.extend_from_slice(ast.list(xs)),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                kids.extend(ast.list(s.fields).iter().map(|f| f.expr));
+                kids.extend(ast.list(s.fields()).iter().map(|f| f.expr));
                 if let Some(b) = s.base.get() { kids.push(b); }
             }
             ExprKind::Range(a, b, _) => { if let Some(x) = a.get() { kids.push(x); } if let Some(x) = b.get() { kids.push(x); } }

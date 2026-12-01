@@ -3118,7 +3118,7 @@ impl Program {
                 }
             }
             // a module's visibility is its text's (an edit may widen it: reload::classify)
-            let vis_pub = (d.kind == DefKind::Mod && matches!(it.kind, ItemKind::Mod(_))).then(|| !matches!(it.vis, Vis::Private));
+            let vis_pub = (d.kind == DefKind::Mod && matches!(it.kind, ItemKind::Mod(_))).then(|| !it.vis().is_private());
             let d = &mut self.defs[di];
             d.file = to;
             d.item = ItemId(ni);
@@ -3225,7 +3225,7 @@ impl Program {
             }
             self.reject_specialization(file, iid, None, false);
             let it_name = self.files[file as usize].ast.item(iid).name;
-            let is_pub = !matches!(self.files[file as usize].ast.item(iid).vis, Vis::Private);
+            let is_pub = !self.files[file as usize].ast.item(iid).vis().is_private();
             let name = self.ident(file, it_name);
             // take a cheap descriptor of the kind to avoid holding a borrow
             let kind = item_tag(&self.files[file as usize].ast.item(iid).kind);
@@ -3462,7 +3462,7 @@ impl Program {
                         self.reject_specialization(file, si, None, true);
         let n = self.files[file as usize].ast.item(si).name;
                         let sn = self.ident(file, n);
-                        let ip = !matches!(self.files[file as usize].ast.item(si).vis, Vis::Private);
+                        let ip = !self.files[file as usize].ast.item(si).vis().is_private();
                         let k = match &self.files[file as usize].ast.item(si).kind {
                             ItemKind::Fn(..) => DefKind::ForeignFn,
                             ItemKind::Static(..) => DefKind::ForeignStatic,
@@ -3596,7 +3596,7 @@ impl Program {
     fn reject_specialization(&mut self, file: u32, item: ItemId, owner: Option<DefId>, foreign: bool) {
         let ast = &self.files[file as usize].ast;
         let it = ast.item(item);
-        if !it.default_ { return; }
+        if !it.is_default() { return; }
         const FORBIDDEN: &str = "`default` is only allowed on items in trait impls";
         let message = match owner {
             None if matches!(it.kind, ItemKind::Impl { .. }) => "E0658: specialization is experimental".to_string(),
@@ -3635,7 +3635,7 @@ impl Program {
         self.reject_specialization(file, si, Some(owner), false);
         let n = self.files[file as usize].ast.item(si).name;
         let name = self.ident(file, n);
-        let is_pub = !matches!(self.files[file as usize].ast.item(si).vis, Vis::Private);
+        let is_pub = !self.files[file as usize].ast.item(si).vis().is_private();
         let kind = match &self.files[file as usize].ast.item(si).kind {
             ItemKind::Fn(..) => DefKind::AssocFn,
             ItemKind::Const(..) => DefKind::AssocConst,
@@ -4090,7 +4090,7 @@ impl Program {
         let Some(f) = self.files.get(im.file as usize) else { return Some(self.mods[im.module as usize].normal) };
         let item = f.ast.items.iter().find(|it| it.lo == im.pos && matches!(it.kind, ItemKind::Use { .. } | ItemKind::ExternCrate(_)));
         match item {
-            Some(it) => self.vis_module(im.file, im.module, &it.vis),
+            Some(it) => self.vis_module(im.file, im.module, &it.vis()),
             None => Some(self.mods[im.module as usize].normal),
         }
     }
@@ -5300,13 +5300,13 @@ impl Program {
     /// `pub(super)` the parent, `pub(in path)` that module (rustc ty::Visibility::Restricted).
     pub fn vis_module(&self, file: u32, scope: u32, vis: &Vis) -> Option<u32> {
         let normal = self.mods[scope as usize].normal;
-        match vis {
-            Vis::Pub => None,
-            Vis::Private | Vis::SelfMod => Some(normal),
-            Vis::Crate => Some(self.crates[self.mods[normal as usize].krate as usize].root_mod),
-            Vis::Super => Some(self.mods[normal as usize].parent_mod.map_or(normal, |p| self.mods[p as usize].normal)),
-            Vis::In(p) => {
-                let p = self.files[file as usize].ast.row(*p);
+        match vis.kind() {
+            VisKind::Pub => None,
+            VisKind::Private | VisKind::SelfMod => Some(normal),
+            VisKind::Crate => Some(self.crates[self.mods[normal as usize].krate as usize].root_mod),
+            VisKind::Super => Some(self.mods[normal as usize].parent_mod.map_or(normal, |p| self.mods[p as usize].normal)),
+            VisKind::In(p) => {
+                let p = self.files[file as usize].ast.row(p);
                 let segs = path_segs(self, file, p);
                 let d = self.resolve_mod_path(normal, p.global(), &segs, false, false)?;
                 if self.def(d).kind == DefKind::Mod {
@@ -5976,25 +5976,28 @@ pub fn blocks_in_path(ast: &Ast, p: &Path, out: &mut Vec<BlockId>) {
 }
 
 pub fn blocks_in_gargs(ast: &Ast, id: GenericArgsId, out: &mut Vec<BlockId>) {
-    match ast.gargs(id) {
-        Some(GenericArgs::Angle(v)) => {
-            for a in ast.list(*v) {
-                match a {
-                    GenericArg::Type(t) => blocks_in_ty(ast, *t, out),
-                    GenericArg::Const(e) => blocks_in_expr(ast, *e, out),
-                    GenericArg::Binding(_, ga, t) => {
-                        blocks_in_gargs(ast, *ga, out);
-                        blocks_in_ty(ast, *t, out);
+    match ast.gargs_kind(id) {
+        Some(GenericArgsKind::Angle(v)) => {
+            for a in ast.list(v) {
+                match a.kind() {
+                    GenericArgKind::Type(t) => blocks_in_ty(ast, t, out),
+                    GenericArgKind::Const(e) => blocks_in_expr(ast, e, out),
+                    GenericArgKind::Binding(row) => {
+                        let row = ast.row(row);
+                        blocks_in_gargs(ast, row.args, out);
+                        blocks_in_ty(ast, row.ty, out);
                     }
-                    GenericArg::Constraint(_, ga, b) => {
-                        blocks_in_gargs(ast, *ga, out);
-                        blocks_in_bounds(ast, *b, out);
+                    GenericArgKind::Constraint(row) => {
+                        let row = ast.row(row);
+                        blocks_in_gargs(ast, row.args, out);
+                        blocks_in_bounds(ast, row.bounds, out);
                     }
-                    GenericArg::Lifetime(_) => {}
+                    GenericArgKind::Lifetime(_) => {}
                 }
             }
         }
-        Some(GenericArgs::Paren(ps, r)) => {
+        Some(GenericArgsKind::Paren(row)) => {
+            let ParenArgsRow { inputs: ps, ret: r } = ast.row(row);
             for x in ast.list(*ps) { blocks_in_ty(ast, *x, out); }
             if let Some(r) = &r.get() { blocks_in_ty(ast, *r, out); }
         }
@@ -6187,9 +6190,11 @@ pub fn blocks_in_expr(ast: &Ast, e: ExprId, out: &mut Vec<BlockId>) {
             }
         }
         ExprKind::Struct(row) => {
-            let StructRow { path, fields, base, .. } = ast.row(*row);
+            let row = ast.row(*row);
+            let StructRow { path, base, .. } = row;
+            let fields = row.fields();
             blocks_in_path(ast, path, out);
-            for f in ast.list(*fields) {
+            for f in ast.list(fields) {
                 blocks_in_expr(ast, f.expr, out);
             }
             if let Some(b) = base.get() {
@@ -6297,11 +6302,13 @@ pub fn strip_cfg_nodes(ast: &mut Ast, src: Src, cfg: &CfgSet) {
         strip_attrs_list(src, cfg, ast.closure_params.vec_mut(), ast.base[12], (&ast.attrs, ast.base[21]), &mut row.params, |p| p.attrs);
     }
     for row in ast.struct_exprs.iter_mut() {
-        strip_attrs_list(src, cfg, ast.field_exprs.vec_mut(), ast.base[10], (&ast.attrs, ast.base[21]), &mut row.fields, |f| f.attrs);
+        let mut fields = row.fields();
+        strip_attrs_list(src, cfg, ast.field_exprs.vec_mut(), ast.base[10], (&ast.attrs, ast.base[21]), &mut fields, |f| f.attrs());
+        row.set_fields(fields);
     }
     for x in ast.pats.iter_mut() {
         if let Pat::Struct(_, _, fields) = x {
-            strip_attrs_list(src, cfg, ast.field_pats.vec_mut(), ast.base[13], (&ast.attrs, ast.base[21]), fields, |f| f.attrs);
+            strip_attrs_list(src, cfg, ast.field_pats.vec_mut(), ast.base[13], (&ast.attrs, ast.base[21]), fields, |f| f.attrs());
         }
     }
 }
@@ -7029,29 +7036,29 @@ fn walk_body_block(ast_m: &mut Ast, src: Src, cfg: &CfgSet, b: BlockId, out: &mu
 /// cfg-strips the statements of a fn-body block.
 fn strip_cfg_stmts(ast: &mut Ast, src: Src, cfg: &CfgSet, b: BlockId) {
     let blk = ast.block(b);
-    let needs = ast.list(blk.stmts).iter().any(|s| matches!(s, Stmt::Attrs(..)) || matches!(s, Stmt::Let(r) if !ast.row(*r).attrs.is_empty()));
+    let needs = ast.list(blk.stmts()).iter().any(|s| matches!(s, Stmt::Attrs(..)) || matches!(s, Stmt::Let(r) if !ast.row(*r).attrs().is_empty()));
     if !needs {
         return;
     }
-    let mut out = Vec::with_capacity(blk.stmts.len());
+    let mut out = Vec::with_capacity(blk.stmts().len());
     let mut kept_attrs = Vec::new();
-    for s in ast.list(blk.stmts) {
+    for s in ast.list(blk.stmts()) {
         match s {
             Stmt::Attrs(r) => {
-                let AttrsStmt { attrs, expr, semi } = *ast.row(*r);
-                if crate::cfg::active(src, ast.list(attrs), cfg) {
-                    out.push(Stmt::Expr(semi, expr));
+                let row = ast.row(*r);
+                if crate::cfg::active(src, ast.list(row.attrs()), cfg) {
+                    out.push(Stmt::Expr(row.semi(), row.expr));
                     // the statement's attributes are kept for the lint passes (lint levels, and the
                     // fact that a value had attributes: `#[cfg(..)] { x }` is not an unused-braces case)
-                    kept_attrs.push(AttrsStmt { attrs, expr, semi });
+                    kept_attrs.push(*row);
                 }
             }
-            Stmt::Let(r) if { let attrs = ast.row(*r).attrs; !attrs.is_empty() && !crate::cfg::active(src, ast.list(attrs), cfg) } => {}
+            Stmt::Let(r) if { let attrs = ast.row(*r).attrs(); !attrs.is_empty() && !crate::cfg::active(src, ast.list(attrs), cfg) } => {}
             s => out.push(*s),
         }
     }
     let l = ast.push_list(out);
-    ast.block_mut(b).stmts = l;
+    ast.block_mut(b).set_stmts(l);
     ast.stmt_attrs.extend_from_slice(&kept_attrs);
 }
 

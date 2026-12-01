@@ -367,7 +367,7 @@ impl<'a> Cx<'a> {
                     let Some(field) = self.field_index(adt, variant, fp.name) else { return self.pat_unresolved(span, "unknown field in a struct pattern") };
                     let mut pattern = self.lower_pattern(fp.pat)?;
                     if let PatKind::Binding { is_shorthand, .. } = &mut pattern.kind {
-                        *is_shorthand = fp.shorthand;
+                        *is_shorthand = fp.is_shorthand();
                     }
                     subpatterns.push(FieldPat { field: FieldIdx(field), pattern });
                 }

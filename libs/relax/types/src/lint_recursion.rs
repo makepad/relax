@@ -422,7 +422,7 @@ impl<'a> Rec<'a> {
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => self.exprs(xs),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) { if !self.ev(f.expr) { return false; } }
+                for f in ast.list(s.fields()) { if !self.ev(f.expr) { return false; } }
                 match s.base.get() { Some(b) => self.ev(b), None => true }
             }
             ExprKind::Range(a, b, _) => {

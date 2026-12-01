@@ -948,7 +948,7 @@ impl<'a> Lcx<'a> {
                 }
             }
             ExprKind::Struct(row) => {
-                for f in ast.list(ast.row(*row).fields) {
+                for f in ast.list(ast.row(*row).fields()) {
                     self.collect_extending(f.expr, out, super_lets);
                 }
             }
@@ -981,9 +981,9 @@ impl<'a> Lcx<'a> {
         if let Some(Stmt::Expr(false, x)) = ast.stmts(b).last() {
             self.collect_extending(*x, out, super_lets);
         }
-        let stmts = ast.block(b).stmts;
+        let stmts = ast.block(b).stmts();
         for (i, s) in ast.list(stmts).iter().enumerate() {
-            if matches!(s, Stmt::Let(r) if ast.row(*r).super_) {
+            if matches!(s, Stmt::Let(r) if ast.row(*r).is_super()) {
                 super_lets.push(stmts.lo + i as u32);
             }
         }

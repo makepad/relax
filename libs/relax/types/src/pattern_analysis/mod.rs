@@ -375,7 +375,7 @@ impl<'a> Cx<'a> {
                 let vi = if let Ctor::Variant(i) = ctor { i } else { 0 };
                 let tys = self.ctor_sub_tys(&ctor, t);
                 let mut fields = Vec::new();
-                for fe in ast.list(ast.row(row).fields) {
+                for fe in ast.list(ast.row(row).fields()) {
                     let idx = self.field_index(ad, vi, fe.name)?;
                     let (ft, _) = *tys.get(idx)?;
                     fields.push((idx, self.lower_assignee(fe.expr, ft, depth + 1)?));

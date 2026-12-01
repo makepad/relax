@@ -1,4 +1,5 @@
 // ported from N:rustc_hir_analysis/src/collect/resolve_bound_vars.rs @8d1a764
+use crate::ast::{GenericArgKind, GenericArgsKind};
 use super::*;
 use super::lifetime_resolve::{LifetimeDecl, LifetimeRes, LifetimeResolution};
 use crate::types::{BoundVar, BoundRegionKind};
@@ -299,14 +300,14 @@ impl BoundVarContext<'_> {
     fn check_precise_captures(&mut self, bounds: ast::List<ast::Bound>) {
         let ast = &self.prog.files[self.file as usize].ast;
         let Some(args) = ast.list(bounds).iter().find_map(|b| if let ast::Bound::Use(a) = b { Some(*a) } else { None }) else { return };
-        let Some(GenericArgs::Angle(list)) = ast.gargs(args) else { return };
+        let Some(GenericArgsKind::Angle(list)) = ast.gargs_kind(args) else { return };
         let text = |i: ast::Ident| self.prog.files[self.file as usize].text(i).to_string();
         let mut seen: Vec<String> = Vec::new();
         let mut first_non_lifetime = false;
-        for arg in ast.list(*list) {
-            let (name, pos, lifetime) = match *arg {
-                GenericArg::Lifetime(lt) => (text(lt), lt.lo, true),
-                GenericArg::Type(t) => match ast.ty(t) {
+        for arg in ast.list(list) {
+            let (name, pos, lifetime) = match arg.kind() {
+                GenericArgKind::Lifetime(lt) => (text(lt), lt.lo, true),
+                GenericArgKind::Type(t) => match ast.ty(t) {
                     ast::Ty::Path(p) if p.no_qself() && ast.segs(p.segs).len() == 1 => { let seg = ast.segs(p.segs)[0]; (text(seg.name), seg.name.lo, false) }
                     _ => continue,
                 },
@@ -392,20 +393,30 @@ impl LifetimeCollector<'_> {
     }
     fn named(&mut self, name: ast::Ident) { self.lifetime(LifetimeKey::Named(name.lo, name.hi)); }
     fn generic_arg(&mut self, arg: ast::GenericArg) {
-        match arg {
-            GenericArg::Lifetime(name) => self.named(name),
-            GenericArg::Type(ty) => self.ty(ty),
-            GenericArg::Binding(_, args, ty) => { self.args(args); self.ty(ty); }
-            GenericArg::Constraint(_, args, bounds) => { self.args(args); self.bounds(bounds); },
-            GenericArg::Const(_) => {}
+        let ast = &self.prog.files[self.prog.def(self.owner).file as usize].ast;
+        match arg.kind() {
+            GenericArgKind::Lifetime(name) => self.named(name),
+            GenericArgKind::Type(ty) => self.ty(ty),
+            GenericArgKind::Binding(row) => {
+                let crate::ast::GenericBindingRow { args, ty, .. } = *ast.row(row);
+                self.args(args);
+                self.ty(ty);
+            }
+            GenericArgKind::Constraint(row) => {
+                let crate::ast::GenericConstraintRow { args, bounds, .. } = *ast.row(row);
+                self.args(args);
+                self.bounds(bounds);
+            }
+            GenericArgKind::Const(_) => {}
         }
     }
     fn args(&mut self, args: ast::GenericArgsId) {
         let ast = &self.prog.files[self.prog.def(self.owner).file as usize].ast;
-        match ast.gargs(args) {
-            Some(GenericArgs::Angle(arguments)) => for &arg in ast.list(*arguments) { self.generic_arg(arg); },
-            Some(GenericArgs::Paren(inputs, output)) => {
-                for &ty in ast.list(*inputs) { self.ty(ty); }
+        match ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(arguments)) => for &arg in ast.list(arguments) { self.generic_arg(arg); },
+            Some(GenericArgsKind::Paren(row)) => {
+                let crate::ast::ParenArgsRow { inputs, ret: output } = *ast.row(row);
+                for &ty in ast.list(inputs) { self.ty(ty); }
                 if let Some(ty) = &output.get() { self.ty(*ty); }
             }
             None => {}
@@ -489,9 +500,9 @@ impl LifetimeCollector<'_> {
             if walker.constrained.get(i as usize) == Some(&true) { self.lifetime(LifetimeKey::Path(segment, i)); }
             i += 1;
         }
-        if let Some(GenericArgs::Angle(arguments)) = ast.gargs(last.args()) {
-            for &arg in ast.list(*arguments) {
-                if matches!(arg, GenericArg::Binding(..) | GenericArg::Constraint(..)) { continue; }
+        if let Some(GenericArgsKind::Angle(arguments)) = ast.gargs_kind(last.args()) {
+            for &arg in ast.list(arguments) {
+                if matches!(arg.kind(), GenericArgKind::Binding(..) | GenericArgKind::Constraint(..)) { continue; }
                 match walker.constrained.get(i as usize) {
                     Some(true) => self.generic_arg(arg),
                     Some(false) => {},
@@ -778,17 +789,17 @@ impl BoundVarContext<'_> {
                     self.scopes.pop();
                 }
                 ast::Bound::Use(args) => {
-                    if let Some(GenericArgs::Angle(arguments)) = ast.gargs(args) {
-                        for arg in ast.list(*arguments) {
-                            match *arg {
-                                GenericArg::Lifetime(lt) => {
+                    if let Some(GenericArgsKind::Angle(arguments)) = ast.gargs_kind(args) {
+                        for arg in ast.list(arguments) {
+                            match arg.kind() {
+                                GenericArgKind::Lifetime(lt) => {
                                     match self.rbv.names.uses[&LifetimeKey::Named(lt.lo, lt.hi)] {
                                         LifetimeRes::Param(_) => self.named_lifetime(lt),
                                         LifetimeRes::Error => {},
                                         _ => self.tcx.dcx.report_unowned(self.cause(lt.lo), "precise capture must name a lifetime parameter".into()),
                                     }
                                 }
-                                GenericArg::Type(ty) => self.visit_precise_capturing_param(ty),
+                                GenericArgKind::Type(ty) => self.visit_precise_capturing_param(ty),
                                 _ => self.tcx.dcx.report_unowned(self.cause(0), "precise capture must name a type or const parameter".into()),
                             }
                         }
@@ -895,7 +906,7 @@ impl BoundVarContext<'_> {
         let outer_module = self.module;
         if let Some(&module) = self.prog.block_mods.get(&(self.file, block.0)) { self.module = module; }
         let ast = &self.prog.files[self.file as usize].ast;
-        for stmt in ast.list(ast.block(block).stmts) {
+        for stmt in ast.list(ast.block(block).stmts()) {
             match *stmt {
                 ast::Stmt::Let(r) => {
                     let ast::LetStmt { pat, ty, init, else_, .. } = *ast.row(r);
@@ -974,7 +985,9 @@ impl BoundVarContext<'_> {
             ast::ExprKind::Break(_, v) | ast::ExprKind::Return(v) | ast::ExprKind::Yield(v) => if let Some(e) = v.get() { self.visit_expr(e); },
             ast::ExprKind::Tuple(es) | ast::ExprKind::Array(es) => for e in self.prog.files[self.file as usize].ast.list(es) { self.visit_expr(*e); },
             ast::ExprKind::Struct(row) => {
-                let ast::StructRow { path: p, fields: fs, base, .. } = *self.prog.files[self.file as usize].ast.row(row);
+                let row = self.prog.files[self.file as usize].ast.row(row);
+                let ast::StructRow { path: p, base, .. } = *row;
+                let fs = row.fields();
                 self.visit_path(&p, true); for f in self.prog.files[self.file as usize].ast.list(fs) { self.visit_expr(f.expr); }
                 if let Some(e) = base.get() { self.visit_expr(e); }
             }
@@ -1025,7 +1038,7 @@ impl BoundVarContext<'_> {
         let ast = &self.prog.files[self.file as usize].ast;
         // The resolved prefix only picks the containers whose bounds give the written arguments'
         // object lifetime defaults: a path without arguments (most body paths) resolves nothing.
-        let angle_args = |s: &ast::PathSeg| matches!(ast.gargs(s.args()), Some(GenericArgs::Angle(a)) if !ast.list(*a).is_empty());
+        let angle_args = |s: &ast::PathSeg| matches!(ast.gargs_kind(s.args()), Some(GenericArgsKind::Angle(a)) if !ast.list(a).is_empty());
         let resolved_len = if ast.qself(path).is_some() || ast.segs(path.segs).iter().any(angle_args) { self.resolved_prefix_len(path) } else { 0 };
         let resolved = ast::Path { segs: path.segs.prefix(resolved_len), ..*path };
         // rustc visit_qpath, QPath::TypeRelative: the defaults such a path induces would need
@@ -1038,18 +1051,19 @@ impl BoundVarContext<'_> {
             if let Some(trait_path) = qself.trait_path.get() { self.visit_path(&trait_path, inferred); }
         }
         for (i, segment) in ast.segs(path.segs).iter().enumerate() {
-            if let Some(GenericArgs::Paren(inputs, output)) = ast.gargs(segment.args()) {
+            if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(segment.args()) {
+                let crate::ast::ParenArgsRow { inputs, ret: output } = *ast.row(row);
                 self.scopes.push(Scope::ObjectLifetimeDefault(Some(ResolvedArg::StaticLifetime)));
-                for &ty in ast.list(*inputs) { self.visit_ty(ty); }
+                for &ty in ast.list(inputs) { self.visit_ty(ty); }
                 if let Some(ty) = &output.get() { self.visit_ty(*ty); }
                 self.scopes.pop();
                 continue;
             }
             let segment_id = path.segs.lo + i as u32;
-            let arguments = match ast.gargs(segment.args()) { Some(GenericArgs::Angle(arguments)) => ast.list(*arguments), _ => &[] };
+            let arguments = match ast.gargs_kind(segment.args()) { Some(GenericArgsKind::Angle(arguments)) => ast.list(arguments), _ => &[] };
             let mut lifetimes = Vec::new();
             for argument in arguments {
-                if let GenericArg::Lifetime(name) = *argument {
+                if let GenericArgKind::Lifetime(name) = argument.kind() {
                     self.named_lifetime(name);
                     lifetimes.push(self.mapped(LifetimeKey::Named(name.lo, name.hi)));
                 }
@@ -1066,9 +1080,9 @@ impl BoundVarContext<'_> {
             let defaults = container.map(|def| self.compute_object_lifetime_defaults(def, &prefix)).unwrap_or_default();
             let mut index = usize::from(container.is_some_and(|def| self.prog.def(def).kind == DefKind::Trait));
             for argument in arguments {
-                match *argument {
-                    GenericArg::Lifetime(_) => {}
-                    GenericArg::Type(ty) => {
+                match argument.kind() {
+                    GenericArgKind::Lifetime(_) => {}
+                    GenericArgKind::Type(ty) => {
                         if let Some(default) = defaults.get(index) {
                             self.scopes.push(Scope::ObjectLifetimeDefault(*default));
                             self.visit_ty(ty);
@@ -1076,17 +1090,23 @@ impl BoundVarContext<'_> {
                         } else { self.visit_ty(ty); }
                         index += 1;
                     }
-                    GenericArg::Const(expr) => { self.visit_anon_const(expr); index += 1; }
-                    GenericArg::Binding(..) | GenericArg::Constraint(..) => {}
+                    GenericArgKind::Const(expr) => { self.visit_anon_const(expr); index += 1; }
+                    GenericArgKind::Binding(..) | GenericArgKind::Constraint(..) => {}
                 }
             }
             for argument in arguments {
-                let (name, own_args, ty, bounds) = match *argument {
-                    GenericArg::Binding(name, args, ty) => (name, args, Some(ty), None),
-                    GenericArg::Constraint(name, args, bounds) => (name, args, None, Some(bounds)),
+                let (name, own_args, ty, bounds) = match argument.kind() {
+                    GenericArgKind::Binding(row) => {
+                        let crate::ast::GenericBindingRow { name, args, ty } = *ast.row(row);
+                        (name, args, Some(ty), None)
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let crate::ast::GenericConstraintRow { name, args, bounds } = *ast.row(row);
+                        (name, args, None, Some(bounds))
+                    }
                     _ => continue,
                 };
-                let own_has_lifetimes = matches!(ast.gargs(own_args), Some(GenericArgs::Angle(args)) if ast.list(*args).iter().any(|a| matches!(a, GenericArg::Lifetime(_))));
+                let own_has_lifetimes = matches!(ast.gargs_kind(own_args), Some(GenericArgsKind::Angle(args)) if ast.list(args).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(_))));
                 // (rustc's segment arguments hold the elided lifetimes of an inferred path too)
                 let has_lifetimes = !lifetimes.is_empty() || inferred && elided
                     .get_or_insert_with(|| super::lifetime_resolve::elided_path_lifetimes(self.tcx, self.prog, self.owner, self.file, self.module, path))
@@ -1135,14 +1155,22 @@ impl BoundVarContext<'_> {
 
     fn visit_constraint_args(&mut self, args: ast::GenericArgsId) {
         let ast = &self.prog.files[self.file as usize].ast;
-        if let Some(GenericArgs::Angle(arguments)) = ast.gargs(args) {
-            for argument in ast.list(*arguments) {
-                match *argument {
-                    GenericArg::Lifetime(name) => self.named_lifetime(name),
-                    GenericArg::Type(ty) => self.visit_ty(ty),
-                    GenericArg::Const(expr) => self.visit_anon_const(expr),
-                    GenericArg::Binding(_, args, ty) => { self.visit_constraint_args(args); self.visit_ty(ty); }
-                    GenericArg::Constraint(_, args, bounds) => { self.visit_constraint_args(args); self.visit_bounds(bounds); }
+        if let Some(GenericArgsKind::Angle(arguments)) = ast.gargs_kind(args) {
+            for argument in ast.list(arguments) {
+                match argument.kind() {
+                    GenericArgKind::Lifetime(name) => self.named_lifetime(name),
+                    GenericArgKind::Type(ty) => self.visit_ty(ty),
+                    GenericArgKind::Const(expr) => self.visit_anon_const(expr),
+                    GenericArgKind::Binding(row) => {
+                        let crate::ast::GenericBindingRow { args, ty, .. } = *ast.row(row);
+                        self.visit_constraint_args(args);
+                        self.visit_ty(ty);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let crate::ast::GenericConstraintRow { args, bounds, .. } = *ast.row(row);
+                        self.visit_constraint_args(args);
+                        self.visit_bounds(bounds);
+                    }
                 }
             }
         }
@@ -1221,10 +1249,10 @@ impl BoundVarContext<'_> {
                     };
                     let index = segments.len().checked_sub(reverse_index + 1)?;
                     let segment = ast.segs(segments)[index];
-                    if let Some(GenericArgs::Angle(args)) = ast.gargs(segment.args()) {
+                    if let Some(GenericArgsKind::Angle(args)) = ast.gargs_kind(segment.args()) {
                         let mut ordinal = 0;
-                        for arg in ast.list(*args) {
-                            if let GenericArg::Lifetime(lt) = arg {
+                        for arg in ast.list(args) {
+                            if let GenericArgKind::Lifetime(lt) = arg.kind() {
                                 if ordinal == lifetime_index { return self.mapped(LifetimeKey::Named(lt.lo, lt.hi)); }
                                 ordinal += 1;
                             }

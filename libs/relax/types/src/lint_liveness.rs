@@ -321,7 +321,7 @@ impl<'c, 'a> Unit<'c, 'a> {
             }
             Pat::Struct(_, _, fs) => {
                 for f in ast.list(fs) {
-                    self.enter(f.attrs);
+                    self.enter(f.attrs());
                     self.bind_pat(f.pat, define);
                     self.leave();
                 }
@@ -383,8 +383,8 @@ impl<'c, 'a> Unit<'c, 'a> {
 
     fn block(&mut self, b: BlockId) {
         let ast = self.cx.ast;
-        let blk = *ast.block(b);
-        self.enter(blk.attrs);
+        let attrs = ast.block_attrs(b);
+        self.enter(attrs);
         for s in ast.stmts(b) { self.stmt(s); }
         self.leave();
     }
@@ -401,13 +401,13 @@ impl<'c, 'a> Unit<'c, 'a> {
             }
             Stmt::Attrs(r) => {
                 let a = *ast.row(r);
-                self.enter(a.attrs);
+                self.enter(a.attrs());
                 self.expr(a.expr);
                 self.leave();
             }
             Stmt::Let(r) => {
                 let l = *ast.row(r);
-                self.enter(l.attrs);
+                self.enter(l.attrs());
                 match l.init.get() {
                     Some(init) => {
                         self.expr(init);
@@ -470,7 +470,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         let ast = self.cx.ast;
         let tail = match ast.stmts(b).last() {
             Some(&Stmt::Expr(false, t)) => Some(t),
-            Some(&Stmt::Attrs(r)) if !ast.row(r).semi => Some(ast.row(r).expr),
+            Some(&Stmt::Attrs(r)) if !ast.row(r).semi() => Some(ast.row(r).expr),
             _ => None,
         };
         match tail {
@@ -654,8 +654,8 @@ impl<'c, 'a> Unit<'c, 'a> {
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => self.exprs(xs),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) {
-                    self.enter(f.attrs);
+                for f in ast.list(s.fields()) {
+                    self.enter(f.attrs());
                     self.expr(f.expr);
                     self.leave();
                 }
@@ -816,7 +816,7 @@ impl<'c, 'a> Unit<'c, 'a> {
             }
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) {
+                for f in ast.list(s.fields()) {
                     let ex = ast.expr(f.expr);
                     self.assign_to(f.expr, (ex.lo, ex.hi));
                 }

@@ -589,7 +589,7 @@ pub fn run(up: *mut Unit, root: u32) -> (String, usize) {
 /// well, so the list keeps to what is true. Returns the report and the number of failures.
 /// (Tested with the opaque-front fixture crate: tier_stuck_tests.rs.)
 pub fn statics(u: &Unit, registered: &[String], allowed: &[(String, String)], allow_file: &str) -> (String, usize) {
-    use crate::ast::{ItemKind, Vis};
+    use crate::ast::ItemKind;
     use std::collections::HashSet;
     let prog = &u.prog;
     let provided: Vec<u32> = u.provided.iter().map(|(k, _)| *k).collect();
@@ -631,7 +631,7 @@ pub fn statics(u: &Unit, registered: &[String], allowed: &[(String, String)], al
         if def.kind == DefKind::Mod && !matches!(it.kind, ItemKind::Mod(_)) {
             return def.is_pub;
         }
-        matches!(it.vis, Vis::Pub)
+        it.vis().is_pub()
     };
     // What JIT code can name, as rustc's effective visibility has it: from each provided crate's
     // root module through its `pub` items, its `pub use` re-exports and `pub use ..::*` globs. A

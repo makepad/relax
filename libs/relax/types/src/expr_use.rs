@@ -290,7 +290,9 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
             ExprKind::Tuple(v) | ExprKind::Array(v) => for x in self.ast().list(v).to_vec() { self.consume_expr(x); },
             ExprKind::Repeat(x, _) => self.consume_expr(x),
             ExprKind::Struct(row) => {
-                let crate::ast::StructRow { fields: fs, base, .. } = *self.ast().row(row);
+                let row = self.ast().row(row);
+                let crate::ast::StructRow { base, .. } = *row;
+                let fs = row.fields();
                 let fs = self.ast().list(fs).to_vec();
                 for f in &fs { self.consume_expr(f.expr); }
                 if let Some(x) = base.get() {
@@ -332,7 +334,7 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
                 }
             }
             ExprKind::Struct(row) => {
-                let fs = self.ast().row(row).fields;
+                let fs = self.ast().row(row).fields();
                 for f in self.ast().list(fs).to_vec() {
                     let name = self.cx.prog.files[self.body.file as usize].text(f.name);
                     for fi in 0..self.tcx.place_n_fields(ty, 0) as u32 {

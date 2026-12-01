@@ -59,16 +59,17 @@ impl<'a> Paths<'a> {
         // generic arguments of every segment
         for s in segs {
             if let Some(ga) = ast.gargs(s.args()) {
-                match *ga {
-                    GenericArgs::Angle(l) => for a in ast.list(l) {
-                        match *a {
-                            GenericArg::Type(t) => self.ty(t),
-                            GenericArg::Binding(_, _, t) => self.ty(t),
-                            GenericArg::Constraint(_, _, bs) => self.bounds(bs),
+                match ga.kind() {
+                    GenericArgsKind::Angle(l) => for a in ast.list(l) {
+                        match a.kind() {
+                            GenericArgKind::Type(t) => self.ty(t),
+                            GenericArgKind::Binding(row) => self.ty(ast.row(row).ty),
+                            GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                             _ => {}
                         }
                     },
-                    GenericArgs::Paren(ins, out) => {
+                    GenericArgsKind::Paren(row) => {
+                        let crate::ast::ParenArgsRow { inputs: ins, ret: out } = *ast.row(row);
                         for &t in ast.list(ins) { self.ty(t); }
                         if let Some(t) = out.get() { self.ty(t); }
                     }

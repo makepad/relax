@@ -452,7 +452,7 @@ impl<'a> Lcx<'a> {
         let r = (|| -> Result<(), String> {
             let ast = self.ast();
             let b = body.ok_or("a naked fn needs a body")?;
-            let stmts = ast.list(ast.block(b).stmts);
+            let stmts = ast.list(ast.block(b).stmts());
             let [Stmt::Expr(_, e)] = stmts else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
             let ExprKind::Mac(m) = &ast.expr(*e).kind else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
             let m = ast.row(*m);

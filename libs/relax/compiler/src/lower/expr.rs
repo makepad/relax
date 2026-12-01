@@ -299,7 +299,7 @@ impl<'a> Lcx<'a> {
                 }
             }
             ExprKind::Struct(row) => {
-                let fields = ast.list(ast.row(*row).fields).to_vec();
+                let fields = ast.list(ast.row(*row).fields()).to_vec();
                 let vi = match self.b.res.get(&a.0) {
                     Some(Res::Def(d)) if self.u.prog.def(*d).kind == DefKind::Variant => self.u.prog.def(*d).sub,
                     _ => 0,
@@ -1259,7 +1259,10 @@ impl<'a> Lcx<'a> {
             }
             ExprKind::Call(f, args) => self.lower_call(e, *f, ast.list(*args), t),
             ExprKind::MethodCall(recv, row) => self.lower_method(e, *recv, ast.list(ast.row(*row).args), t),
-            ExprKind::Struct(row) => { let crate::ast::StructRow { fields, base, rest, .. } = ast.row(*row); self.lower_struct_lit(e, ast.list(*fields), base.get(), *rest, t) }
+            ExprKind::Struct(row) => {
+                let row = ast.row(*row);
+                self.lower_struct_lit(e, ast.list(row.fields()), row.base.get(), row.rest(), t)
+            }
             ExprKind::Range(a, b, _) => {
                 // Range { start, end } as a plain struct value; each bound is a coercion site
                 // (`&a..&b` for a `Range<&[u8]>`)

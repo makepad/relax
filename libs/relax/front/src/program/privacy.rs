@@ -25,7 +25,7 @@ impl Program {
             let def = self.def(d);
             if def.krate == md.krate && def.scope == m && def.item.0 != u32::MAX {
                 if let Some(it) = self.files.get(def.file as usize).and_then(|f| f.ast.items.get(def.item.0 as usize)) {
-                    return self.vis_module(def.file, def.scope, &it.vis);
+                    return self.vis_module(def.file, def.scope, &it.vis());
                 }
             }
         }
@@ -352,7 +352,7 @@ impl Program {
         let def = self.def(d);
         if def.item.0 != u32::MAX {
             if let Some(it) = self.files.get(def.file as usize).and_then(|f| f.ast.items.get(def.item.0 as usize)) {
-                return self.vis_module(def.file, def.scope, &it.vis);
+                return self.vis_module(def.file, def.scope, &it.vis());
             }
         }
         if def.is_pub { None } else { Some(self.mods[def.scope as usize].normal) }
@@ -395,7 +395,7 @@ impl Program {
 
     fn cannot_reexport_message(&self, im: &Import, item: &Item, segs: &[(SegKind, Sym)], edition: u16) -> Option<String> {
         let (kind, name) = *segs.last()?;
-        let import_vis = self.vis_module(im.file, im.module, &item.vis);
+        let import_vis = self.vis_module(im.file, im.module, &item.vis());
         let krate_root = self.crates[self.mods[im.module as usize].krate as usize].root_mod;
         let message = |code: &str, n: &str, bv: BindVis| {
             if bv == Some(self.mods[krate_root as usize].normal) {

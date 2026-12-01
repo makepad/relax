@@ -645,8 +645,9 @@ impl<'a> Ctx<'a> {
                 }
                 Some(v.repeat(n))
             }
-            ExprKind::Struct(row) if !self.u.prog.files[file].ast.row(row).rest => {
-                let crate::ast::StructRow { fields, base, .. } = *self.u.prog.files[file].ast.row(row);
+            ExprKind::Struct(row) if !self.u.prog.files[file].ast.row(row).rest() => {
+                let row = *self.u.prog.files[file].ast.row(row);
+                let (fields, base) = (row.fields(), row.base);
                 let d = match b.res.get(&e.0) {
                     Some(Res::Def(d)) => *d,
                     _ => return None,

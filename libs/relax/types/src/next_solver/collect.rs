@@ -2,7 +2,7 @@
 // ported from N:rustc_hir_analysis/src/hir_ty_lowering/bounds.rs @8d1a764
 // ported from N:rustc_hir_analysis/src/collect/item_bounds.rs @8d1a764
 use super::*;
-use crate::ast::{self, GenericParamKind, Bound, GenericArgs, WherePred};
+use crate::ast::{self, GenericArgsKind, GenericParamKind, Bound, WherePred};
 use crate::program::{Program, DefKind};
 use crate::tcx::{Tcx, GenEnv, EvalCx, EvalState, TypingEnv};
 use crate::types::{TyKind, AliasTy, AliasTyKind, TyId, RegionId, RegionKind};
@@ -385,9 +385,9 @@ impl Tcx {
                         self.err(cx, prog, def.file, path.lo, format!("{}bound modifier `?` can only be applied to `Sized`", relax_front::diagnostics::UNCODED_PREFIX));
                     }
                     let ast = &prog.files[def.file as usize].ast;
-                    if let Some(GenericArgs::Angle(v)) = ast.segs(path.segs).last().and_then(|s| ast.gargs(s.args())) {
-                        for a in ast.list(*v) {
-                            if let ast::GenericArg::Binding(n, _, _) | ast::GenericArg::Constraint(n, _, _) = *a {
+                    if let Some(GenericArgsKind::Angle(v)) = ast.segs(path.segs).last().and_then(|s| ast.gargs_kind(s.args())) {
+                        for a in ast.list(v) {
+                            if let Some(n) = a.assoc_name(ast) {
                                 let sym = prog.syms.get(prog.files[def.file as usize].text(n)).unwrap_or(u32::MAX);
                                 if self.trait_assoc(prog, td, sym).is_none() {
                                     self.err(cx, prog, def.file, n.lo, format!("E0220: associated type `{}` not found for `{}`", prog.files[def.file as usize].text(n), prog.name(td)));
@@ -413,8 +413,9 @@ impl Tcx {
         env.regions = env.regions.with_binder(Some(BinderId::Trait(path.segs.lo)));
         let ast = &prog.files[def.file as usize].ast;
         let mut callable_output = None;
-        let written = if let Some(GenericArgs::Paren(ps, output)) = ast.segs(path.segs).last().and_then(|s| ast.gargs(s.args())) {
-            let (ps, output) = self.lower_fn_trait_bound_args(cx, prog, def.file, def.scope, &mut env, *ps, output.get());
+        let written = if let Some(GenericArgsKind::Paren(row)) = ast.segs(path.segs).last().and_then(|s| ast.gargs_kind(s.args())) {
+            let crate::ast::ParenArgsRow { inputs: ps, ret: output } = *ast.row(row);
+            let (ps, output) = self.lower_fn_trait_bound_args(cx, prog, def.file, def.scope, &mut env, ps, output.get());
             callable_output = Some(output);
             vec![self.tys.intern(TyKind::Tuple(self.tys.mk_list(&ps)))]
         } else { self.lower_generic_args(cx, prog, def.file, def.scope, &env, &path) };
@@ -430,8 +431,8 @@ impl Tcx {
         if matches!(filter, PredicateFilter::SelfTraitThatDefines(_)) { return; }
         let ast = &prog.files[def.file as usize].ast;
         let Some(written) = ast.segs(path.segs).last().and_then(|s| ast.gargs(s.args())) else { return; };
-        match written {
-            GenericArgs::Paren(..) => {
+        match written.kind() {
+            GenericArgsKind::Paren(..) => {
                 if let Some(ad) = self.callable_output(td) {
                     let value = callable_output.expect("parenthesized callable output");
                     let input_args: Vec<GenericArg> = compact.iter().map(|t| GenericArg::Type(*t)).collect();
@@ -440,24 +441,28 @@ impl Tcx {
                     out.push(Predicate { kind: PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(alias), term: Term::Ty(value) })), bound_vars: vars });
                 }
             }
-            GenericArgs::Angle(bindings) => {
-                for arg in ast.list(*bindings) {
-                    let (name, own_args) = match *arg {
-                        ast::GenericArg::Binding(name, args, _) => (name, args),
-                        ast::GenericArg::Constraint(name, args, _) => (name, args),
+            GenericArgsKind::Angle(bindings) => {
+                for arg in ast.list(bindings) {
+                    let (ident, own_args) = match arg.kind() {
+                        ast::GenericArgKind::Binding(row) => {
+                            let crate::ast::GenericBindingRow { name, args, .. } = *ast.row(row);
+                            (name, args)
+                        }
+                        ast::GenericArgKind::Constraint(row) => {
+                            let crate::ast::GenericConstraintRow { name, args, .. } = *ast.row(row);
+                            (name, args)
+                        }
                         _ => continue,
                     };
-                    let name = prog.syms.get(prog.files[def.file as usize].text(name)).unwrap();
+                    let name = prog.syms.get(prog.files[def.file as usize].text(ident)).unwrap();
                     let Some(ad) = self.trait_assoc(prog, td, name) else {
-                        let n = match *arg { ast::GenericArg::Binding(n, _, _) | ast::GenericArg::Constraint(n, _, _) => n, _ => continue };
-                        self.err(cx, prog, def.file, n.lo, format!("E0220: associated type `{}` not found for `{}`", prog.files[def.file as usize].text(n), prog.name(td)));
+                        self.err(cx, prog, def.file, ident.lo, format!("E0220: associated type `{}` not found for `{}`", prog.files[def.file as usize].text(ident), prog.name(td)));
                         continue;
                     };
                     // lower_assoc_item_constraint: the constraint's own arguments against the item's
                     let errs = if !self.validates(prog, def.file) { Vec::new() } else { self.check_generic_arg_count(prog, ad, ast.gargs(own_args), ast, self.own_generic_counts(prog, ad, None), crate::tcx::arg_count::ArgPosition::AssocType, false, false) };
                     if !errs.is_empty() || self.prohibit_constraints(cx, prog, def.file, own_args) {
-                        let lo = match *arg { ast::GenericArg::Binding(n, _, _) | ast::GenericArg::Constraint(n, _, _) => n.lo, _ => 0 };
-                        for e in errs { self.err(cx, prog, def.file, lo, e); }
+                        for e in errs { self.err(cx, prog, def.file, ident.lo, e); }
                         continue;
                     }
                     let supertrait = if prog.def(ad).parent == td { pred.clone() } else { self.supertraits_unfiltered(prog, pred.clone()).into_iter().find(|p| matches!(&p.kind, PredicateKind::Clause(ClauseKind::Trait(c)) if c.trait_ref.def_id == prog.def(ad).parent)).expect("associated item's supertrait") };
@@ -469,12 +474,12 @@ impl Tcx {
                     } }
                     let vars = supertrait.bound_vars;
                     let (parent_args, parent_regions) = (args.len(), rs.len());
-                    if let Some(GenericArgs::Angle(own)) = ast.gargs(own_args) {
-                        for arg in ast.list(*own) {
-                            match *arg {
-                                ast::GenericArg::Lifetime(lt) => rs.push(env.regions.resolve(cx.infcx, &self.tys, prog, def.file, Some(lt))),
-                                ast::GenericArg::Type(ty) => args.push(self.lower_ty(cx, prog, def.file, def.scope, &env, ty)),
-                                ast::GenericArg::Const(e) => {
+                    if let Some(GenericArgsKind::Angle(own)) = ast.gargs_kind(own_args) {
+                        for arg in ast.list(own) {
+                            match arg.kind() {
+                                ast::GenericArgKind::Lifetime(lt) => rs.push(env.regions.resolve(cx.infcx, &self.tys, prog, def.file, Some(lt))),
+                                ast::GenericArgKind::Type(ty) => args.push(self.lower_ty(cx, prog, def.file, def.scope, &env, ty)),
+                                ast::GenericArgKind::Const(e) => {
                                     let own_env = self.declaration_env(prog, ad);
                                     let expected = match own_env.consts.iter().find(|(index,_,_)| *index as usize == args.len()) {
                                         Some(&(_, file, ty)) => self.lower_ty(cx, prog, file, prog.def(ad).scope, &own_env, ty),
@@ -490,14 +495,15 @@ impl Tcx {
                     self.fit_assoc_own_args(prog, ad, &mut own_args, &mut own_regions, None);
                     args.extend(own_args); rs.extend(own_regions);
                     let alias = self.tys.intern(TyKind::Alias(IsRigid::No, AliasTy { kind: AliasTyKind::Projection { def_id: ad }, args: self.tys.mk_list(&args), regions: self.tys.intern_region_args(&rs) }));
-                    match *arg {
-                        ast::GenericArg::Binding(_, _, value) => {
+                    match arg.kind() {
+                        ast::GenericArgKind::Binding(row) => {
+                            let value = ast.row(row).ty;
                             let value = self.lower_ty(cx, prog, def.file, def.scope, &env, value);
-                            let n_pos = match *arg { ast::GenericArg::Binding(n, _, _) | ast::GenericArg::Constraint(n, _, _) => n.lo, _ => 0 };
-                            self.validate_late_bound_regions(cx, prog, def.file, n_pos, &c.trait_ref.args, &rs, value);
+                            self.validate_late_bound_regions(cx, prog, def.file, ident.lo, &c.trait_ref.args, &rs, value);
                             out.push(Predicate { kind: PredicateKind::Clause(ClauseKind::Projection(ProjectionClause { projection_term: AliasTerm::Ty(alias), term: Term::Ty(value) })), bound_vars: vars.clone() });
                         }
-                        ast::GenericArg::Constraint(_, _, bounds) => {
+                        ast::GenericArgKind::Constraint(row) => {
+                            let bounds = ast.row(row).bounds;
                             if matches!(filter, PredicateFilter::All | PredicateFilter::SelfAndAssociatedTypeBounds) { self.lower_bounds(cx, owner, &env, alias, bounds, false, filter, out); }
                         }
                         _ => unreachable!(),

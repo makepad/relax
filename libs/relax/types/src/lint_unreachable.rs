@@ -102,14 +102,14 @@ impl<'a> Cx<'a> {
     // ------------------------------------------------------------ blocks and statements
 
     fn block(&mut self, b: BlockId) {
-        let blk = *self.ast.block(b);
-        self.enter(blk.attrs);
+        let attrs = self.ast.block_attrs(b);
+        self.enter(attrs);
         let prev = self.div;
         self.breakables.push(Breakable { label: None, is_loop: false, may_break: false, is_try: false });
         self.block_inner(b, None);
         let ctx = self.breakables.pop().unwrap();
         if ctx.may_break { self.div = prev; }
-        self.leave(blk.attrs);
+        self.leave(attrs);
     }
 
     /// The statements of a block and its tail expression.
@@ -136,7 +136,7 @@ impl<'a> Cx<'a> {
             Stmt::Item(_) | Stmt::Empty => {}
             Stmt::Let(r) => {
                 let l = *ast.row(r);
-                self.enter(l.attrs);
+                self.enter(l.attrs());
                 let pos = self.stmt_pos_let(&l, b);
                 self.warn(pos, "statement");
                 let old = std::mem::replace(&mut self.div, Div::Maybe);
@@ -149,7 +149,7 @@ impl<'a> Cx<'a> {
                     self.div = prev;
                 }
                 self.div = self.div.max(old);
-                self.leave(l.attrs);
+                self.leave(l.attrs());
             }
             Stmt::Expr(_, e) => {
                 let attrs = ast.stmt_attrs(e);
@@ -159,9 +159,9 @@ impl<'a> Cx<'a> {
             }
             Stmt::Attrs(r) => {
                 let a = *ast.row(r);
-                self.enter(a.attrs);
+                self.enter(a.attrs());
                 self.expr_stmt(a.expr);
-                self.leave(a.attrs);
+                self.leave(a.attrs());
             }
         }
     }
@@ -294,14 +294,14 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Unsafe(b) => self.block(b),
             ExprKind::TryBlock(b) => {
-                let blk = *self.ast.block(b);
-                self.enter(blk.attrs);
+                let attrs = self.ast.block_attrs(b);
+                self.enter(attrs);
                 let prev = self.div;
                 self.breakables.push(Breakable { label: None, is_loop: false, may_break: false, is_try: true });
                 self.block_inner(b, None);
                 let ctx = self.breakables.pop().unwrap();
                 if ctx.may_break { self.div = prev; }
-                self.leave(blk.attrs);
+                self.leave(attrs);
             }
             ExprKind::Async(_, b) => self.nested(|c| c.block(b)),
             ExprKind::ConstBlock(b) => self.nested(|c| c.block(b)),
@@ -363,10 +363,10 @@ impl<'a> Cx<'a> {
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => self.exprs(xs),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) {
-                    self.enter(f.attrs);
+                for f in ast.list(s.fields()) {
+                    self.enter(f.attrs());
                     self.expr(f.expr);
-                    self.leave(f.attrs);
+                    self.leave(f.attrs());
                 }
                 if let Some(x) = s.base.get() { self.expr(x); }
             }
@@ -411,14 +411,14 @@ impl<'a> Cx<'a> {
     }
 
     fn labeled_block(&mut self, b: BlockId, l: Ident) {
-        let blk = *self.ast.block(b);
-        self.enter(blk.attrs);
+        let attrs = self.ast.block_attrs(b);
+        self.enter(attrs);
         let prev = self.div;
         self.breakables.push(Breakable { label: Some(l), is_loop: false, may_break: false, is_try: false });
         self.block_inner(b, Some(l));
         let ctx = self.breakables.pop().unwrap();
         if ctx.may_break { self.div = prev; }
-        self.leave(blk.attrs);
+        self.leave(attrs);
     }
 
     /// rustc `check_expr_if`.

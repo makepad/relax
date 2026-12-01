@@ -189,7 +189,7 @@ impl<'a> Lcx<'a> {
             // a body without a tail value whose type is not unit diverged on every path
             // (type checking accepted it): its end is unreachable
             let blk = ast.block(bid);
-            let tail = match ast.list(blk.stmts).last() {
+            let tail = match ast.list(blk.stmts()).last() {
                 Some(Stmt::Expr(false, x)) => Some(*x),
                 _ => None,
             };
@@ -937,11 +937,11 @@ impl<'a> Lcx<'a> {
     pub(super) fn lower_block_stmts_inner(&mut self, b: BlockId) -> Val {
         let ast = self.ast();
         let blk = ast.block(b);
-        let n = blk.stmts.len();
+        let n = blk.stmts().len();
         // the block span's edition, as region_scope::node_edition reads it
         let edition = self.u.prog.files[self.b.file as usize].edition_at(blk.lo);
         let mut result = Val::L(Vec::new());
-        for (i, s) in ast.list(blk.stmts).iter().enumerate() {
+        for (i, s) in ast.list(blk.stmts()).iter().enumerate() {
             if !self.probe_pts.is_empty() {
                 self.probe_before(s);
             }
@@ -957,8 +957,10 @@ impl<'a> Lcx<'a> {
             }
             match s {
                 Stmt::Let(r) => {
-                    let crate::ast::LetStmt { attrs, pat, init, else_, super_, .. } = ast.row(*r);
-                    if !self.active(*attrs) {
+                    let row = ast.row(*r);
+                    let crate::ast::LetStmt { pat, init, else_, .. } = row;
+                    let (attrs, super_) = (row.attrs(), row.is_super());
+                    if !self.active(attrs) {
                         continue;
                     }
                     let t = self.body_pty(*pat);
@@ -969,13 +971,13 @@ impl<'a> Lcx<'a> {
                     // rustc region.rs resolve_local: a `super let` a parent `let` extends belongs to
                     // that `let`'s scope, and its initializer extends as a `let`'s does; any other
                     // belongs to the enclosing temporary scope and extends nothing
-                    let extended = if *super_ { self.extended_super_lets.remove(&(blk.stmts.lo + i as u32)) } else { None };
-                    let extend = !*super_ || extended.is_some();
+                    let extended = if super_ { self.extended_super_lets.remove(&(blk.stmts().lo + i as u32)) } else { None };
+                    let extend = !super_ || extended.is_some();
                     let depth = extended.unwrap_or(self.scopes.len() - 1);
-                    if *super_ {
+                    if super_ {
                         sd_extend = Some(depth);
                     }
-                    if *super_ && !extend {
+                    if super_ && !extend {
                         // the enclosing temporary scope is the statement's, not a scope of locals: only
                         // the formatting macros write `super let`, and their bindings have no drop glue
                         for &li in &lis {
@@ -1284,7 +1286,7 @@ impl<'a> Lcx<'a> {
             let is_tail = i + 1 == n && matches!(s, Stmt::Expr(false, _));
             // a `super let` has no statement scope: its temporaries belong to the enclosing one
             // (rustc region.rs resolve_stmt)
-            let super_let = matches!(s, Stmt::Let(r) if ast.row(*r).super_);
+            let super_let = matches!(s, Stmt::Let(r) if ast.row(*r).is_super());
             // a `let` that extends temporaries: every tracked slot it made lives to its scope's
             // end, not the statement's
             if let Some(d) = sd_extend {

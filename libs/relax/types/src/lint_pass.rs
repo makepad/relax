@@ -326,9 +326,9 @@ impl<'a> Visitor<'a> for Late<'a> {
             }
             Pat::Struct(_, _, fs) => {
                 for f in self.ast.list(fs) {
-                    self.enter_attrs(f.attrs);
-                    if !(f.shorthand && matches!(self.ast.pat(f.pat), Pat::Ident { .. })) { self.pat(f.pat); }
-                    self.leave_attrs(f.attrs);
+                    self.enter_attrs(f.attrs());
+                    if !(f.is_shorthand() && matches!(self.ast.pat(f.pat), Pat::Ident { .. })) { self.pat(f.pat); }
+                    self.leave_attrs(f.attrs());
                 }
                 return;
             }

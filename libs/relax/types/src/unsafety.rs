@@ -496,7 +496,9 @@ impl V<'_> {
                 self.block(body);
             }
             ExprKind::Struct(row) => {
-                let StructRow { fields, base, .. } = *self.ast.row(row);
+                let row = self.ast.row(row);
+                let StructRow { base, .. } = *row;
+                let fields = row.fields();
                 for f in self.ast.list(fields) { self.expr(f.expr); }
                 if let Some(x) = base.get() { self.expr(x); }
             }

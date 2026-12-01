@@ -267,8 +267,8 @@ pub(super) fn literal_initializer(pf: &crate::parser::ParsedFile, e: crate::ast:
         ExprKind::Tuple(xs) | ExprKind::Array(xs) => pf.ast.list(xs).iter().all(|&x| literal_initializer(pf, x, depth + 1)),
         ExprKind::Repeat(x, n) => matches!(pf.ast.expr(n).kind, ExprKind::Lit(_)) && literal_initializer(pf, x, depth + 1),
         ExprKind::Struct(row) => {
-            let crate::ast::StructRow { fields, base, rest: defaults, .. } = *pf.ast.row(row);
-            base.get().is_none() && !defaults && pf.ast.list(fields).iter().all(|f| literal_initializer(pf, f.expr, depth + 1))
+            let row = pf.ast.row(row);
+            row.base.is_none() && !row.rest() && pf.ast.list(row.fields()).iter().all(|f| literal_initializer(pf, f.expr, depth + 1))
         }
         _ => false,
     }

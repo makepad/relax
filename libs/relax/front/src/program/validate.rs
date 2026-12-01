@@ -21,7 +21,7 @@ impl Program {
             let it = ast.item(def.item);
             let mut err = |pos: u32, msg: String| out.push(self.record_error(def.file, pos, "parse", msg));
             // `pub(in path)` on the item and on its fields
-            self.check_vis_path(&mut err, ast, def, &it.vis, it.lo);
+            self.check_vis_path(&mut err, ast, def, &it.vis(), it.lo);
             let field_vis = |data: VariantData, out: &mut Vec<(Vis, u32)>| {
                 if let VariantData::Tuple(l) | VariantData::Struct(l) = data {
                     for fd in ast.list(l) {
@@ -78,7 +78,7 @@ impl Program {
                 for p in ast.list(sig.params) { self.check_nested_impl_trait(&mut err, ast, p.ty, false, fn_trait_return, true, it.lo); }
                 if let Some(r) = sig.ret.get() { self.check_nested_impl_trait(&mut err, ast, r, false, fn_trait_return, false, it.lo); }
             }
-            let not_permitted = |vis: &Vis| !matches!(vis, Vis::Private);
+            let not_permitted = |vis: &Vis| !vis.is_private();
             match def.kind {
                 DefKind::Impl => {
                     let Some(imp) = ast.as_impl(&it.kind) else { continue };
@@ -86,12 +86,12 @@ impl Program {
                     if self.ty_has_self(ast, imp.self_ty, 0) {
                         err(it.lo, "`Self` is not valid in the self type of an impl block".into());
                     }
-                    if not_permitted(&it.vis) {
+                    if not_permitted(&it.vis()) {
                         err(it.lo, "E0449: visibility qualifiers are not permitted here -- note: place qualifiers on individual impl items instead".into());
                     }
                     for &c in ast.list(imp.items) {
                         let ci = ast.item(c);
-                        if imp.trait_.is_some() && not_permitted(&ci.vis) {
+                        if imp.trait_.is_some() && not_permitted(&ci.vis()) {
                             err(ci.lo, "E0449: visibility qualifiers are not permitted here -- note: trait items always share the visibility of their trait".into());
                         }
                         self.body_required(ast, &mut err, ci, Some("`impl`"));
@@ -104,7 +104,7 @@ impl Program {
                     for &c in ast.list(tr.items) {
                         let ci = ast.item(c);
                         self.patterns_in_bodiless(ast, &mut err, ci);
-                        if not_permitted(&ci.vis) {
+                        if not_permitted(&ci.vis()) {
                             err(ci.lo, "E0449: visibility qualifiers are not permitted here -- note: trait items always share the visibility of their trait".into());
                         }
                         self.assoc_const_name(&mut err, f, ci);
@@ -206,18 +206,19 @@ impl Program {
 
     fn check_nested_in_segs(&self, err: &mut impl FnMut(u32, String), ast: &Ast, segs: &[PathSeg], in_impl: bool, fn_ret_ok: bool, arg_pos: bool, pos: u32) {
         for seg in segs {
-            let Some(a) = ast.gargs(seg.args()) else { continue };
+            let Some(a) = ast.gargs_kind(seg.args()) else { continue };
             match a {
-                GenericArgs::Angle(v) => for g in ast.list(*v) {
-                    match g {
-                        GenericArg::Type(x) => self.check_nested_impl_trait(err, ast, *x, in_impl, fn_ret_ok, arg_pos, pos),
+                GenericArgsKind::Angle(v) => for g in ast.list(v) {
+                    match g.kind() {
+                        GenericArgKind::Type(x) => self.check_nested_impl_trait(err, ast, x, in_impl, fn_ret_ok, arg_pos, pos),
                         // `Item = impl Debug` and `Item: Bound` start afresh
-                        GenericArg::Binding(_, _, x) => self.check_nested_impl_trait(err, ast, *x, false, fn_ret_ok, arg_pos, pos),
-                        GenericArg::Constraint(_, _, bs) => self.check_nested_in_bounds(err, ast, *bs, false, fn_ret_ok, arg_pos, pos),
+                        GenericArgKind::Binding(row) => self.check_nested_impl_trait(err, ast, ast.row(row).ty, false, fn_ret_ok, arg_pos, pos),
+                        GenericArgKind::Constraint(row) => self.check_nested_in_bounds(err, ast, ast.row(row).bounds, false, fn_ret_ok, arg_pos, pos),
                         _ => {}
                     }
                 },
-                GenericArgs::Paren(ins, out) => {
+                GenericArgsKind::Paren(row) => {
+                    let ParenArgsRow { inputs: ins, ret: out } = ast.row(row);
                     for &x in ast.list(*ins) { self.check_nested_impl_trait(err, ast, x, in_impl, fn_ret_ok, arg_pos, pos); }
                     if let Some(o) = &out.get() {
                         if !fn_ret_ok && ty_holds_impl_trait(ast, *o) {
@@ -233,8 +234,8 @@ impl Program {
 
     /// rustc_resolve build_reduced_graph `resolve_visibility`: `pub(in path)` names an ancestor module.
     fn check_vis_path(&self, err: &mut impl FnMut(u32, String), ast: &Ast, def: &Def, vis: &Vis, pos: u32) {
-        let Vis::In(row) = vis else { return };
-        let p = ast.row(*row);
+        let VisKind::In(row) = vis.kind() else { return };
+        let p = ast.row(row);
         let segs = path_segs(self, def.file, p);
         let Some(first) = segs.first() else { return };
         let edition = self.crates[def.krate as usize].edition;
@@ -314,13 +315,17 @@ impl Program {
     fn ty_has_self(&self, ast: &Ast, t: TyId, depth: u32) -> bool {
         if depth > 32 { return false; }
         let segs = |segs: SegList, depth: u32| -> bool {
-            ast.segs(segs).iter().any(|s| match ast.gargs(s.args()) {
-                Some(GenericArgs::Angle(v)) => ast.list(*v).iter().any(|a| match a {
-                    GenericArg::Type(x) | GenericArg::Binding(_, _, x) => self.ty_has_self(ast, *x, depth + 1),
-                    GenericArg::Constraint(_, _, bs) => self.bounds_have_self(ast, *bs, depth + 1),
+            ast.segs(segs).iter().any(|s| match ast.gargs_kind(s.args()) {
+                Some(GenericArgsKind::Angle(v)) => ast.list(v).iter().any(|a| match a.kind() {
+                    GenericArgKind::Type(x) => self.ty_has_self(ast, x, depth + 1),
+                    GenericArgKind::Binding(r) => self.ty_has_self(ast, ast.row(r).ty, depth + 1),
+                    GenericArgKind::Constraint(r) => self.bounds_have_self(ast, ast.row(r).bounds, depth + 1),
                     _ => false,
                 }),
-                Some(GenericArgs::Paren(ins, out)) => ast.list(*ins).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || out.get().is_some_and(|o| self.ty_has_self(ast, o, depth + 1)),
+                Some(GenericArgsKind::Paren(r)) => {
+                    let row = ast.row(r);
+                    ast.list(row.inputs).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || row.ret.get().is_some_and(|o| self.ty_has_self(ast, o, depth + 1))
+                }
                 None => false,
             })
         };
@@ -339,9 +344,12 @@ impl Program {
 
     fn bounds_have_self(&self, ast: &Ast, bs: List<Bound>, depth: u32) -> bool {
         ast.list(bs).iter().any(|b| match b {
-            Bound::Trait { path, .. } => ast.segs(path.segs).iter().any(|s| match ast.gargs(s.args()) {
-                Some(GenericArgs::Angle(v)) => ast.list(*v).iter().any(|a| matches!(a, GenericArg::Type(x) | GenericArg::Binding(_, _, x) if self.ty_has_self(ast, *x, depth + 1))),
-                Some(GenericArgs::Paren(ins, out)) => ast.list(*ins).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || out.get().is_some_and(|o| self.ty_has_self(ast, o, depth + 1)),
+            Bound::Trait { path, .. } => ast.segs(path.segs).iter().any(|s| match ast.gargs_kind(s.args()) {
+                Some(GenericArgsKind::Angle(v)) => ast.list(v).iter().any(|a| a.type_or_binding(ast).is_some_and(|x| self.ty_has_self(ast, x, depth + 1))),
+                Some(GenericArgsKind::Paren(r)) => {
+                    let row = ast.row(r);
+                    ast.list(row.inputs).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)) || row.ret.get().is_some_and(|o| self.ty_has_self(ast, o, depth + 1))
+                }
                 None => false,
             }),
             _ => false,

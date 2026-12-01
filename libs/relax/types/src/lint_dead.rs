@@ -215,11 +215,11 @@ impl<'a> TypeWalker<'a> {
 
     fn generic_args(&mut self, id: GenericArgsId) {
         let ast = self.ast;
-        match ast.gargs(id) {
-            Some(GenericArgs::Angle(l)) => {
-                for a in ast.list(*l) {
-                    match *a {
-                        GenericArg::Type(t) => {
+        match ast.gargs_kind(id) {
+            Some(GenericArgsKind::Angle(l)) => {
+                for a in ast.list(l) {
+                    match a.kind() {
+                        GenericArgKind::Type(t) => {
                             // an ambiguous argument (`L`) is a constant when no type has the name
                             let before = self.out.len();
                             self.ty(t);
@@ -227,18 +227,20 @@ impl<'a> TypeWalker<'a> {
                                 if let Ty::Path(p) = *ast.ty(t) { self.path(&p, false); }
                             }
                         }
-                        GenericArg::Const(e) => self.const_expr(e),
-                        GenericArg::Binding(_, ga, t) => {
+                        GenericArgKind::Const(e) => self.const_expr(e),
+                        GenericArgKind::Binding(row) => {
+                            let crate::ast::GenericBindingRow { args: ga, ty: t, .. } = *ast.row(row);
                             self.generic_args(ga);
                             self.ty(t);
                         }
-                        GenericArg::Constraint(_, _, b) => self.bounds(b),
-                        GenericArg::Lifetime(_) => {}
+                        GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
+                        GenericArgKind::Lifetime(_) => {}
                     }
                 }
             }
-            Some(GenericArgs::Paren(inputs, out)) => {
-                for &t in ast.list(*inputs) { self.ty(t); }
+            Some(GenericArgsKind::Paren(row)) => {
+                let crate::ast::ParenArgsRow { inputs, ret: out } = *ast.row(row);
+                for &t in ast.list(inputs) { self.ty(t); }
                 if let Some(t) = &out.get() { self.ty(*t); }
             }
             None => {}
@@ -461,7 +463,7 @@ fn item_refs_in(prog: &Program, d: DefId, pub_only: bool) -> Vec<Ref> {
 
 fn fields(w: &mut TypeWalker, ast: &Ast, l: List<FieldDef>, pub_only: bool) {
     for f in ast.list(l) {
-        if pub_only && !matches!(f.vis, Vis::Pub) { continue; }
+        if pub_only && !f.vis.is_pub() { continue; }
         w.ty(f.ty);
         if let Some(e) = f.default.get() { w.const_expr(e); }
     }
@@ -710,7 +712,7 @@ impl<'a> BodyRefs<'a> {
                 let st = *ast.row(row);
                 let Some(Res::Def(d)) = self.body.res.get(&a.0).copied() else { return };
                 let (adt, vi) = self.variant_of(d);
-                for f in ast.list(st.fields) {
+                for f in ast.list(st.fields()) {
                     if skip(f.expr) { continue; }
                     let name = self.prog.files[self.body.file as usize].text(f.name);
                     let fields = self.tcx.adts.get(&adt).and_then(|ad| ad.variants.get(vi as usize)).map(|v| &v.fields);
@@ -873,7 +875,7 @@ impl<'a> Visitor<'a> for BodyRefs<'a> {
                     if let Some(a) = self.tcx.adts.get(&adt) {
                         if a.is_union && a.variants.first().is_some_and(|v| v.fields.len() > 1) {
                             if let Some(var) = a.variants.get(vi as usize) {
-                                for f in ast.list(s.fields) {
+                                for f in ast.list(s.fields()) {
                                     let name = self.prog.files[self.body.file as usize].text(f.name);
                                     if let Some(i) = var.fields.iter().position(|ft| self.prog.syms.str(ft.name) == name) { self.out.push(Ref::Field((adt, vi, i as u32))); }
                                 }
@@ -1012,7 +1014,7 @@ impl Reach {
             if trait_reach.is_some() { defs.insert(d); }
             for &it in ast.list(imp.items) {
                 if let Some(&cd) = prog.item_defs.get(&(def.file, it.0)) {
-                    if trait_reach.is_some() || matches!(ast.item(it).vis, Vis::Pub) { defs.insert(cd); }
+                    if trait_reach.is_some() || ast.item(it).vis().is_pub() { defs.insert(cd); }
                 }
             }
             false
@@ -1032,11 +1034,11 @@ impl Reach {
             }
             ItemKind::Struct(r) => {
                 if let VariantData::Struct(l) | VariantData::Tuple(l) = ast.row(r).data {
-                    for (i, f) in ast.list(l).iter().enumerate() { if matches!(f.vis, Vis::Pub) { self.fields.insert((d, 0, i as u32)); } }
+                    for (i, f) in ast.list(l).iter().enumerate() { if f.vis.is_pub() { self.fields.insert((d, 0, i as u32)); } }
                 }
             }
             ItemKind::Union(r) => {
-                for (i, f) in ast.list(ast.row(r).fields).iter().enumerate() { if matches!(f.vis, Vis::Pub) { self.fields.insert((d, 0, i as u32)); } }
+                for (i, f) in ast.list(ast.row(r).fields).iter().enumerate() { if f.vis.is_pub() { self.fields.insert((d, 0, i as u32)); } }
             }
             ItemKind::Trait(r) => {
                 for &c in ast.list(ast.row(r).items) {
@@ -1078,7 +1080,7 @@ impl Reach {
         let ast = &prog.files[file as usize].ast;
         for it in items {
             let item = *ast.item(it);
-            if !matches!(item.vis, Vis::Pub) { continue; }
+            if !item.vis().is_pub() { continue; }
             match item.kind {
                 ItemKind::Use(r) => {
                     let u = *ast.row(r);
@@ -1112,7 +1114,7 @@ impl Reach {
         for it in module_items(prog, m).1 {
             if let ItemKind::ForeignMod(r) = ast.item(it).kind {
                 for &c in ast.list(ast.row(r).items) {
-                    if matches!(ast.item(c).vis, Vis::Pub) { if let Some(&cd) = prog.item_defs.get(&(file, c.0)) { self.defs.insert(cd); } }
+                    if ast.item(c).vis().is_pub() { if let Some(&cd) = prog.item_defs.get(&(file, c.0)) { self.defs.insert(cd); } }
                 }
             }
         }

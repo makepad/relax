@@ -1,4 +1,5 @@
 // ported from N:rustc_resolve/src/late.rs @8d1a764
+use crate::ast::{GenericArgKind, GenericArgsKind};
 use super::*;
 use super::resolve_bound_vars::{BinderId, LifetimeId, LifetimeKey};
 
@@ -97,7 +98,7 @@ pub(super) fn elided_path_lifetimes(tcx: &Tcx, prog: &Program, owner: DefId, fil
     };
     let has_generic_args = |i: usize| ast.gargs(segs[i].args()).is_some();
     for (i, segment) in segs.iter().enumerate() {
-        if matches!(ast.gargs(segment.args()), Some(GenericArgs::Angle(args)) if ast.list(*args).iter().any(|a| matches!(a, GenericArg::Lifetime(_)))) { continue; }
+        if matches!(ast.gargs_kind(segment.args()), Some(GenericArgsKind::Angle(args)) if ast.list(args).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(_)))) { continue; }
         let type_def = match prog.def(base).kind {
             DefKind::AssocTy if i + 2 == proj_start => prog.def(base).parent,
             DefKind::Variant if i + 2 == proj_start && has_generic_args(i) => prog.def(base).parent,
@@ -365,7 +366,7 @@ impl LifetimeResolver<'_> {
         let outer_module = self.module;
         if let Some(&module) = self.prog.block_mods.get(&(self.file, block.0)) { self.module = module; }
         let ast = &self.prog.files[self.file as usize].ast;
-        for stmt in ast.list(ast.block(block).stmts) {
+        for stmt in ast.list(ast.block(block).stmts()) {
             match *stmt {
                 ast::Stmt::Let(r) => {
                     let ast::LetStmt { pat, ty, init, else_, .. } = *ast.row(r);
@@ -502,21 +503,23 @@ impl LifetimeResolver<'_> {
 
     fn visit_generic_args(&mut self, args: ast::GenericArgsId) {
         let ast = &self.prog.files[self.file as usize].ast;
-        match ast.gargs(args) {
-            Some(GenericArgs::Angle(arguments)) => {
-                for arg in ast.list(*arguments) {
-                    match *arg {
-                        GenericArg::Lifetime(lt) => self.visit_lifetime(lt),
-                        GenericArg::Type(ty) => self.visit_ty(ty),
-                        GenericArg::Const(expr) => self.visit_anon_const(expr),
-                        GenericArg::Binding(_, args, ty) => {
+        match ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(arguments)) => {
+                for arg in ast.list(arguments) {
+                    match arg.kind() {
+                        GenericArgKind::Lifetime(lt) => self.visit_lifetime(lt),
+                        GenericArgKind::Type(ty) => self.visit_ty(ty),
+                        GenericArgKind::Const(expr) => self.visit_anon_const(expr),
+                        GenericArgKind::Binding(row) => {
+                            let crate::ast::GenericBindingRow { args, ty, .. } = *ast.row(row);
                             // late.rs:1341-1347: anonymous lifetimes in GAT arguments of a constraint are forbidden.
                             self.push(LifetimeRibKind::AnonymousReportError);
                             self.visit_generic_args(args);
                             self.ribs.pop();
                             self.visit_ty(ty);
                         }
-                        GenericArg::Constraint(_, args, bounds) => {
+                        GenericArgKind::Constraint(row) => {
+                            let crate::ast::GenericConstraintRow { args, bounds, .. } = *ast.row(row);
                             self.push(LifetimeRibKind::AnonymousReportError);
                             self.visit_generic_args(args);
                             self.ribs.pop();
@@ -525,7 +528,7 @@ impl LifetimeResolver<'_> {
                     }
                 }
             }
-            Some(GenericArgs::Paren(..)) => panic!("parenthesized generic arguments require a trait binder"),
+            Some(GenericArgsKind::Paren(..)) => panic!("parenthesized generic arguments require a trait binder"),
             None => {}
         }
     }
@@ -541,19 +544,20 @@ impl LifetimeResolver<'_> {
         }
         self.resolve_elided_lifetimes_in_path(path, inferred);
         for segment in ast.segs(path.segs) {
-            if let Some(GenericArgs::Paren(params, ret)) = ast.gargs(segment.args()) {
+            if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(segment.args()) {
+                let crate::ast::ParenArgsRow { inputs: params, ret } = *ast.row(row);
                 // Probe the lifetime ribs: the nearest poly-trait binder introduces the
                 // sugar's lifetimes; with no binder in between, walk the arguments normally.
                 for i in (0..self.ribs.len()).rev() {
                     match self.ribs[i].kind {
                         LifetimeRibKind::Generics { binder: Some(binder), poly_trait: true } => {
                             let outer = self.candidates.take();
-                            self.resolve_fn_signature(binder, None, ast.list(*params), ret.get(), false);
+                            self.resolve_fn_signature(binder, None, ast.list(params), ret.get(), false);
                             self.candidates = outer;
                             break;
                         }
                         LifetimeRibKind::Item | LifetimeRibKind::Generics { .. } => {
-                            for &ty in ast.list(*params) { self.visit_ty(ty); }
+                            for &ty in ast.list(params) { self.visit_ty(ty); }
                             if let Some(ty) = &ret.get() { self.visit_ty(*ty); }
                             break;
                         }
@@ -734,7 +738,9 @@ impl LifetimeResolver<'_> {
             ast::ExprKind::Break(_, v) | ast::ExprKind::Return(v) | ast::ExprKind::Yield(v) => if let Some(e) = v.get() { self.visit_expr(e); },
             ast::ExprKind::Tuple(es) | ast::ExprKind::Array(es) => for e in self.prog.files[self.file as usize].ast.list(es) { self.visit_expr(*e); },
             ast::ExprKind::Struct(row) => {
-                let ast::StructRow { path: p, fields: fs, base, .. } = *self.prog.files[self.file as usize].ast.row(row);
+                let row = self.prog.files[self.file as usize].ast.row(row);
+                let ast::StructRow { path: p, base, .. } = *row;
+                let fs = row.fields();
                 self.visit_path(&p, true); for f in self.prog.files[self.file as usize].ast.list(fs) { self.visit_expr(f.expr); }
                 if let Some(e) = base.get() { self.visit_expr(e); }
             }
@@ -779,16 +785,24 @@ fn path_types(ast: &ast::Ast, path: &ast::Path, out: &mut Vec<ast::TyId>) {
     for segment in ast.segs(path.segs) { argument_types(ast, segment.args(), out); }
 }
 fn argument_types(ast: &ast::Ast, args: ast::GenericArgsId, out: &mut Vec<ast::TyId>) {
-    match ast.gargs(args) {
-        Some(GenericArgs::Angle(arguments)) => for arg in ast.list(*arguments) {
-            match *arg {
-                GenericArg::Type(ty) => out.push(ty),
-                GenericArg::Binding(_, args, ty) => { argument_types(ast, args, out); out.push(ty); }
-                GenericArg::Constraint(_, _, bounds) => bound_types(ast, bounds, out),
+    match ast.gargs_kind(args) {
+        Some(GenericArgsKind::Angle(arguments)) => for arg in ast.list(arguments) {
+            match arg.kind() {
+                GenericArgKind::Type(ty) => out.push(ty),
+                GenericArgKind::Binding(row) => {
+                    let crate::ast::GenericBindingRow { args, ty, .. } = *ast.row(row);
+                    argument_types(ast, args, out);
+                    out.push(ty);
+                }
+                GenericArgKind::Constraint(row) => bound_types(ast, ast.row(row).bounds, out),
                 _ => {}
             }
         },
-        Some(GenericArgs::Paren(inputs, output)) => { out.extend_from_slice(ast.list(*inputs)); out.extend(output.get()); }
+        Some(GenericArgsKind::Paren(row)) => {
+            let crate::ast::ParenArgsRow { inputs, ret: output } = *ast.row(row);
+            out.extend_from_slice(ast.list(inputs));
+            out.extend(output.get());
+        }
         None => {}
     }
 }

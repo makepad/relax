@@ -118,7 +118,7 @@ impl Fcx<'_> {
             ExprKind::Paren(inner) => self.mutable_assignees(inner, roots),
             ExprKind::Tuple(fields) | ExprKind::Array(fields) => for &field in self.ast().list(fields) { self.mutable_assignees(field, roots); },
             ExprKind::Call(_, fields) if crate::lit::is_assignee_pattern(self.ast(), expr) => for &field in self.ast().list(fields) { self.mutable_assignees(field, roots); },
-            ExprKind::Struct(row) => for field in self.ast().list(self.ast().row(row).fields) { self.mutable_assignees(field.expr, roots); },
+            ExprKind::Struct(row) => for field in self.ast().list(self.ast().row(row).fields()) { self.mutable_assignees(field.expr, roots); },
             ExprKind::Underscore | ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false) => {}
             _ => roots.push(expr),
         }

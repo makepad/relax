@@ -705,10 +705,11 @@ impl<'a> Gates<'a> {
             Ty::Tuple(l) => for &t in ast.list(l) { self.impl_traits(t, out) },
             Ty::Path(p) => {
                 for seg in ast.segs(p.segs) {
-                    if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                        for ga in ast.list(*l) {
-                            match *ga {
-                                GenericArg::Type(t) | GenericArg::Binding(_, _, t) => self.impl_traits(t, out),
+                    if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                        for ga in ast.list(l) {
+                            match ga.kind() {
+                                GenericArgKind::Type(t) => self.impl_traits(t, out),
+                                GenericArgKind::Binding(row) => self.impl_traits(ast.row(row).ty, out),
                                 _ => {}
                             }
                         }
@@ -800,9 +801,9 @@ impl<'a> Gates<'a> {
     fn trait_path_sugar(&mut self, path: &Path) {
         let ast = self.ast;
         let Some(last) = ast.segs(path.segs).last().copied() else { return };
-        let paren = match ast.gargs(last.args()) {
-            Some(GenericArgs::Paren(..)) => true,
-            Some(GenericArgs::Angle(_)) => false,
+        let paren = match ast.gargs_kind(last.args()) {
+            Some(GenericArgsKind::Paren(..)) => true,
+            Some(GenericArgsKind::Angle(_)) => false,
             None => return,
         };
         let Some(td) = self.tcx.resolve_type_path_def(self.prog, self.file, self.scope, path) else { return };
@@ -877,23 +878,26 @@ impl<'a> Gates<'a> {
     }
 
     fn generic_args(&mut self, id: GenericArgsId) {
-        let Some(ga) = self.ast.gargs(id).copied() else { return };
+        let ast = self.ast;
+        let Some(ga) = ast.gargs_kind(id) else { return };
         match ga {
-            GenericArgs::Angle(l) => {
+            GenericArgsKind::Angle(l) => {
                 for a in self.ast.list(l).to_vec() {
-                    match a {
-                        GenericArg::Lifetime(_) => {}
-                        GenericArg::Type(t) => self.ty(t),
-                        GenericArg::Const(e) => self.expr(e),
-                        GenericArg::Binding(_, ga, t) => {
+                    match a.kind() {
+                        GenericArgKind::Lifetime(_) => {}
+                        GenericArgKind::Type(t) => self.ty(t),
+                        GenericArgKind::Const(e) => self.expr(e),
+                        GenericArgKind::Binding(row) => {
+                            let crate::ast::GenericBindingRow { args: ga, ty: t, .. } = *ast.row(row);
                             self.generic_args(ga);
                             self.ty(t);
                         }
-                        GenericArg::Constraint(_, _, b) => self.bounds(b),
+                        GenericArgKind::Constraint(row) => self.bounds(ast.row(row).bounds),
                     }
                 }
             }
-            GenericArgs::Paren(tys, ret) => {
+            GenericArgsKind::Paren(row) => {
+                let crate::ast::ParenArgsRow { inputs: tys, ret } = *ast.row(row);
                 for &t in self.ast.list(tys).to_vec().iter() { self.ty(t); }
                 // `Fn() -> !`: the one return position that gates the never type
                 if let Some(r) = ret.get() { self.ty(r); }
@@ -944,7 +948,7 @@ impl<'a> Gates<'a> {
             Pat::Struct(_, path, l) => {
                 self.path(&path);
                 for f in ast.list(l).to_vec() {
-                    if self.attrs(f.attrs).is_none() { continue; }
+                    if self.attrs(f.attrs()).is_none() { continue; }
                     self.pat(f.pat);
                 }
             }
@@ -1085,16 +1089,17 @@ impl<'a> Gates<'a> {
     fn block(&mut self, b: BlockId) {
         let ast = self.ast;
         if !ast.has_block(b) { return; }
+        let attrs = ast.block_attrs(b);
         let blk = *ast.block(b);
-        let _ = self.attrs(blk.attrs);
+        let _ = self.attrs(attrs);
         let mark = self.binders.len();
-        let stmts = ast.list(blk.stmts).to_vec();
+        let stmts = ast.list(blk.stmts()).to_vec();
         let block_items: Vec<ItemId> = stmts.iter().filter_map(|s| if let Stmt::Item(i) = s { Some(*i) } else { None }).collect();
         for s in stmts {
             match s {
                 Stmt::Let(r) => {
                     let l = *ast.row(r);
-                    if self.attrs(l.attrs).is_none() { continue; }
+                    if self.attrs(l.attrs()).is_none() { continue; }
                     self.pat(l.pat);
                     if let Some(t) = l.ty.get() { self.ty(t); }
                     if let Some(e) = l.init.get() { self.expr(e); }
@@ -1113,7 +1118,7 @@ impl<'a> Gates<'a> {
                 Stmt::Expr(_, e) => self.expr(e),
                 Stmt::Attrs(r) => {
                     let a = *ast.row(r);
-                    if self.attrs(a.attrs).is_none() { continue; }
+                    if self.attrs(a.attrs()).is_none() { continue; }
                     self.expr(a.expr);
                 }
                 Stmt::Empty => {}
@@ -1230,8 +1235,8 @@ impl<'a> Gates<'a> {
             ExprKind::Struct(r) => {
                 let s = *ast.row(r);
                 self.path(&s.path);
-                for f in ast.list(s.fields).to_vec() {
-                    if self.attrs(f.attrs).is_none() { continue; }
+                for f in ast.list(s.fields()).to_vec() {
+                    if self.attrs(f.attrs()).is_none() { continue; }
                     self.expr(f.expr);
                 }
                 if let Some(b) = s.base.get() { self.expr(b) }

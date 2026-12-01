@@ -537,7 +537,7 @@ pub(super) fn classify_moving(prog: &crate::program::Program, old_file: u32, new
                 let (va, vb) = (mod_head(old, a).0.join(&b' '), mod_head(new, b).0.join(&b' '));
                 let shown = |v: &[u8]| if v.is_empty() { "private".to_string() } else { format!("`{}`", spacing_free(&String::from_utf8_lossy(v))) };
                 match def {
-                    Some(d) if vis_widens(&a.vis, &b.vis) => out.push(Change::Vis(d)),
+                    Some(d) if vis_widens(&a.vis(), &b.vis()) => out.push(Change::Vis(d)),
                     Some(_) => why.push(format!("{}: mod `{}` is less visible than before ({} to {}): the paths through it are not checked again live yet -- restart the app", pos(new, b.lo), name, shown(&va), shown(&vb))),
                     None => why.push(format!("{}: mod `{}` has no definition -- restart the app", pos(new, b.lo), name)),
                 }

@@ -1,4 +1,5 @@
 // ported from N:rustc_hir_analysis/src/hir_ty_lowering/mod.rs @8d1a764
+use crate::ast::{GenericArgKind, GenericArgsKind};
 use super::*;
 use super::resolve_bound_vars::{BinderId, LifetimeKey, ResolveBoundVars};
 use crate::next_solver::BoundVariableKind;
@@ -150,9 +151,9 @@ impl Tcx {
         let ast = &prog.files[file as usize].ast;
         let mut out = Vec::new();
         if !env.regions.enabled { return out; }
-        if let Some(GenericArgs::Angle(v)) = ast.segs(p.segs).last().and_then(|s| ast.gargs(s.args())) {
-            for a in ast.list(*v) {
-                if let GenericArg::Lifetime(lt) = a { out.push(env.regions.resolve(infcx, &self.tys, prog, file, Some(*lt))); }
+        if let Some(GenericArgsKind::Angle(v)) = ast.segs(p.segs).last().and_then(|s| ast.gargs_kind(s.args())) {
+            for a in ast.list(v) {
+                if let GenericArgKind::Lifetime(lt) = a.kind() { out.push(env.regions.resolve(infcx, &self.tys, prog, file, Some(lt))); }
             }
         }
         out

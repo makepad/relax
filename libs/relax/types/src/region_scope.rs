@@ -184,7 +184,7 @@ impl Resolve<'_> {
         self.node(Node::Block(b.0), terminating);
         self.cx.var_parent = self.cx.parent;
         let ast = &self.file.ast;
-        let statements = ast.block(b).stmts;
+        let statements = ast.block(b).stmts();
         for (i, stmt) in ast.list(statements).iter().enumerate() {
             if i + 1 == statements.len() {
                 if let Some((e, false)) = ast.stmt_expr(stmt) {
@@ -213,7 +213,7 @@ impl Resolve<'_> {
             let stmt_id = statements.lo + i as u32;
             // rustc region.rs resolve_stmt: a `super let` does not start a scope of its own (its
             // temporaries belong to the enclosing temporary scope); its node is a plain one here
-            let super_let = matches!(stmt, Stmt::Let(r) if ast.row(*r).super_);
+            let super_let = matches!(stmt, Stmt::Let(r) if ast.row(*r).is_super());
             self.node(Node::Statement(stmt_id), !super_let);
             match *stmt {
                 Stmt::Let(r) => {
@@ -460,7 +460,9 @@ impl Resolve<'_> {
                 self.expr(count, true); self.cx = cx;
             }
             ExprKind::Struct(row) => {
-                let crate::ast::StructRow { fields, base, .. } = *ast.row(row);
+                let row = ast.row(row);
+                let crate::ast::StructRow { base, .. } = *row;
+                let fields = row.fields();
                 for f in ast.list(fields) { self.expr(f.expr, false); }
                 if let Some(x) = base.get() { self.expr(x, false); }
             }
@@ -501,7 +503,7 @@ impl Resolve<'_> {
                     self.cx = cx;
                     for x in ast.list(xs) { self.assignee(*x); }
                 }
-                ExprKind::Struct(row) => for f in ast.list(ast.row(row).fields) { self.assignee(f.expr); },
+                ExprKind::Struct(row) => for f in ast.list(ast.row(row).fields()) { self.assignee(f.expr); },
                 _ => (),
             }
         } else {
@@ -579,9 +581,9 @@ impl Resolve<'_> {
     fn extend_block(&mut self, b: BlockId, scope: Option<ScopeId>) {
         if let Some(t) = self.block_tail(b) { self.extend_borrows(t, scope); }
         let ast = &self.file.ast;
-        let statements = ast.block(b).stmts;
+        let statements = ast.block(b).stmts();
         for (i, stmt) in ast.list(statements).iter().enumerate() {
-            if matches!(stmt, Stmt::Let(r) if ast.row(*r).super_) {
+            if matches!(stmt, Stmt::Let(r) if ast.row(*r).is_super()) {
                 self.extended_super_lets.insert(statements.lo + i as u32, scope);
             }
         }
@@ -594,7 +596,7 @@ impl Resolve<'_> {
             ExprKind::AddrOf(_, _, x) => { self.extend_borrows(x, scope); self.extend_place(x, scope); }
             ExprKind::Paren(x) | ExprKind::Cast(x, _) => self.extend_borrows(x, scope),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => for x in ast.list(xs) { self.extend_borrows(*x, scope); },
-            ExprKind::Struct(row) => for f in ast.list(ast.row(row).fields) { self.extend_borrows(f.expr, scope); },
+            ExprKind::Struct(row) => for f in ast.list(ast.row(row).fields()) { self.extend_borrows(f.expr, scope); },
             ExprKind::Call(f, args) if self.constructor(f) => for x in ast.list(args) { self.extend_borrows(*x, scope); },
             ExprKind::Block(b, _) | ExprKind::Unsafe(b) => self.extend_block(b, scope),
             ExprKind::If(_, b, els) => {

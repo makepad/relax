@@ -948,16 +948,25 @@ impl Parser<'_> {
         }
     }
     fn find_args_type_parameters(&self, args: GenericArgsId, names: &[String], bound: &mut Vec<GenericParam>, out: &mut Vec<TypeParameter>) {
-        match self.ast.gargs(args) {
-            Some(GenericArgs::Angle(args)) => for &arg in self.ast.list(*args) {
-                match arg {
-                    GenericArg::Type(t) => self.find_type_parameters(t, names, bound, out),
-                    GenericArg::Binding(_, args, t) => { self.find_args_type_parameters(args, names, bound, out); self.find_type_parameters(t, names, bound, out); }
-                    GenericArg::Constraint(_, args, bs) => { self.find_args_type_parameters(args, names, bound, out); self.find_bounds_type_parameters(bs, names, bound, out); },
+        match self.ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => for &arg in self.ast.list(args) {
+                match arg.kind() {
+                    GenericArgKind::Type(t) => self.find_type_parameters(t, names, bound, out),
+                    GenericArgKind::Binding(row) => {
+                        let row = self.ast.row(row);
+                        self.find_args_type_parameters(row.args, names, bound, out);
+                        self.find_type_parameters(row.ty, names, bound, out);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let row = self.ast.row(row);
+                        self.find_args_type_parameters(row.args, names, bound, out);
+                        self.find_bounds_type_parameters(row.bounds, names, bound, out);
+                    }
                     _ => {}
                 }
             },
-            Some(GenericArgs::Paren(ts, ret)) => {
+            Some(GenericArgsKind::Paren(row)) => {
+                let ParenArgsRow { inputs: ts, ret } = self.ast.row(row);
                 for &t in self.ast.list(*ts) { self.find_type_parameters(t, names, bound, out); }
                 if let Some(t) = &ret.get() { self.find_type_parameters(*t, names, bound, out); }
             }

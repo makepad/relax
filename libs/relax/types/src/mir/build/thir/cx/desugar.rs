@@ -428,7 +428,7 @@ impl Cx<'_> {
                 let TyKind::Adt(adt, gargs, _) = *tcx.tys.kind(ty) else { return self.unresolved(span, "struct assignee of a non-ADT type") };
                 let variant = if prog.def(d).kind == DefKind::Variant { prog.def(d).sub } else { 0 };
                 let mut subpatterns = Vec::new();
-                for f in ast.list(ast.row(row).fields) {
+                for f in ast.list(ast.row(row).fields()) {
                     let Some(fi) = self.field_index(adt, variant, f.name) else { return self.unresolved(span, "unknown field in a struct assignee") };
                     let ft = self.field_type(adt, variant, fi, gargs);
                     let pattern = self.assignee_pat(f.expr, ft, scope, leaves)?;

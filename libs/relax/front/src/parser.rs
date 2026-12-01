@@ -1471,12 +1471,12 @@ impl<'a> Parser<'a> {
         if self.scope_stack.len() > self.mod_stack.len() || self.lazy_part {
             return UseVis::Private;
         }
-        match vis {
-            Vis::Private | Vis::SelfMod => UseVis::Private,
-            Vis::Pub => UseVis::Pub,
-            Vis::Crate => UseVis::Crate,
-            Vis::Super => UseVis::Super,
-            Vis::In(row) => {
+        match vis.kind() {
+            VisKind::Private | VisKind::SelfMod => UseVis::Private,
+            VisKind::Pub => UseVis::Pub,
+            VisKind::Crate => UseVis::Crate,
+            VisKind::Super => UseVis::Super,
+            VisKind::In(row) => {
                 let path = self.ast.row(row);
                 let mut segs = Vec::new();
                 if path.global() { segs.push(String::new()); }
@@ -2647,7 +2647,10 @@ impl<'a> Parser<'a> {
                 if had_semi {
                     match v.last_mut() {
                         Some(Stmt::Expr(semi, _)) => *semi = true,
-                        Some(Stmt::Attrs(r)) => { let r = *r; self.ast.row_mut(r).semi = true; }
+                        Some(Stmt::Attrs(r)) => {
+                            let row = self.ast.row_mut(*r);
+                            *row = AttrsStmt::new(row.attrs(), row.expr, true);
+                        }
                         // rustc_expand `flat_map_stmt`: a call with a trailing `;` that expands to
                         // nothing leaves an empty statement (a block's tail stays what it was)
                         None => v.push(Stmt::Empty),
@@ -2695,7 +2698,7 @@ impl<'a> Parser<'a> {
             return Ok(vec![Stmt::Expr(false, e)]);
         }
         let attrs = self.ast.push_list(attrs);
-        let r = self.ast.push_row(AttrsStmt { attrs, expr: e, semi: false });
+        let r = self.ast.push_row(AttrsStmt::new(attrs, e, false));
         Ok(vec![Stmt::Attrs(r)])
     }
 
@@ -2989,6 +2992,7 @@ impl<'a> Parser<'a> {
         self.ast.tys.truncate(lens.2);
         self.ast.items.truncate(lens.3);
         self.ast.blocks.truncate(lens.4);
+        self.ast.block_attrs.truncate((ends[52] - self.ast.base[52]) as usize);
         self.ast.mac_args.truncate(lens.5);
         self.ast.fn_sigs.truncate((ends[24] - self.ast.base[24]) as usize);
         self.ast.params.truncate((ends[25] - self.ast.base[25]) as usize);
@@ -3026,36 +3030,36 @@ impl<'a> Parser<'a> {
             // `crate` visibility (old nightly); treat as pub
             if matches!(self.nth(1), T::KwFn | T::KwStruct | T::KwEnum | T::KwMod | T::KwUse) {
                 self.pos += 1;
-                return Ok(Vis::Crate);
+                return Ok(Vis::CRATE);
             }
         }
         if !self.eat(T::KwPub) {
-            return Ok(Vis::Private);
+            return Ok(Vis::PRIVATE);
         }
         if self.kind() == T::OpenParen {
             match (self.nth(1), self.nth(2)) {
                 (T::KwCrate, T::CloseParen) => {
                     self.pos += 3;
-                    return Ok(Vis::Crate);
+                    return Ok(Vis::CRATE);
                 }
                 (T::KwSuper, T::CloseParen) => {
                     self.pos += 3;
-                    return Ok(Vis::Super);
+                    return Ok(Vis::SUPER);
                 }
                 (T::KwSelfValue, T::CloseParen) => {
                     self.pos += 3;
-                    return Ok(Vis::SelfMod);
+                    return Ok(Vis::SELF_MOD);
                 }
                 (T::KwIn, _) => {
                     self.pos += 2;
                     let p = self.path(false)?;
                     self.expect(T::CloseParen)?;
-                    return Ok(Vis::In(self.ast.push_row(p)));
+                    return Ok(Vis::in_path(self.ast.push_row(p)));
                 }
                 _ => {}
             }
         }
-        Ok(Vis::Pub)
+        Ok(Vis::PUB)
     }
 
     // ------------------------------------------------------------ items
@@ -3400,11 +3404,11 @@ impl<'a> Parser<'a> {
                     attrs.extend(inner);
                     let attrs = self.ast.push_list(attrs);
                     let items = self.ast.push_list(items);
-                    return Ok(Some(self.push_item(Item { ranges: [0; 4], default_, attrs, vis, name, kind: ItemKind::Mod(Opt::Some(items)), lo, hi: self.prev_hi() })));
+                    return Ok(Some(self.push_item(Item::new(default_, [0; 4], attrs, vis, name, ItemKind::Mod(Opt::Some(items)), lo, self.prev_hi()))));
                 }
             }
             T::Ident if self.is_word(0, b"macro_rules") && self.nth(1) == T::Not => {
-                if !matches!(vis, Vis::Private) {
+                if !vis.is_private() {
                     return Err(PErr { pos: self.tok().lo, msg: "can't qualify macro_rules invocation with `pub`".into() });
                 }
                 let definition = self.tok().lo;
@@ -3440,7 +3444,7 @@ impl<'a> Parser<'a> {
                 let path_lo = self.lo();
                 let path = self.path(true)?;
                 self.expect(T::Not)?;
-                if !matches!(vis, Vis::Private) {
+                if !vis.is_private() {
                     return Err(PErr { pos: path_lo, msg: "can't qualify macro invocation with `pub`".into() });
                 }
                 // `name! ident { }` (macro 2.0 style) not supported
@@ -3456,7 +3460,7 @@ impl<'a> Parser<'a> {
                 ItemKind::Mac(self.ast.push_row(MacCall { path, delim, toks, args }))
             }
             _ => {
-                if matches!(vis, Vis::Private) && attrs.is_empty() && !default_ {
+                if vis.is_private() && attrs.is_empty() && !default_ {
                     return Ok(None);
                 }
                 return self.err("expected item after attributes/visibility");
@@ -3466,7 +3470,7 @@ impl<'a> Parser<'a> {
         let mut attrs = attrs;
         attrs.extend(std::mem::take(&mut self.pending_inner));
         let attrs = self.ast.push_list(attrs);
-        Ok(Some(self.push_item(Item { ranges: [0; 4], default_, attrs, vis, name, kind, lo, hi })))
+        Ok(Some(self.push_item(Item::new(default_, [0; 4], attrs, vis, name, kind, lo, hi))))
     }
 
     fn push_item(&mut self, mut it: Item) -> ItemId {
@@ -3969,7 +3973,7 @@ impl<'a> Parser<'a> {
         let items = self.assoc_items();
         self.in_trait = outer_trait;
         let items = items?;
-        Ok(ItemKind::Impl(self.ast.push_row(ImplItem { unsafe_, builtin_derive: false, default_, generics, negative, trait_: Opt::from(trait_), self_ty, items })))
+        Ok(ItemKind::Impl(self.ast.push_row(ImplItem { unsafe_, builtin_derive: false, default_, generics, negative, trait_: OptPath::from(trait_), self_ty, items })))
     }
 
     fn ty_impl_header(&mut self) -> PResult<TyId> {
@@ -4297,7 +4301,8 @@ impl<'a> Parser<'a> {
                     self.expect(T::CloseParen)?;
                     let ret = if self.eat(T::RArrow) { Some(self.ty()?) } else { None };
                     let tys = self.ast.push_list(tys);
-                    seg.set_args(self.ast.push_gargs(GenericArgs::Paren(tys, OptTyId::from(ret))));
+                    let row = self.ast.push_row(ParenArgsRow { inputs: tys, ret: OptTyId::from(ret) });
+                    seg.set_args(self.ast.push_gargs(GenericArgs::paren(row)));
                 }
             }
             segs.push(seg);
@@ -4333,24 +4338,26 @@ impl<'a> Parser<'a> {
         if !self.eat_lt() {
             return self.err("expected `<`");
         }
-        let mut v = Vec::new();
+        let mut v: Vec<GenericArg> = Vec::new();
         loop {
             if self.eat_gt() {
                 break;
             }
             let arg = match self.kind() {
                 T::Lifetime => {
-                    GenericArg::Lifetime(self.lifetime_tok()?)
+                    GenericArg::lifetime(self.lifetime_tok()?)
                 }
                 T::Ident | T::RawIdent if self.nth(1) == T::Eq => {
                     let name = self.ident_tok()?;
                     self.pos += 1;
-                    GenericArg::Binding(name, GenericArgsId::NONE, self.ty_plus()?)
+                    let ty = self.ty_plus()?;
+                    GenericArg::binding(self.ast.push_row(GenericBindingRow { name, args: GenericArgsId::NONE, ty }))
                 }
                 T::Ident | T::RawIdent if self.nth(1) == T::Colon => {
                     let name = self.ident_tok()?;
                     self.pos += 1;
-                    GenericArg::Constraint(name, GenericArgsId::NONE, self.bounds()?)
+                    let bounds = self.bounds()?;
+                    GenericArg::constraint(self.ast.push_row(GenericConstraintRow { name, args: GenericArgsId::NONE, bounds }))
                 }
                 // `Item<'a> = T` / `Item<'a>: Bound`; a path segment's `::<` form too
                 // (rustc_parse parser/path.rs: parse_angle_arg reads a type, then reinterprets a one-segment path
@@ -4361,20 +4368,22 @@ impl<'a> Parser<'a> {
                     self.eat(T::PathSep);
                     let ga = self.generic_args_angle()?;
                     if self.eat(T::Colon) {
-                        GenericArg::Constraint(name, ga, self.bounds()?)
+                        let bounds = self.bounds()?;
+                        GenericArg::constraint(self.ast.push_row(GenericConstraintRow { name, args: ga, bounds }))
                     } else {
                         self.expect(T::Eq)?;
-                        GenericArg::Binding(name, ga, self.ty_plus()?)
+                        let ty = self.ty_plus()?;
+                        GenericArg::binding(self.ast.push_row(GenericBindingRow { name, args: ga, ty }))
                     }
                 }
                 T::OpenBrace | T::Int | T::Float | T::Str | T::Char | T::Byte | T::KwTrue | T::KwFalse | T::Minus => {
-                    GenericArg::Const(self.const_arg()?)
+                    GenericArg::const_(self.const_arg()?)
                 }
-                _ => GenericArg::Type(self.ty_plus()?),
+                _ => GenericArg::ty(self.ty_plus()?),
             };
             // rustc_ast_passes: generic arguments come before the first constraint
-            if !matches!(arg, GenericArg::Binding(..) | GenericArg::Constraint(..))
-                && v.iter().any(|a| matches!(a, GenericArg::Binding(..) | GenericArg::Constraint(..)))
+            if !matches!(arg.kind(), GenericArgKind::Binding(_) | GenericArgKind::Constraint(_))
+                && v.iter().any(|a| matches!(a.kind(), GenericArgKind::Binding(_) | GenericArgKind::Constraint(_)))
             {
                 // an AST validation error: only reported once the enclosing item is configured in
                 if self.cfg_out == 0 {
@@ -4389,7 +4398,7 @@ impl<'a> Parser<'a> {
             }
         }
         let v = self.ast.push_list(v);
-        Ok(self.ast.push_gargs(GenericArgs::Angle(v)))
+        Ok(self.ast.push_gargs(GenericArgs::angle(v)))
     }
 
     fn gat_binding_ahead(&self) -> bool {
@@ -5014,7 +5023,7 @@ impl<'a> Parser<'a> {
                 let t = self.bump();
                 self.pos += 1;
                 let pat = self.pat_top()?;
-                fields.push(FieldPat { attrs, name: Ident { lo: t.lo, hi: t.hi }, pat, shorthand: false });
+                fields.push(FieldPat::new(attrs, Ident { lo: t.lo, hi: t.hi }, pat, false));
             } else {
                 let is_box = self.eat(T::KwBox);
                 let by_ref = self.eat(T::KwRef);
@@ -5024,7 +5033,7 @@ impl<'a> Parser<'a> {
                 if is_box {
                     pat = self.mk_pat(Pat::Box(pat));
                 }
-                fields.push(FieldPat { attrs, name, pat, shorthand: true });
+                fields.push(FieldPat::new(attrs, name, pat, true));
             }
             if !self.eat(T::Comma) {
                 break;
@@ -5069,8 +5078,7 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let stmts = self.ast.push_list(stmts);
         let attrs = self.ast.push_list(attrs);
-        self.ast.blocks.push(Block { attrs, stmts, lo, hi: self.prev_hi() });
-        Ok(BlockId(self.ast.base[3] + self.ast.blocks.len() as u32 - 1))
+        Ok(self.ast.push_block(attrs, stmts, lo, self.prev_hi()))
     }
 
     fn stmt(&mut self, interpolated: bool) -> PResult<Stmt> {
@@ -5120,7 +5128,7 @@ impl<'a> Parser<'a> {
             if !attrs.is_empty() {
                 // kept for cfg stripping at load
                 let attrs = self.ast.push_list(attrs);
-                let r = self.ast.push_row(AttrsStmt { attrs, expr: e, semi });
+                let r = self.ast.push_row(AttrsStmt::new(attrs, e, semi));
                 return Ok(Stmt::Attrs(r));
             }
         }
@@ -5161,7 +5169,7 @@ impl<'a> Parser<'a> {
                 self.expect(T::Semi)?;
             }
             let attrs = self.ast.push_list(attrs);
-            let r = self.ast.push_row(LetStmt { attrs, pat, ty: OptTyId::from(ty), init: OptExprId::from(init), else_: OptBlockId::from(else_), super_ });
+            let r = self.ast.push_row(LetStmt::new(attrs, pat, OptTyId::from(ty), OptExprId::from(init), OptBlockId::from(else_), super_));
             return Ok(Stmt::Let(r));
         }
         if self.at_item_start() {
@@ -6101,13 +6109,13 @@ impl<'a> Parser<'a> {
             let name = Ident { lo: t.lo, hi: t.hi };
             if self.eat(T::Colon) {
                 let e = self.with_cfg_active(active, pend0, |p| p.expr())?;
-                fields.push(FieldExpr { attrs, name, expr: e, shorthand: false });
+                fields.push(FieldExpr::new(attrs, name, e, false));
             } else {
                 if !active { self.pending_shape.truncate(pend0); }
                 let segs = self.mk_segs(vec![PathSeg::new(SegKind::Ident, name, GenericArgsId::NONE)], false);
                 let p = Path { segs, lo: t.lo };
                 let e = self.mk_expr(ExprKind::Path(p), t.lo);
-                fields.push(FieldExpr { attrs, name, expr: e, shorthand: true });
+                fields.push(FieldExpr::new(attrs, name, e, true));
             }
             if !self.eat(T::Comma) {
                 break;
@@ -6115,7 +6123,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(T::CloseBrace)?;
         let fields = self.ast.push_list(fields);
-        let row = self.ast.push_row(StructRow { path, fields, base: OptExprId::from(base), rest });
+        let row = self.ast.push_row(StructRow::new(path, fields, OptExprId::from(base), rest));
         Ok(self.mk_expr(ExprKind::Struct(row), lo))
     }
 
@@ -6163,14 +6171,13 @@ impl<'a> Parser<'a> {
                     let segs = self.mk_segs(vec![PathSeg::new(SegKind::Ident, name, GenericArgsId::NONE)], false);
                     let path = Path { segs, lo: blo };
                     let tail = self.mk_expr(ExprKind::Path(path), blo);
-                    let r = self.ast.push_row(LetStmt { attrs: List::EMPTY, pat, ty: OptTyId::from(Some(t)), init: OptExprId::from(Some(body)), else_: OptBlockId::NONE, super_: false });
+                    let r = self.ast.push_row(LetStmt::new(List::EMPTY, pat, OptTyId::from(Some(t)), OptExprId::from(Some(body)), OptBlockId::NONE, false));
                     vec![Stmt::Let(r), Stmt::Expr(false, tail)]
                 }
                 None => vec![Stmt::Expr(false, body)],
             };
             let stmts = self.ast.push_list(stmts);
-            self.ast.blocks.push(Block { attrs: List::EMPTY, stmts, lo: blo, hi: self.prev_hi() });
-            let b = BlockId(self.ast.base[3] + self.ast.blocks.len() as u32 - 1);
+            let b = self.ast.push_block(List::EMPTY, stmts, blo, self.prev_hi());
             let fut = self.mk_expr(ExprKind::Async(crate::ast::ASYNC_CLOSURE_BODY, b), blo);
             let params = self.ast.push_list(params);
             let row = self.ast.push_row(ClosureRow { is_move, is_async, is_static, params, ret: OptTyId::NONE, body: fut, inherit_overflow_checks });

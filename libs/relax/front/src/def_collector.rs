@@ -632,10 +632,10 @@ impl DefCollector<'_> {
         for s in self.ast.segs(p.segs) { self.visit_args(s.args(), opaque); }
     }
     fn visit_args(&mut self, args: GenericArgsId, opaque: bool) {
-        match self.ast.gargs(args) {
-            Some(GenericArgs::Angle(args)) => for arg in self.ast.list(*args) {
-                match *arg {
-                    GenericArg::Type(t) => {
+        match self.ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => for arg in self.ast.list(args) {
+                match arg.kind() {
+                    GenericArgKind::Type(t) => {
                         // A bare generic argument is syntactically a type until
                         // resolution chooses the const-parameter namespace.
                         if let Ty::Path(p) = *self.ast.ty(t) {
@@ -643,13 +643,22 @@ impl DefCollector<'_> {
                         }
                         self.visit_ty(t, opaque);
                     }
-                    GenericArg::Const(e) => self.visit_anon_const(e),
-                    GenericArg::Binding(_, args, t) => { self.visit_args(args, opaque); self.visit_ty(t, opaque); }
-                    GenericArg::Constraint(_, args, bs) => { self.visit_args(args, opaque); self.visit_bounds(bs, opaque); },
-                    GenericArg::Lifetime(_) => {}
+                    GenericArgKind::Const(e) => self.visit_anon_const(e),
+                    GenericArgKind::Binding(row) => {
+                        let row = self.ast.row(row);
+                        self.visit_args(row.args, opaque);
+                        self.visit_ty(row.ty, opaque);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let row = self.ast.row(row);
+                        self.visit_args(row.args, opaque);
+                        self.visit_bounds(row.bounds, opaque);
+                    }
+                    GenericArgKind::Lifetime(_) => {}
                 }
             },
-            Some(GenericArgs::Paren(ps, r)) => {
+            Some(GenericArgsKind::Paren(row)) => {
+                let ParenArgsRow { inputs: ps, ret: r } = self.ast.row(row);
                 for t in self.ast.list(*ps) { self.visit_ty(*t, opaque); }
                 if let Some(t) = &r.get() { self.visit_ty(*t, opaque); }
             }
@@ -711,7 +720,7 @@ impl DefCollector<'_> {
             self.scope = scope;
             if self.legacy && !self.checking_defs { self.bindings.push(ValueRib::Module(scope)); }
         }
-        for s in self.ast.list(self.ast.block(b).stmts) {
+        for s in self.ast.list(self.ast.block(b).stmts()) {
             match *s {
                 Stmt::Let(r) => {
                     let LetStmt { pat, ty, init, else_, .. } = *self.ast.row(r);
@@ -824,7 +833,9 @@ impl DefCollector<'_> {
             ExprKind::Break(_, v) | ExprKind::Return(v) | ExprKind::Yield(v) => if let Some(e) = v.get() { self.visit_expr(e); },
             ExprKind::Tuple(es) | ExprKind::Array(es) => for e in self.ast.list(es) { self.visit_expr(*e); },
             ExprKind::Struct(row) => {
-                let StructRow { path: p, fields: fs, base, .. } = *self.ast.row(row);
+                let row = self.ast.row(row);
+                let StructRow { path: p, base, .. } = *row;
+                let fs = row.fields();
                 self.visit_path(p, false); for f in self.ast.list(fs) { self.visit_expr(f.expr); }
                 if let Some(e) = base.get() { self.visit_expr(e); }
             }

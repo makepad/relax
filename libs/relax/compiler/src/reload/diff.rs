@@ -337,8 +337,8 @@ pub(super) fn mod_head<'a>(pf: &'a crate::parser::ParsedFile, it: &crate::ast::I
 /// Whether visibility `new` reaches everywhere `old` does: from private (`pub(self)`) to any,
 /// from any to `pub`, from `pub(super)` or `pub(in ..)` to `pub(crate)`.
 pub(super) fn vis_widens(old: &crate::ast::Vis, new: &crate::ast::Vis) -> bool {
-    use crate::ast::Vis;
-    let rank = |v: &Vis| match v { Vis::Private | Vis::SelfMod => 0, Vis::Super | Vis::In(_) => 1, Vis::Crate => 2, Vis::Pub => 3 };
+    use crate::ast::{Vis, VisKind};
+    let rank = |v: &Vis| match v.kind() { VisKind::Private | VisKind::SelfMod => 0, VisKind::Super | VisKind::In(_) => 1, VisKind::Crate => 2, VisKind::Pub => 3 };
     rank(old) < rank(new)
 }
 

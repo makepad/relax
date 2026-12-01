@@ -54,8 +54,8 @@ impl<'a> Lcx<'a> {
                 },
                 _ => false,
             },
-            ExprKind::Struct(row) if ast.row(row).base == crate::ast::OptExprId::NONE && !ast.row(row).rest => {
-                self.adt_value_structural(t) && ast.list(ast.row(row).fields).iter().all(|f| self.value_unqualified(f.expr))
+            ExprKind::Struct(row) if ast.row(row).base == crate::ast::OptExprId::NONE && !ast.row(row).rest() => {
+                self.adt_value_structural(t) && ast.list(ast.row(row).fields()).iter().all(|f| self.value_unqualified(f.expr))
             }
             ExprKind::Call(f, args) => {
                 matches!(self.b.res.get(&strip_paren(ast, f).0), Some(Res::Def(d)) if matches!(self.u.prog.def(*d).kind, DefKind::Variant | DefKind::Struct))
@@ -124,7 +124,7 @@ impl<'a> Lcx<'a> {
                 _ => false,
             },
             // braced struct literals of promotable fields (no `..base`)
-            ExprKind::Struct(row) if ast.row(row).base == crate::ast::OptExprId::NONE && !ast.row(row).rest => ast.list(ast.row(row).fields).iter().all(|f| self.promotable(f.expr)),
+            ExprKind::Struct(row) if ast.row(row).base == crate::ast::OptExprId::NONE && !ast.row(row).rest() => ast.list(ast.row(row).fields()).iter().all(|f| self.promotable(f.expr)),
             // rustc_mir_transform/src/promote_consts.rs: Validator::validate_rvalue
             // permits reification, but not PointerExposeProvenance.
             ExprKind::Cast(x, _) => !(matches!(self.kind(t), TyKind::Int(_))

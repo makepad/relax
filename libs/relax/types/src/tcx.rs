@@ -4,7 +4,7 @@
 
 use crate::types::AliasTyKind;
 use crate::types::{AliasTy};
-use crate::ast::{self, GenericArg, GenericArgs, GenericParamKind, ImplItem, ItemKind, SegKind, TraitItem, TypeAliasItem, TyId as AstTy, VariantData};
+use crate::ast::{self, GenericArgKind, GenericArgsKind, GenericParamKind, ImplItem, ItemKind, SegKind, TraitItem, TypeAliasItem, TyId as AstTy, VariantData};
 use crate::program::{DefId, DefKind, Prim, Program, Sym, NO_DEF};
 use crate::types::{Abi, FnHeader, Safety, TyId, TyKind, Types};
 use crate::fxhash::HashMap;
@@ -1671,7 +1671,7 @@ impl Tcx {
                     None => i as u32 | 0x8000_0000,
                 };
                 let vis_mod = prog.vis_module(file, module, &f.vis).unwrap_or(u32::MAX);
-                out.push(FieldT { name, ty, is_pub: !matches!(f.vis, ast::Vis::Private), vis_mod });
+                out.push(FieldT { name, ty, is_pub: !f.vis.is_private(), vis_mod });
             }
         }
         (shape, out)
@@ -2084,11 +2084,12 @@ impl Tcx {
                 // `I: IntoIterator<Item = D>`: the binding's type is lowered for its
                 // diagnostics; the projection clause itself is native (clauses_of)
                 let bast = &prog.files[bfile as usize].ast;
-                if let Some(GenericArgs::Angle(v)) = bast.segs(path.segs).last().and_then(|l| bast.gargs(l.args())) {
-                    for g in bast.list(*v) {
-                        if let GenericArg::Binding(n, _, ty) = g {
-                            let sym = prog.syms.get(prog.files[bfile as usize].text(*n)).unwrap_or(u32::MAX);
-                            if self.trait_assoc(prog, td, sym).is_some() { self.lower_ty(cx, prog, bfile, module, &env, *ty); }
+                if let Some(GenericArgsKind::Angle(v)) = bast.segs(path.segs).last().and_then(|l| bast.gargs_kind(l.args())) {
+                    for g in bast.list(v) {
+                        if let GenericArgKind::Binding(row) = g.kind() {
+                            let crate::ast::GenericBindingRow { name: n, ty, .. } = *bast.row(row);
+                            let sym = prog.syms.get(prog.files[bfile as usize].text(n)).unwrap_or(u32::MAX);
+                            if self.trait_assoc(prog, td, sym).is_some() { self.lower_ty(cx, prog, bfile, module, &env, ty); }
                         }
                     }
                 }
@@ -2322,8 +2323,9 @@ impl Tcx {
                     let is_async = matches!(n, "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce");
                     if n == "Fn" || n == "FnMut" || n == "FnOnce" || is_async {
                         if let Some(a) = ast.gargs(last.args()) {
-                            if let GenericArgs::Paren(ps, r) = a {
-                                let fp = ast::FnPtr { hrtb: *hrtb, unsafe_: false, abi: ast::OptAbi::NONE, params: *ps, ret: *r, variadic: false };
+                            if let GenericArgsKind::Paren(row) = a.kind() {
+                                let crate::ast::ParenArgsRow { inputs: ps, ret: r } = *f.ast.row(row);
+                                let fp = ast::FnPtr { hrtb: *hrtb, unsafe_: false, abi: ast::OptAbi::NONE, params: ps, ret: r, variadic: false };
                                 let bound = self.lower_fn_pointer(cx, prog, file, module, env, &fp, resolve_bound_vars::BinderId::Trait(path.segs.lo));
                                 if let Some(trait_def) = self.resolve_type_path_def(prog, file, module, path) {
                                     callable_signatures.push(callable::CallableSignature { param: i, trait_def, signature: bound });
@@ -2701,8 +2703,9 @@ impl Tcx {
                 _ => continue,
             };
             let last = f.ast.segs(path.segs).last();
-            if let Some(GenericArgs::Paren(ps, r)) = last.and_then(|l| f.ast.gargs(l.args())) {
-                let pts: Vec<TyId> = f.ast.list(*ps).iter().map(|x| self.lower_ty(cx, prog, file, module, env, *x)).collect();
+            if let Some(GenericArgsKind::Paren(row)) = last.and_then(|l| f.ast.gargs_kind(l.args())) {
+                let crate::ast::ParenArgsRow { inputs: ps, ret: r } = *f.ast.row(row);
+                let pts: Vec<TyId> = f.ast.list(ps).iter().map(|x| self.lower_ty(cx, prog, file, module, env, *x)).collect();
                 // the output is lowered for its diagnostics and nested opaques; the
                 // declaration's clauses come from native collection (item_bounds)
                 if let Some(r) = &r.get() { self.lower_ty(cx, prog, file, module, env, *r); }
@@ -2711,12 +2714,13 @@ impl Tcx {
             } else {
                 let explicit = self.lower_generic_args(cx, prog, file, module, env, path);
                 let targs = self.fill_trait_defaults(cx, prog, td, me, explicit, RegionArgsId::EMPTY);
-                if let Some(GenericArgs::Angle(v)) = last.and_then(|l| f.ast.gargs(l.args())) {
-                    for g in f.ast.list(*v) {
-                        if let GenericArg::Binding(n, _, ty) = g {
-                            let sym = prog.syms.get(f.text(*n)).unwrap_or(u32::MAX);
+                if let Some(GenericArgsKind::Angle(v)) = last.and_then(|l| f.ast.gargs_kind(l.args())) {
+                    for g in f.ast.list(v) {
+                        if let GenericArgKind::Binding(row) = g.kind() {
+                            let crate::ast::GenericBindingRow { name: n, ty, .. } = *f.ast.row(row);
+                            let sym = prog.syms.get(f.text(n)).unwrap_or(u32::MAX);
                             if self.trait_assoc(prog, td, sym).is_some() {
-                                self.lower_ty(cx, prog, file, module, env, *ty);
+                                self.lower_ty(cx, prog, file, module, env, ty);
                             }
                         }
                     }
@@ -2861,7 +2865,7 @@ impl Tcx {
             }
             self.report_indeterminate_object_default(cx, prog, file, outer_env, region, source_ty, lo);
             let last = f.ast.segs(path.segs).last().unwrap();
-            if !matches!(f.ast.gargs(last.args()), Some(GenericArgs::Paren(..))) {
+            if !matches!(f.ast.gargs_kind(last.args()), Some(GenericArgsKind::Paren(..))) {
                 let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, td, f.ast.gargs(last.args()), &f.ast, self.own_generic_counts(prog, td, None), arg_count::ArgPosition::Type, false, false) };
                 if !errs.is_empty() {
                     for e in errs { self.err(cx, prog, file, last.name.lo, e); }
@@ -2871,9 +2875,10 @@ impl Tcx {
             let mut args = Vec::new();
             let mut binds = Vec::new();
             let mut predicate_bound = env.regions.bound_count();
-            match f.ast.gargs(last.args()) {
-                Some(GenericArgs::Paren(ps, r)) => {
-                    let sig = ast::FnPtr { hrtb, unsafe_: false, abi: ast::OptAbi::NONE, params: *ps, ret: *r, variadic: false };
+            match f.ast.gargs_kind(last.args()) {
+                Some(GenericArgsKind::Paren(row)) => {
+                    let crate::ast::ParenArgsRow { inputs: ps, ret: r } = *f.ast.row(row);
+                    let sig = ast::FnPtr { hrtb, unsafe_: false, abi: ast::OptAbi::NONE, params: ps, ret: r, variadic: false };
                     // rustc_ast_lowering/src/path.rs:517-573 and
                     // rustc_hir_analysis/src/hir_ty_lowering/dyn_trait.rs:348-419
                     // @8d1a764: Args and Output retain the trait's binder.
@@ -2883,15 +2888,15 @@ impl Tcx {
                     args.push(self.tys.intern(TyKind::Tuple(ps.clone())));
                     if let Some(output) = self.callable_output(td) { binds.push((output, *ret, 0)); }
                 }
-                Some(GenericArgs::Angle(v)) => {
-                    for g in f.ast.list(*v) {
-                        match g {
-                            GenericArg::Type(t) => {
-                                let arg = self.type_or_const_arg(cx, prog, file, module, env, *t);
+                Some(GenericArgsKind::Angle(v)) => {
+                    for g in f.ast.list(v) {
+                        match g.kind() {
+                            GenericArgKind::Type(t) => {
+                                let arg = self.type_or_const_arg(cx, prog, file, module, env, t);
                                 let expected_const = self.declaration_env(prog, td).consts.iter().any(|c| c.0 as usize == args.len() + 1);
                                 args.push(self.arg_of_param_kind(cx, prog, file, path.lo, expected_const, arg));
                             },
-                            GenericArg::Const(e) => {
+                            GenericArgKind::Const(e) => {
                                 let declaration = self.declaration_env(prog, td);
                                 // (the type of a const parameter naming its own trait: E0391)
                                 let cycle = crate::cycle::enter(crate::cycle::Kind::ConstParamType, td.0, args.len() as u32 + 1);
@@ -2904,27 +2909,28 @@ impl Tcx {
                                     .map(|&(_, cf, ct)| self.lower_ty(cx, prog, cf, prog.def(td).scope, &declaration, ct))
                                     .unwrap_or(self.tys.error);
                                 drop(cycle);
-                                args.push(self.tys.intern(TyKind::Const(self.lower_const_arg(prog, file, env, *e, expected))));
+                                args.push(self.tys.intern(TyKind::Const(self.lower_const_arg(prog, file, env, e, expected))));
                             },
-                            GenericArg::Binding(n, bargs, t) => {
-                                let sym = prog.syms.get(f.text(*n)).unwrap_or(u32::MAX);
+                            GenericArgKind::Binding(row) => {
+                                let crate::ast::GenericBindingRow { name: n, args: bargs, ty: t } = *f.ast.row(row);
+                                let sym = prog.syms.get(f.text(n)).unwrap_or(u32::MAX);
                                 if let Some(ad) = self.trait_assoc(prog, td, sym) {
                                     // the binding's own arguments against the associated type's (`Y<1> = ..`)
                                     if self.validates(prog, file) {
-                                        let errs = self.check_generic_arg_count(prog, ad, f.ast.gargs(*bargs), &f.ast, self.own_generic_counts(prog, ad, None), arg_count::ArgPosition::AssocType, false, false);
-                                        if !errs.is_empty() || self.prohibit_constraints(cx, prog, file, *bargs) {
+                                        let errs = self.check_generic_arg_count(prog, ad, f.ast.gargs(bargs), &f.ast, self.own_generic_counts(prog, ad, None), arg_count::ArgPosition::AssocType, false, false);
+                                        if !errs.is_empty() || self.prohibit_constraints(cx, prog, file, bargs) {
                                             for e in errs { self.err(cx, prog, file, n.lo, e); }
                                             return self.tys.error;
                                         }
                                     }
                                     // lower_assoc_item_constraint: an object type binds each associated item once (E0719)
                                     if binds.iter().any(|b| b.0 == ad) && self.validates(prog, file) {
-                                        self.err(cx, prog, file, n.lo, format!("E0719: the value of the associated type `{}` in trait `{}` is already specified", f.text(*n), prog.def_path(prog.def(ad).parent)));
+                                        self.err(cx, prog, file, n.lo, format!("E0719: the value of the associated type `{}` in trait `{}` is already specified", f.text(n), prog.def_path(prog.def(ad).parent)));
                                     }
-                                    let bt = self.lower_ty(cx, prog, file, module, env, *t);
+                                    let bt = self.lower_ty(cx, prog, file, module, env, t);
                                     binds.push((ad, bt, 0));
                                 } else {
-                                    self.err(cx, prog, file, n.lo, format!("E0220: associated type `{}` not found for `{}`", f.text(*n), prog.name(td)));
+                                    self.err(cx, prog, file, n.lo, format!("E0220: associated type `{}` not found for `{}`", f.text(n), prog.name(td)));
                                     return self.tys.error;
                                 }
                             }
@@ -3224,8 +3230,8 @@ impl Tcx {
                 // needs its feature (rustc 1.100's `vec::IntoIter<T, A>`: E0658 for allocator_ext)
                 let krate = prog.mods[module as usize].krate;
                 if def.krate != krate && self.validates(prog, file) {
-                    let given = match ast.gargs(seg.args()) {
-                        Some(ast::GenericArgs::Angle(v)) => ast.list(*v).iter().filter(|a| matches!(a, ast::GenericArg::Type(_) | ast::GenericArg::Const(_))).count(),
+                    let given = match ast.gargs_kind(seg.args()) {
+                        Some(ast::GenericArgsKind::Angle(v)) => ast.list(v).iter().filter(|a| matches!(a.kind(), ast::GenericArgKind::Type(_) | ast::GenericArgKind::Const(_))).count(),
                         _ => 0,
                     };
                     if given > 0 {
@@ -3597,9 +3603,10 @@ impl Tcx {
         let mut out = Vec::new();
         let ast = &prog.files[file as usize].ast;
         if let Some(last) = ast.segs(p.segs).last() {
-            if let Some(GenericArgs::Paren(ps, _)) = ast.gargs(last.args()) {
+            if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(last.args()) {
+                let ps = ast.row(row).inputs;
                 let mut args = Vec::new();
-                for t in ast.list(*ps) { args.push(self.lower_ty(cx, prog, file, module, env, *t)); }
+                for t in ast.list(ps) { args.push(self.lower_ty(cx, prog, file, module, env, *t)); }
                 return vec![self.tys.intern(TyKind::Tuple(self.tys.mk_list(&args)))];
             }
             // check_generic_arg_count of a trait path (bounds, trait refs, `<T as Trait>::x`)
@@ -3612,20 +3619,20 @@ impl Tcx {
                     }
                 }
             }
-            if let Some(GenericArgs::Angle(v)) = ast.gargs(last.args()) {
+            if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(last.args()) {
                 // generics.rs generic_arg_mismatch_err: a type, placeholder or constant written before a lifetime
                 // argument is provided where the lifetime parameter (they come first) was expected
                 if self.validates(prog, file) {
                     let mut first_other: Option<&'static str> = None;
-                    for g in ast.list(*v) {
-                        match g {
-                            GenericArg::Type(t) => {
+                    for g in ast.list(v) {
+                        match g.kind() {
+                            GenericArgKind::Type(t) => {
                                 let mut t = t;
-                                while let ast::Ty::Paren(inner) = ast.ty(*t) { t = inner; }
-                                first_other.get_or_insert(if matches!(ast.ty(*t), ast::Ty::Infer) { "placeholder" } else { "type" });
+                                while let ast::Ty::Paren(inner) = ast.ty(t) { t = *inner; }
+                                first_other.get_or_insert(if matches!(ast.ty(t), ast::Ty::Infer) { "placeholder" } else { "type" });
                             }
-                            GenericArg::Const(_) => { first_other.get_or_insert("constant"); }
-                            GenericArg::Lifetime(_) => {
+                            GenericArgKind::Const(_) => { first_other.get_or_insert("constant"); }
+                            GenericArgKind::Lifetime(_) => {
                                 if let Some(what) = first_other {
                                     self.err(cx, prog, file, p.lo, format!("E0747: {} provided when a lifetime was expected", what));
                                 }
@@ -3635,14 +3642,14 @@ impl Tcx {
                         }
                     }
                 }
-                for g in ast.list(*v) {
+                for g in ast.list(v) {
                     let index = out.len() + declaration.as_ref().map_or(0, |(d, _)| self.inherited_arg_count(prog, *d));
-                    match g {
-                        GenericArg::Type(t) => {
+                    match g.kind() {
+                        GenericArgKind::Type(t) => {
                             // `Foo<(_)>`: parentheses do not change what the argument is
                             let mut t = t;
-                            while let ast::Ty::Paren(inner) = ast.ty(*t) { t = inner; }
-                            if matches!(ast.ty(*t), ast::Ty::Infer) {
+                            while let ast::Ty::Paren(inner) = ast.ty(t) { t = *inner; }
+                            if matches!(ast.ty(t), ast::Ty::Infer) {
                                 if let (Some(infcx), Some((_, declaration))) = (cx.infcx, &declaration) {
                                     let ty = if declaration.consts.iter().any(|c| c.0 as usize == index) {
                                         self.tys.intern(TyKind::Const(infcx.next_const_var()))
@@ -3650,7 +3657,7 @@ impl Tcx {
                                     out.push(ty); continue;
                                 }
                             }
-                            let mut arg = self.type_or_const_arg(cx, prog, file, module, env, *t);
+                            let mut arg = self.type_or_const_arg(cx, prog, file, module, env, t);
                             // rustc hir_ty_lowering generic_arg_mismatch_err (E0747): an argument of
                             // the other kind than its parameter is an error, recovered as an error value
                             if let Some((_, declaration)) = &declaration {
@@ -3671,7 +3678,7 @@ impl Tcx {
                             }
                             out.push(arg);
                         }
-                        GenericArg::Const(e) => {
+                        GenericArgKind::Const(e) => {
                             let ct = if let Some((d, declaration)) = &declaration {
                                 if let Some(&(_, cfile, ty)) = declaration.consts.iter().find(|c| c.0 as usize == index) {
                                     // `trait Foo<const N: Bar<2>>` with `trait Bar<const M: Foo<2>>`: the type of a
@@ -3682,11 +3689,11 @@ impl Tcx {
                                         continue;
                                     };
                                     let expected = self.lower_ty(cx, prog, cfile, prog.def(*d).scope, declaration, ty);
-                                    if is_infer_len(ast, *e) { cx.infcx.map_or_else(|| self.tys.intern_const(crate::consts::ConstKind::Error), |infcx| infcx.next_const_var()) }
-                                    else { self.lower_const_arg(prog, file, env, *e, expected) }
+                                    if is_infer_len(ast, e) { cx.infcx.map_or_else(|| self.tys.intern_const(crate::consts::ConstKind::Error), |infcx| infcx.next_const_var()) }
+                                    else { self.lower_const_arg(prog, file, env, e, expected) }
                                 } else {
                                     // typeck-audit 1.30: as typeck reports it (generics.rs E0747)
-                                    self.err(cx, prog, file, ast.expr(*e).lo, "E0747: constant provided when a type was expected".into());
+                                    self.err(cx, prog, file, ast.expr(e).lo, "E0747: constant provided when a type was expected".into());
                                     self.tys.intern_const(crate::consts::ConstKind::Error)
                                 }
                             } else { self.tys.intern_const(crate::consts::ConstKind::Error) };
@@ -3798,10 +3805,10 @@ impl Tcx {
     pub(crate) fn prohibit_args_on(&self, cx: &crate::tcx::EvalCx<'_>, prog: &Program, file: u32, seg: &ast::PathSeg, what: &str, name: &str) -> bool {
         if !self.validates(prog, file) { return false; }
         let ast = &prog.files[file as usize].ast;
-        if let Some(GenericArgs::Angle(v)) = ast.gargs(seg.args()) {
-            let args = ast.list(*v);
-            if let Some(a) = args.iter().find(|a| matches!(a, GenericArg::Lifetime(_) | GenericArg::Type(_) | GenericArg::Const(_))) {
-                let kind = match a { GenericArg::Lifetime(_) => "lifetime", GenericArg::Const(_) => "const", _ => "type" };
+        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(seg.args()) {
+            let args = ast.list(v);
+            if let Some(a) = args.iter().find(|a| matches!(a.kind(), GenericArgKind::Lifetime(_) | GenericArgKind::Type(_) | GenericArgKind::Const(_))) {
+                let kind = match a.kind() { GenericArgKind::Lifetime(_) => "lifetime", GenericArgKind::Const(_) => "const", _ => "type" };
                 self.err(cx, prog, file, seg.name.lo, format!("E0109: {} arguments are not allowed on {} `{}`", kind, what, name));
                 return true;
             }
@@ -3817,12 +3824,12 @@ impl Tcx {
         // rustc_ast_lowering lower_qpath: parenthesized sugar belongs to the last segment of a trait path
         if self.validates(prog, file) {
             let segs = ast.segs(p.segs);
-            if let Some(seg) = segs[..segs.len() - 1].iter().find(|s| matches!(ast.gargs(s.args()), Some(GenericArgs::Paren(..)))) {
+            if let Some(seg) = segs[..segs.len() - 1].iter().find(|s| matches!(ast.gargs_kind(s.args()), Some(GenericArgsKind::Paren(..)))) {
                 self.err(cx, prog, file, seg.name.lo, "E0214: parenthesized type parameters may only be used with a `Fn` trait".to_string());
                 return true;
             }
         }
-        let written = |seg: &ast::PathSeg| matches!(ast.gargs(seg.args()), Some(GenericArgs::Angle(v)) if ast.list(*v).iter().any(|a| matches!(a, GenericArg::Lifetime(_) | GenericArg::Type(_) | GenericArg::Const(_))));
+        let written = |seg: &ast::PathSeg| matches!(ast.gargs_kind(seg.args()), Some(GenericArgsKind::Angle(v)) if ast.list(v).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(_) | GenericArgKind::Type(_) | GenericArgKind::Const(_))));
         let segs = ast.segs(p.segs);
         if !segs[..segs.len() - 1].iter().any(written) || !self.validates(prog, file) { return false; }
         let resolved = crate::program::path_segs(prog, file, p);
@@ -3842,8 +3849,8 @@ impl Tcx {
     pub fn prohibit_constraints(&self, cx: &crate::tcx::EvalCx<'_>, prog: &Program, file: u32, args: ast::GenericArgsId) -> bool {
         if !self.validates(prog, file) { return false; }
         let ast = &prog.files[file as usize].ast;
-        if let Some(GenericArgs::Angle(v)) = ast.gargs(args) {
-            if let Some(c) = ast.list(*v).iter().find_map(|a| match a { GenericArg::Binding(n, _, _) | GenericArg::Constraint(n, _, _) => Some(*n), _ => None }) {
+        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(args) {
+            if let Some(c) = ast.list(v).iter().find_map(|a| a.assoc_name(ast)) {
                 self.err(cx, prog, file, c.lo, "E0229: associated item constraints are not allowed here".to_string());
                 return true;
             }
@@ -4218,16 +4225,17 @@ impl Tcx {
                     let ast::Bound::Trait { path, .. } = b else { continue };
                     let Some(last) = ast.segs(path.segs).last() else { continue };
                     // `trait Sub: Fn(A) -> R` binds `FnOnce::Output`
-                    if let Some(GenericArgs::Paren(..)) = ast.gargs(last.args()) {
+                    if let Some(GenericArgsKind::Paren(..)) = ast.gargs_kind(last.args()) {
                         if let Some(sym) = prog.syms.get("Output") { bound_names.push(sym); }
                     }
-                    if let Some(GenericArgs::Angle(v)) = ast.gargs(last.args()) {
-                        for g in ast.list(*v) {
-                            if let GenericArg::Binding(n, _, bt) = g {
+                    if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(last.args()) {
+                        for g in ast.list(v) {
+                            if let GenericArgKind::Binding(row) = g.kind() {
+                                let crate::ast::GenericBindingRow { name: n, ty: bt, .. } = *ast.row(row);
                                 // a bound whose value mentions `Self` cannot stand for the object's
                                 // value (dyn_trait.rs: `references_self`): it must be written out
-                                if ty_mentions_self(ast, *bt) { continue; }
-                                if let Some(sym) = prog.syms.get(prog.files[d.file as usize].text(*n)) { bound_names.push(sym); }
+                                if ty_mentions_self(ast, bt) { continue; }
+                                if let Some(sym) = prog.syms.get(prog.files[d.file as usize].text(n)) { bound_names.push(sym); }
                             }
                         }
                     }
@@ -4300,7 +4308,8 @@ impl Tcx {
         sub.extend(targs.iter().copied());
         let mut out = Vec::new();
         for path in paths {
-            if let Some(GenericArgs::Paren(_, ret)) = ast.segs(path.segs).last().and_then(|l| ast.gargs(l.args())) {
+            if let Some(GenericArgsKind::Paren(row)) = ast.segs(path.segs).last().and_then(|l| ast.gargs_kind(l.args())) {
+                let ret = ast.row(row).ret;
                 if let Some(d) = self.resolve_type_path_def(prog, pd.file, pd.scope, &path) {
                     if let Some(output) = self.callable_output(d) {
                         let written = self.lower_generic_args(cx, prog, pd.file, module, &env, &path);
@@ -4313,9 +4322,12 @@ impl Tcx {
                 }
                 continue;
             }
-            let binds: Vec<(ast::Ident, AstTy)> = match ast.segs(path.segs).last().and_then(|l| ast.gargs(l.args())) {
-                Some(GenericArgs::Angle(v)) => ast.list(*v).iter().filter_map(|g| match g {
-                    GenericArg::Binding(n, _, t) => Some((*n, *t)),
+            let binds: Vec<(ast::Ident, AstTy)> = match ast.segs(path.segs).last().and_then(|l| ast.gargs_kind(l.args())) {
+                Some(GenericArgsKind::Angle(v)) => ast.list(v).iter().filter_map(|g| match g.kind() {
+                    GenericArgKind::Binding(row) => {
+                        let crate::ast::GenericBindingRow { name: n, ty: t, .. } = *ast.row(row);
+                        Some((n, t))
+                    }
                     _ => None,
                 }).collect(),
                 _ => continue,
@@ -4473,12 +4485,13 @@ impl Tcx {
             let explicit = self.lower_generic_args(cx, prog, d.file, module, &env, &path);
             let explicit: Vec<TyId> = explicit.iter().map(|x| self.tys.subst(*x, args)).collect();
             let ba = self.fill_trait_defaults(cx, prog, bd, proj, explicit, RegionArgsId::EMPTY);
-            if let Some(GenericArgs::Angle(v)) = ast.segs(path.segs).last().and_then(|l| ast.gargs(l.args())) {
-                for g in ast.list(*v) {
-                    if let GenericArg::Binding(n, _, ty) = g {
-                        let sym = prog.syms.get(prog.files[d.file as usize].text(*n)).unwrap_or(u32::MAX);
+            if let Some(GenericArgsKind::Angle(v)) = ast.segs(path.segs).last().and_then(|l| ast.gargs_kind(l.args())) {
+                for g in ast.list(v) {
+                    if let GenericArgKind::Binding(row) = g.kind() {
+                        let crate::ast::GenericBindingRow { name: n, ty, .. } = *ast.row(row);
+                        let sym = prog.syms.get(prog.files[d.file as usize].text(n)).unwrap_or(u32::MAX);
                         if let Some(bad) = self.trait_assoc(prog, bd, sym) {
-                            let v = self.lower_ty(cx, prog, d.file, module, &env, *ty);
+                            let v = self.lower_ty(cx, prog, d.file, module, &env, ty);
                             let mut pa = vec![proj];
                             pa.extend(ba.iter().copied());
                             eqs.push((self.tys.intern(TyKind::Alias(crate::consts::IsRigid::No, AliasTy { kind: AliasTyKind::Projection { def_id: bad }, args: self.tys.mk_list(&pa), regions: crate::types::RegionArgsId::EMPTY })), self.tys.subst(v, args)));
@@ -4671,10 +4684,10 @@ pub(crate) fn fn_impl_trait_params(ast: &ast::Ast, sig: &ast::FnSig) -> Vec<ast:
 /// The `impl Trait`s in a path's generic arguments and associated-type bindings.
 fn collect_path_impl_traits(ast: &ast::Ast, p: &ast::Path, out: &mut Vec<ast::TyId>) {
     for seg in ast.segs(p.segs) {
-        if let Some(GenericArgs::Angle(v)) = ast.gargs(seg.args()) {
-            for g in ast.list(*v) {
-                if let GenericArg::Type(x) | GenericArg::Binding(_, _, x) = g {
-                    collect_argument_impl_traits(ast, *x, out);
+        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(seg.args()) {
+            for g in ast.list(v) {
+                if let Some(x) = g.type_or_binding(ast) {
+                    collect_argument_impl_traits(ast, x, out);
                 }
             }
         }

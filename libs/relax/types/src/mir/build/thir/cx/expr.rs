@@ -783,13 +783,13 @@ impl Cx<'_> {
             _ => VariantIdx(0),
         };
         let mut fields = Vec::new();
-        for f in ast.list(row.fields) {
+        for f in ast.list(row.fields()) {
             let Some(idx) = self.field_index(adt_def, variant_index.0, f.name) else { return self.unresolved(span, "unknown field") };
             fields.push(FieldExpr { name: FieldIdx(idx), expr: self.mirror_expr(f.expr)? });
         }
         // `S { a, .. }`: each omitted field takes the const holding its declared default
         // (rustc builds `AdtExprBase::DefaultFields`, whose operands are exactly these consts)
-        if row.rest {
+        if row.rest() {
             let field_args = tcx.tys.list(match *tcx.tys.kind(expr_ty) {
                 TyKind::Adt(_, a, _) => a,
                 _ => unreachable!(),

@@ -1181,11 +1181,11 @@ pub(crate) fn option_entry_rows(prog: &Program, tcx: &Tcx, krate: u32, covered: 
                     };
                     if let Some(p) = path {
                         if let Some(seg) = ast.segs(p.segs).last() {
-                            if let Some(crate::ast::GenericArgs::Angle(args)) = ast.gargs(seg.args()) {
-                                for a in ast.list(*args) {
-                                    match a {
-                                        crate::ast::GenericArg::Type(t) => spellings.push(Some(*t)),
-                                        crate::ast::GenericArg::Const(_) => spellings.push(None),
+                            if let Some(crate::ast::GenericArgsKind::Angle(args)) = ast.gargs_kind(seg.args()) {
+                                for a in ast.list(args) {
+                                    match a.kind() {
+                                        crate::ast::GenericArgKind::Type(t) => spellings.push(Some(t)),
+                                        crate::ast::GenericArgKind::Const(_) => spellings.push(None),
                                         _ => {}
                                     }
                                 }

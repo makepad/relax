@@ -180,7 +180,7 @@ fn read_toks_section(
 /// The tree's arrays (every Ast arena), in section order.
 macro_rules! ast_arrays {
     ($m:ident) => {
-        $m!(exprs: Expr, pats: Pat, tys: Ty, blocks: Block, root_attrs: Attr, root_items: ItemId, mac_args: MacArgs, path_segs: PathSeg, stmts: Stmt, expr_lists: ExprId, pat_lists: PatId, ty_lists: TyId, field_exprs: FieldExpr, arms: Arm, closure_params: ClosureParam, field_pats: FieldPat, qselfs: QSelf, generic_args: GenericArgs, fn_ptrs: FnPtr, generic_arg_lists: GenericArg, bounds: Bound, generic_params: GenericParam, ident_lists: Ident, attrs: Attr, asm_ops: AsmOp, items: Item, fn_sigs: FnSig, params: Param, field_defs: FieldDef, variants: Variant, use_trees: UseTree, item_lists: ItemId, where_preds: WherePred, method_calls: MethodCallRow, for_exprs: ForRow, closure_exprs: ClosureRow, struct_exprs: StructRow, mac_calls: MacCall, while_exprs: WhileRow, let_stmts: LetStmt, attrs_stmts: AttrsStmt, use_items: UseItem, struct_items: StructItem, union_items: UnionItem, enum_items: EnumItem, stmt_attrs: AttrsStmt, alias_items: TypeAliasItem, trait_items: TraitItem, trait_alias_items: TraitAliasItem, impl_items: ImplItem, foreign_mods: ForeignModItem, vis_paths: Path)
+        $m!(exprs: Expr, pats: Pat, tys: Ty, blocks: Block, root_attrs: Attr, root_items: ItemId, mac_args: MacArgs, path_segs: PathSeg, stmts: Stmt, expr_lists: ExprId, pat_lists: PatId, ty_lists: TyId, field_exprs: FieldExpr, arms: Arm, closure_params: ClosureParam, field_pats: FieldPat, qselfs: QSelf, generic_args: GenericArgs, fn_ptrs: FnPtr, generic_arg_lists: GenericArg, bounds: Bound, generic_params: GenericParam, ident_lists: Ident, attrs: Attr, asm_ops: AsmOp, items: Item, fn_sigs: FnSig, params: Param, field_defs: FieldDef, variants: Variant, use_trees: UseTree, item_lists: ItemId, where_preds: WherePred, method_calls: MethodCallRow, for_exprs: ForRow, closure_exprs: ClosureRow, struct_exprs: StructRow, mac_calls: MacCall, while_exprs: WhileRow, let_stmts: LetStmt, attrs_stmts: AttrsStmt, use_items: UseItem, struct_items: StructItem, union_items: UnionItem, enum_items: EnumItem, stmt_attrs: AttrsStmt, alias_items: TypeAliasItem, trait_items: TraitItem, trait_alias_items: TraitAliasItem, impl_items: ImplItem, foreign_mods: ForeignModItem, vis_paths: Path, generic_bindings: GenericBindingRow, generic_constraints: GenericConstraintRow, paren_args: ParenArgsRow, block_attrs: BlockAttrsRow)
     };
 }
 
@@ -1121,6 +1121,104 @@ mod tests {
         assert_eq!(format!("{:?}", fp.bodies), format!("{:?}", warm.part.get().unwrap().bodies));
         assert_eq!(format!("{:?}", a.exprs), format!("{:?}", warm.ast.part.get().unwrap().exprs));
         assert_eq!(warm.ast.part.get().unwrap().gated_syntax, gated, "the restored part's gated syntax");
+    }
+
+    #[test]
+    fn block_attrs_and_rows_survive_main_and_part_image_round_trip() {
+        use crate::ast::*;
+        let session = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        let path = "rows.rs";
+        let source = br#"
+            mod m {
+                #[cfg(false)]
+                const SKIP: u32 = {
+                    #![allow(dead_code)]
+                    let _: Path<Stripped = u16, Muted: Copy>;
+                    let _: &dyn Fn(u16) -> u8;
+                    0
+                };
+                pub(in crate::m) const VALUE: u32 = { #![allow(unused)] 1 };
+            }
+            struct S { x: u32 }
+            fn check<F: Fn(u32) -> i32, I: Iterator<Item = u32>, T: Trait<Assoc: Copy>>(x: u32) {
+                #![allow(unused)]
+                let S { x } = S { x };
+                let _args = format_args!("{}", x);
+                let _: Path<Item = u8, Other: Copy>;
+                let _: &dyn Fn(i32) -> u32;
+                { #![allow(unused_mut)] x };
+            }
+        "#;
+        let parse = || {
+            let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+            let mut table = crate::macros::MacroTable::default();
+            table.s2_fmt = true;
+            // The automatic outline keeps inner attributes eager. Force this body to be
+            // deferred so the image exercises a nonempty attribute table at both bases.
+            let mut toks = Vec::new();
+            crate::lexer::lex(source, 2021, &mut toks).map_err(|e| (e.pos, e.msg)).unwrap();
+            let mut parser = crate::parser::Parser::new(&session, source, toks, 2021);
+            parser.lazy_bodies = true;
+            parser.bctx = Some(ctx);
+            parser.macros = Some(crate::macros::MacroScope::new(std::sync::Arc::new(table)));
+            parser.krate = "test".into();
+            parser.parse_file().map_err(|e| (e.pos, e.msg)).unwrap();
+            assert!(parser.ext.is_empty(), "fixture headers have no macro expansions");
+            let mut file = ParsedFile {
+                src: source.to_vec().into(), src_len: source.len() as u32, ast: parser.ast,
+                toks: parser.toks.into_own().into(),
+                lazy: Some(Box::new(crate::parser::LazyCtx {
+                    krate: "test".into(), path: path.into(), module_path: "test".into(),
+                    mods: Vec::new(), s2_fmt: true,
+                })).into(),
+                ..crate::parser::parse_owned(&session, Vec::new(), 2021).unwrap()
+            };
+            let prep = crate::program::prepare_file(&mut file, &cfg);
+            let meta = crate::crate_image::file_meta(path, "test", &file, &parser.macros.unwrap().finish(), &prep, false);
+            (file, meta)
+        };
+        let (fresh, meta) = parse();
+        let main = image(encode(&fresh));
+        let part = fresh.part(&cfg).expect("deferred body");
+        let body = fresh.ast.part.get().unwrap();
+        assert!(part.bodies.iter().all(|(_, b)| b.is_ok()), "{:?}", part.bodies);
+        let part_img = part_bytes(&fresh, part, body);
+        let mut meta = crate::crate_image::decode(&meta).unwrap();
+        let mut restored = restore(&mut meta, main).unwrap();
+        assert!(apply_part(path, &mut restored, part_img, &cfg, false));
+        verify_file(&restored, &fresh);
+
+        let ast = &restored.ast;
+        let body = ast.part.get().unwrap();
+        assert!(ast.items.iter().any(|it| matches!(it.vis().kind(), VisKind::In(row) if ast.row(row).segs.len() == 2)));
+        assert_eq!(ast.block_attrs.len(), 1, "cfg-stripped block left an attribute row");
+        // parse_stripped discards blocks but retains flat generic lists and their rows.
+        assert!(ast.generic_arg_lists.iter().any(|g| matches!(g.kind(),
+            GenericArgKind::Binding(r) if restored.text(ast.row(r).name) == "Stripped")));
+        assert!(ast.generic_arg_lists.iter().any(|g| matches!(g.kind(),
+            GenericArgKind::Constraint(r) if restored.text(ast.row(r).name) == "Muted")));
+        assert_eq!(ast.paren_args.len(), 2, "stripped and retained Fn argument rows");
+        assert!(body.let_stmts.iter().any(LetStmt::is_super), "format_args! temporary");
+        assert!(body.field_exprs.iter().any(FieldExpr::is_shorthand));
+        assert!(body.field_pats.iter().any(FieldPat::is_shorthand));
+        for tree in [ast, body.as_ref()] {
+            assert!(tree.block_attrs.is_mapped());
+            assert!(tree.block_attrs.windows(2).all(|pair| pair[0].block.0 < pair[1].block.0));
+            assert!(!tree.block_attrs.is_empty());
+            for (i, block) in tree.blocks.iter().enumerate() {
+                let id = BlockId(tree.base[3] + i as u32);
+                let attrs = ast.block_attrs(id);
+                assert_eq!(attrs, fresh.ast.block_attrs(id));
+                assert_eq!(block.has_attrs(), !ast.list(attrs).is_empty());
+            }
+            assert!(tree.generic_arg_lists.iter().any(|g| matches!(g.kind(),
+                GenericArgKind::Binding(r) if restored.text(ast.row(r).name) == "Item")));
+            assert!(tree.generic_arg_lists.iter().any(|g| matches!(g.kind(),
+                GenericArgKind::Constraint(r) if ast.row(r).bounds.len() == 1)));
+            assert!(tree.generic_args.iter().any(|g| matches!(g.kind(),
+                GenericArgsKind::Paren(r) if ast.row(r).inputs.len() == 1 && ast.row(r).ret.is_some())));
+        }
     }
 
     #[test]

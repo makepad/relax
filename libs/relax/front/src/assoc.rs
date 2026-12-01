@@ -249,16 +249,25 @@ impl RPITVisitor<'_> {
     fn visit_args(&mut self, args: crate::ast::GenericArgsId) {
         use crate::ast::*;
         let ast = &self.prog.files[self.file as usize].ast;
-        match ast.gargs(args) {
-            Some(GenericArgs::Angle(args)) => for arg in ast.list(*args) {
-                match *arg {
-                    GenericArg::Type(t) => self.visit_ty(t),
-                    GenericArg::Binding(_, args, t) => { self.visit_args(args); self.visit_ty(t); }
-                    GenericArg::Constraint(_, args, bs) => { self.visit_args(args); self.visit_bounds(bs); },
+        match ast.gargs_kind(args) {
+            Some(GenericArgsKind::Angle(args)) => for arg in ast.list(args) {
+                match arg.kind() {
+                    GenericArgKind::Type(t) => self.visit_ty(t),
+                    GenericArgKind::Binding(row) => {
+                        let row = ast.row(row);
+                        self.visit_args(row.args);
+                        self.visit_ty(row.ty);
+                    }
+                    GenericArgKind::Constraint(row) => {
+                        let row = ast.row(row);
+                        self.visit_args(row.args);
+                        self.visit_bounds(row.bounds);
+                    }
                     _ => {}
                 }
             },
-            Some(GenericArgs::Paren(ps, ret)) => {
+            Some(GenericArgsKind::Paren(row)) => {
+                let ParenArgsRow { inputs: ps, ret } = ast.row(row);
                 for &t in ast.list(*ps) { self.visit_ty(t); }
                 if let Some(t) = &ret.get() { self.visit_ty(*t); }
             }

@@ -489,7 +489,7 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
             let mut unused: Vec<(u32, u32)> = Vec::new();
             let mut by_uses = false;
             // `pub use` that leaves the crate cannot be judged (a glob of nothing exports nothing)
-            let exported = matches!(item.vis, Vis::Pub) && reach.defs.contains(&sc.def);
+            let exported = item.vis().is_pub() && reach.defs.contains(&sc.def);
             // a glob imported again in the scope (a `pub` one overwrites a private one) is not judged
             let pf0 = &prog.files[sc.file as usize];
             let dup_glob = |l: &Leaf| -> bool {
@@ -523,7 +523,7 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
                 }
             }
             let _ = tcx;
-            if !exported && !matches!(item.vis, Vis::Pub) {
+            if !exported && !item.vis().is_pub() {
                 for l in &ls {
                     if !unused.contains(&l.span) && ctx.redundant(l) {
                         let pf = &prog.files[sc.file as usize];
@@ -565,7 +565,7 @@ fn unused_extern_crates(prog: &Program, sc: &Scope<'_>, out: &mut Reports<'_>) {
     for &it in &sc.items {
         let item = ast.item(it);
         let ItemKind::ExternCrate(rename) = item.kind else { continue };
-        if matches!(item.vis, Vis::Pub) || lint::external(prog, sc.file, item.lo) || item.lo >= prog.files[sc.file as usize].src_len { continue; }
+        if item.vis().is_pub() || lint::external(prog, sc.file, item.lo) || item.lo >= prog.files[sc.file as usize].src_len { continue; }
         // attributes (`#[macro_use]`) may have semantics a removal loses
         if !ast.list(item.attrs).is_empty() { continue; }
         let pf = &prog.files[sc.file as usize];

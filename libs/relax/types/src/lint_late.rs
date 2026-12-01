@@ -399,7 +399,7 @@ impl<'a> Late<'a> {
             ExprKind::Binary(_, l, r) => self.can_have_side_effects(l) || self.can_have_side_effects(r),
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                ast.list(s.fields).iter().any(|f| self.can_have_side_effects(f.expr)) || s.base.get().is_some_and(|b| self.can_have_side_effects(b))
+                ast.list(s.fields()).iter().any(|f| self.can_have_side_effects(f.expr)) || s.base.get().is_some_and(|b| self.can_have_side_effects(b))
             }
             ExprKind::Array(xs) | ExprKind::Tuple(xs) => ast.list(xs).iter().any(|&x| self.can_have_side_effects(x)),
             ExprKind::Repeat(x, _) => self.can_have_side_effects(x),
@@ -664,7 +664,7 @@ impl<'a> Late<'a> {
             ExprKind::Call(f, xs) if self.path_def(f).is_some_and(|d| matches!(self.prog.def(d).kind, DefKind::Struct | DefKind::Variant)) => {
                 for &x in ast.list(xs) { self.assign_wilds(x, out); }
             }
-            ExprKind::Struct(row) => { for f in ast.list(ast.row(row).fields) { self.assign_wilds(f.expr, out); } }
+            ExprKind::Struct(row) => { for f in ast.list(ast.row(row).fields()) { self.assign_wilds(f.expr, out); } }
             _ => {}
         }
     }
@@ -898,7 +898,7 @@ impl<'a> Visitor<'a> for Late<'a> {
         if let Pat::Struct(_, _, fs) = *self.ast.pat(p) {
             let pf = &self.prog.files[self.body.file as usize];
             for f in self.ast.list(fs) {
-                if f.shorthand { continue; }
+                if f.is_shorthand() { continue; }
                 if let Pat::Ident { name, sub, .. } = *self.ast.pat(f.pat) {
                     if sub.is_none() {
                         if self.body.pat_local.contains_key(&f.pat.0) && pf.text(name) == pf.text(f.name) && pf.expansion_kind(name.lo) == pf.expansion_kind(f.name.lo) {
@@ -929,18 +929,18 @@ impl<'a> Visitor<'a> for Late<'a> {
             }
             Stmt::Let(r) => {
                 let l = *self.ast.row(r);
-                self.enter_attrs(l.attrs);
+                self.enter_attrs(l.attrs());
                 if let Some(x) = l.init.get() { self.check_non_binding(Some(l.pat), Some(x), self.ast.expr(x).lo); }
-                self.leave_attrs(l.attrs);
+                self.leave_attrs(l.attrs());
             }
             Stmt::Attrs(r) => {
                 let a = *self.ast.row(r);
-                if a.semi {
-                    self.enter_attrs(a.attrs);
+                if a.semi() {
+                    self.enter_attrs(a.attrs());
                     self.check_map_unit_fn(a.expr);
                     self.check_path_statement(a.expr);
                     self.check_unused_results(self.ast.expr(a.expr).lo, a.expr);
-                    self.leave_attrs(a.attrs);
+                    self.leave_attrs(a.attrs());
                 }
             }
             _ => {}
@@ -1115,8 +1115,8 @@ impl<'a> Kp<'a> {
     fn leave(&mut self, attrs: List<Attr>) { crate::ast_visit::pop_attrs(&mut self.stack, self.ast, attrs); }
 
     fn block(&mut self, b: BlockId) -> V {
-        let blk = *self.ast.block(b);
-        self.enter(blk.attrs);
+        let attrs = self.ast.block_attrs(b);
+        self.enter(attrs);
         let mut last = V::Unknown;
         let stmts = self.ast.stmts(b);
         for s in stmts {
@@ -1125,7 +1125,7 @@ impl<'a> Kp<'a> {
             match *s {
                 Stmt::Let(r) => {
                     let l = *self.ast.row(r);
-                    self.enter(l.attrs);
+                    self.enter(l.attrs());
                     if let Some(x) = l.init.get() {
                         let v = self.eval(x);
                         if let Some(eb) = l.else_.get() {
@@ -1143,7 +1143,7 @@ impl<'a> Kp<'a> {
                             }
                         }
                     }
-                    self.leave(l.attrs);
+                    self.leave(l.attrs());
                 }
                 Stmt::Expr(semi, e) => {
                     let attrs = self.ast.stmt_attrs(e);
@@ -1154,14 +1154,14 @@ impl<'a> Kp<'a> {
                 }
                 Stmt::Attrs(r) => {
                     let a = *self.ast.row(r);
-                    self.enter(a.attrs);
+                    self.enter(a.attrs());
                     self.eval(a.expr);
-                    self.leave(a.attrs);
+                    self.leave(a.attrs());
                 }
                 Stmt::Item(_) | Stmt::Empty => {}
             }
         }
-        self.leave(blk.attrs);
+        self.leave(attrs);
         last
     }
 
@@ -1374,7 +1374,7 @@ impl<'a> Kp<'a> {
             }
             ExprKind::Struct(row) => {
                 let s = *ast.row(row);
-                for f in ast.list(s.fields) { self.eval(f.expr); }
+                for f in ast.list(s.fields()) { self.eval(f.expr); }
                 if let Some(b) = s.base.get() { self.eval(b); }
                 V::Unknown
             }
@@ -2213,8 +2213,8 @@ fn ast_extern_fnptrs(pf: &crate::parser::ParsedFile, t: crate::ast::TyId, out: &
         Ty::Tuple(l) => { for &x in ast.list(l) { ast_extern_fnptrs(pf, x, out); } }
         Ty::Path(p) => {
             for seg in ast.segs(p.segs) {
-                if let Some(GenericArgs::Angle(l)) = ast.gargs(seg.args()) {
-                    for a in ast.list(*l) { if let GenericArg::Type(x) = *a { ast_extern_fnptrs(pf, x, out); } }
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                    for a in ast.list(l) { if let GenericArgKind::Type(x) = a.kind() { ast_extern_fnptrs(pf, x, out); } }
                 }
             }
         }

@@ -6538,7 +6538,7 @@ fn report_origin(u: &jit::Unit, key: &FnKey) -> (&'static str, String, String) {
                     DefKind::Impl => {
                         tr = "I:".to_string();
                         let pf = &u.prog.files[p.file as usize];
-                        if let Some(crate::ast::ImplItem { trait_: crate::ast::Opt::Some(path), .. }) = pf.ast.as_impl(&pf.ast.item(p.item).kind) {
+                        if let Some(path) = pf.ast.as_impl(&pf.ast.item(p.item).kind).and_then(|im| im.trait_.get()) {
                             if let Some(seg) = pf.ast.segs(path.segs).last() {
                                 tr.push_str(pf.text(seg.name));
                             }
