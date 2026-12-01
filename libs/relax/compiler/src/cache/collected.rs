@@ -955,24 +955,7 @@ impl Encoder<'_> {
             if i % 128 == 127 && stop() { return None; }
             keys.push(MappedKey::new(def_key_in(prog, tcx, self.crate_ident, &mut memo, &mut files, DefId(i as u32))));
         }
-        // per crate: its definitions by key, without the keys two of them have (asked between
-        // crates and every 4096 definitions too: a large app's sorts held the owner 64-70 ms between checks)
-        let mut maps: Vec<Vec<(u128, u32)>> = vec![Vec::new(); prog.crates.len()];
-        for (i, k) in keys.iter().enumerate() {
-            if i % 4096 == 4095 && stop() { return None; }
-            maps[prog.def(DefId(i as u32)).krate as usize].push((k.get(), i as u32));
-        }
-        let mut image = crate::image::Writer::default();
-        image.add_owned(0, &keys);
-        for (c, mut map) in maps.into_iter().enumerate() {
-            if stop() { return None; }
-            map.sort_unstable();
-            let unique = |i: usize| (i == 0 || map[i - 1].0 != map[i].0) && map.get(i + 1).is_none_or(|n| n.0 != map[i].0);
-            let (keys, defs): (Vec<MappedKey>, Vec<u32>) = (0..map.len()).filter(|&i| unique(i)).map(|i| (MappedKey::new(map[i].0), map[i].1)).unzip();
-            image.add_owned(1 + c as u32 * 2, &keys);
-            image.add_owned(2 + c as u32 * 2, &defs);
-        }
-        Some(image)
+        MappedDefinitions::write(&keys, prog.crates.len(), |d| prog.def(d).krate, stop)
     }
 
     /// `keep`: what a boot captured now becomes before the image takes it (CollectedBoot::into_owned
@@ -1124,30 +1107,80 @@ pub enum CollectedRecord<'p> {
     Failed,
 }
 
-/// Tables produced by this build and covered by the collected store checksum and input
-/// certificate. Only the small section directory is decoded at boot; keys stay mapped.
+const DEFS_MAGIC: u32 = 0x4445_4653;
+const DEFS_VERSION: u32 = 2;
+const MAX_DEF_BUCKETS: usize = 4096;
+
+/// The top bits of the full key select one of `count` power-of-two buckets.
+fn definition_bucket(high_word: u64, count: usize) -> usize {
+    (high_word >> (u64::BITS - count.trailing_zeros())) as usize
+}
+
+/// Tables covered by the collected store checksum and input certificate. The per-crate
+/// section directory, bucket offsets, definition IDs and keys all stay in the mapped image.
 #[derive(Clone)]
 pub(super) struct MappedDefinitions {
+    image: &'static [u8],
     keys: &'static [MappedKey],
-    crates: Vec<(&'static [MappedKey], &'static [u32])>,
     /// a partial restore's: the tables hold for the definitions below `.1` of the first `.0`
     /// crates only (the others go by the maps the cache builds)
     kept: Option<(usize, usize)>,
 }
 impl MappedDefinitions {
+    fn write(keys: &[MappedKey], crates: usize, krate: impl Fn(DefId) -> u32, stop: &dyn Fn() -> bool) -> Option<crate::image::Writer<'static>> {
+        let mut maps: Vec<Vec<(u128, u32)>> = vec![Vec::new(); crates];
+        for (i, key) in keys.iter().enumerate() {
+            if i % 4096 == 4095 && stop() { return None; }
+            maps[krate(DefId(i as u32)) as usize].push((key.get(), i as u32));
+        }
+        let mut image = crate::image::Writer::default();
+        image.add(0, &[DEFS_MAGIC, DEFS_VERSION]);
+        image.add_owned(1, keys);
+        for (c, mut map) in maps.into_iter().enumerate() {
+            if stop() { return None; }
+            map.sort_unstable();
+            let unique = |i: usize| (i == 0 || map[i - 1].0 != map[i].0) && map.get(i + 1).is_none_or(|n| n.0 != map[i].0);
+            let defs: Vec<u32> = (0..map.len()).filter(|&i| unique(i)).map(|i| map[i].1).collect();
+            let mut buckets = Vec::new();
+            if defs.len() >= 256 {
+                let count = (defs.len() / 8).next_power_of_two().clamp(16, MAX_DEF_BUCKETS);
+                buckets.reserve_exact(count + 1);
+                for (i, &d) in defs.iter().enumerate() {
+                    // IDs are sorted by key. Empty buckets start at the next occupied bucket.
+                    let bucket = definition_bucket(keys[d as usize].hi, count);
+                    buckets.resize(bucket + 1, i as u32);
+                }
+                buckets.resize(count + 1, defs.len() as u32);
+            }
+            let section = 2 + c as u32 * 2;
+            image.add_owned(section, &defs);
+            image.add_owned(section + 1, &buckets);
+        }
+        Some(image)
+    }
+
+    fn crate_tables(image: &crate::image::Reader, c: usize) -> Option<(&'static [u32], &'static [u32])> {
+        let section = c.checked_add(1)?.checked_mul(2)?;
+        Some((image.slice(section, section as u32)?, image.slice(section + 1, section as u32 + 1)?))
+    }
+
     fn read(bytes: &'static [u8], defs: usize, crates: usize, kept: Option<(usize, usize)>) -> Option<Self> {
         let image = crate::image::Reader::new(bytes)?;
-        if image.len() != 1 + crates * 2 { return None; }
-        let keys: &[MappedKey] = image.slice(0, 0)?;
-        if keys.len() != defs { return None; }
-        let mut tables = Vec::with_capacity(crates);
-        for c in 0..crates {
-            let ks: &[MappedKey] = image.slice(1 + c * 2, 1 + c as u32 * 2)?;
-            let ds: &[u32] = image.slice(2 + c * 2, 2 + c as u32 * 2)?;
-            if ks.len() != ds.len() { return None; }
-            tables.push((ks, ds));
+        if image.len() != crates.checked_mul(2)?.checked_add(2)? || image.slice::<u32>(0, 0)? != [DEFS_MAGIC, DEFS_VERSION] {
+            return None;
         }
-        Some(Self { keys, crates: tables, kept })
+        let keys: &[MappedKey] = image.slice(1, 1)?;
+        if keys.len() != defs { return None; }
+        for c in 0..crates {
+            let (ds, buckets) = Self::crate_tables(&image, c)?;
+            if let Some((&end, starts)) = buckets.split_last() {
+                if !(16..=MAX_DEF_BUCKETS).contains(&starts.len()) || !starts.len().is_power_of_two()
+                    || starts[0] != 0 || end as usize != ds.len() || !buckets.is_sorted() {
+                    return None;
+                }
+            }
+        }
+        Some(Self { image: bytes, keys, kept })
     }
     pub(super) fn partial(&self) -> bool { self.kept.is_some() }
     /// the definitions below this hold (all of them but in a partial restore)
@@ -1158,9 +1191,23 @@ impl MappedDefinitions {
     /// None also for a definition past `defs()` (a kept crate's on-demand tail: its map has it)
     pub(super) fn definition(&self, c: u32, key: u128) -> Option<DefId> {
         if !self.has_crate(c) { return None; }
-        let (keys, defs) = self.crates.get(c as usize)?;
-        let d = *defs.get(find_key(keys, key)?)?;
-        ((d as usize) < self.defs()).then_some(DefId(d))
+        let (ds, buckets) = Self::crate_tables(&crate::image::Reader::new(self.image)?, c as usize)?;
+        let (mut lo, mut hi) = if buckets.is_empty() {
+            (0, ds.len())
+        } else {
+            let b = definition_bucket((key >> 64) as u64, buckets.len() - 1);
+            (buckets[b] as usize, buckets[b + 1] as usize)
+        };
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let d = ds[mid];
+            match self.keys.get(d as usize)?.get().cmp(&key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return ((d as usize) < self.defs()).then_some(DefId(d)),
+            }
+        }
+        None
     }
 }
 
@@ -1309,6 +1356,91 @@ impl std::io::Write for Stoppable<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mapped_image(image: crate::image::Writer<'_>) -> &'static [u8] {
+        // Match the store's alignment. Every byte pattern is valid in the backing u64s.
+        let words = vec![0u64; image.len() / 8].leak();
+        let bytes = unsafe { words.align_to_mut::<u8>().1 };
+        image.write_to(&mut &mut bytes[..]).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn mapped_definitions_small_and_bucketed_roundtrip() {
+        // Use alternate buckets, with many distinct keys sharing the same high word.
+        let key = |n: u128| ((n % 64) << 122) | ((n + 1) * 2);
+        let mut rows = vec![(3, key(17))];
+        for (c, count) in [(1, 50), (2, 1000)] {
+            for n in (0..count).rev() {
+                rows.push((c, key(if n == 1 { 0 } else { n })));
+            }
+        }
+        let keys: Vec<_> = rows.iter().map(|&(_, k)| MappedKey::new(k)).collect();
+        let bytes = mapped_image(MappedDefinitions::write(&keys, 4, |d| rows[d.0 as usize].0, &|| false).unwrap());
+        let mapped = MappedDefinitions::read(bytes, keys.len(), 4, None).unwrap();
+        let image = crate::image::Reader::new(bytes).unwrap();
+        for (c, (ids, offsets)) in [(0, 0), (48, 0), (998, 129), (1, 0)].into_iter().enumerate() {
+            let (ds, buckets) = MappedDefinitions::crate_tables(&image, c).unwrap();
+            assert_eq!((ds.len(), buckets.len()), (ids, offsets), "crate {c} section sizes");
+            for (bucket, range) in buckets.windows(2).enumerate() {
+                for &d in &ds[range[0] as usize..range[1] as usize] {
+                    assert_eq!((keys[d as usize].get() >> 121) as usize, bucket, "ID in wrong bucket");
+                }
+            }
+        }
+        for (i, &(c, k)) in rows.iter().enumerate() {
+            let d = DefId(i as u32);
+            assert_eq!(mapped.key(d), Some(k), "global key for {d:?}");
+            assert_eq!(mapped.definition(c, k), (k != key(0)).then_some(d), "crate-local uniqueness for {d:?}");
+        }
+        for c in [0, 1, 2, 3, 4, u32::MAX] {
+            for missing in [0, u128::MAX, key(17) + 1, 1 << 121] {
+                assert_eq!(mapped.definition(c, missing), None, "crate {c}, missing {missing:x}");
+            }
+        }
+        assert_eq!(mapped.definition(0, key(17)), None);
+        assert_eq!(mapped.key(DefId(keys.len() as u32)), None);
+
+        let cut = 551; // Inside crate 2. Crate 3 owns ID zero and is outside the crate prefix.
+        let kept = MappedDefinitions::read(bytes, keys.len(), 4, Some((3, cut))).unwrap();
+        assert_eq!(kept.definition(3, key(17)), None);
+        for i in [cut - 1, cut] {
+            let (c, k) = rows[i];
+            assert_eq!(kept.definition(c, k), (i < cut).then_some(DefId(i as u32)));
+            assert_eq!(kept.key(DefId(i as u32)), (i < cut).then_some(k));
+        }
+    }
+
+    #[test]
+    fn mapped_definitions_rejects_v1_and_corrupt_headers() {
+        let keys = [MappedKey::new(42)];
+        let mut v1 = crate::image::Writer::default();
+        v1.add(0, &keys);
+        v1.add(1, &keys);
+        v1.add(2, &[0u32]);
+        assert!(MappedDefinitions::read(mapped_image(v1), 1, 1, None).is_none());
+
+        let read = |header: &[u32], ds: &[u32], buckets: &[u32]| {
+            let mut image = crate::image::Writer::default();
+            image.add(0, header);
+            image.add(1, &keys);
+            image.add(2, ds);
+            image.add(3, buckets);
+            MappedDefinitions::read(mapped_image(image), 1, 1, None)
+        };
+        let header = [DEFS_MAGIC, DEFS_VERSION];
+        assert!(read(&[0, DEFS_VERSION], &[0], &[]).is_none(), "bad magic");
+        assert!(read(&[DEFS_MAGIC, 1], &[0], &[]).is_none(), "bad version");
+        assert!(read(&header, &[], &[0; 18]).is_none(), "17 buckets");
+        assert!(read(&header, &[0], &[0; 17]).is_none(), "wrong final offset");
+        let mut buckets = [0; 17];
+        buckets[16] = 1;
+        buckets[2] = 1;
+        assert!(read(&header, &[0], &buckets).is_none(), "descending offsets");
+
+        let mapped = read(&header, &[u32::MAX], &[]).expect("IDs are checked on lookup");
+        assert_eq!(mapped.definition(0, 42), None);
+    }
 
     /// A reordered load (load_order) takes the stored plan with its crate positions moved: files,
     /// reached set and parts follow each crate to its new position; a plan whose new last crate was
