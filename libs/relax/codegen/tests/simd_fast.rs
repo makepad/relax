@@ -5,6 +5,127 @@ use relax_base::hints::RelaxHints;
 use relax_codegen::loops::vectorize_reductions;
 use relax_session::Options;
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn min_max_preserves_nan_fallback_and_zero_ties_at_operand_width() {
+    use relax_backend::standalone::{emit, Alloc};
+    use relax_codegen::opt::min_max_non_nan;
+
+    let options = Options::default();
+    for wide in [false, true] {
+        let cls = if wide { Cls::F64 } else { Cls::F32 };
+        let mem = if wide { Mem::F64 } else { Mem::F32 };
+        let bytes = if wide { 8 } else { 4 };
+        let bits = |v: f64| if wide { v.to_bits() } else { u64::from((v as f32).to_bits()) };
+        let largest = if wide { f64::MAX.to_bits() } else { u64::from(f32::MAX.to_bits()) };
+        for op in [FOp::Min, FOp::Max] {
+            let mut f = Func::new("min_max_edges".into(), 0);
+            let [lhs, rhs, max, two, zero, neg, sum, product, diff, root, signed_zero] =
+                std::array::from_fn(|_| f.vreg(cls));
+            let output = f.vreg(Cls::I);
+            f.params.extend([output, lhs, rhs]);
+            f.block();
+            f.blocks[0].insts.extend([
+                Inst::Fconst(max, largest, wide),
+                Inst::Fconst(two, bits(2.0), wide),
+                Inst::Fconst(zero, bits(0.0), wide),
+                Inst::Fconst(neg, bits(-1.0), wide),
+                Inst::FBin(FOp::Add, wide, sum, max, max),
+                Inst::FBin(FOp::Mul, wide, product, max, two),
+                Inst::FBin(FOp::Sub, wide, diff, sum, product),
+                Inst::FUnary(FUn::Sqrt, wide, root, neg),
+                Inst::FBin(FOp::Mul, wide, signed_zero, rhs, zero),
+            ]);
+            for (index, operand) in [diff, root, rhs, signed_zero].into_iter().enumerate() {
+                let result = f.vreg(cls);
+                f.blocks[0].insts.extend([
+                    Inst::FBin(op, wide, result, lhs, operand),
+                    Inst::Store(mem, output, index as i32 * bytes, result),
+                ]);
+            }
+            let block = &mut f.blocks[0];
+            block.term = Term::Ret(vec![]);
+            block.pos.resize(block.insts.len(), 0);
+            min_max_non_nan(&options, &mut f);
+            f.verify().unwrap();
+            let code = emit(&options, &f, Alloc::Thorough, &|_| None).unwrap();
+            macro_rules! check {
+                ($float:ty) => {{
+                    let run: relax_backend::host_fn_ptr!(fn(*mut $float, $float, $float)) =
+                        unsafe { std::mem::transmute(code.code.ptr()) };
+                    let mut out = [0.0; 4];
+                    unsafe { run(out.as_mut_ptr(), 1.5, <$float>::NAN) };
+                    assert_eq!(out, [1.5; 4], "{op:?} must select its numeric operand");
+                    unsafe { run(out.as_mut_ptr(), <$float>::NAN, -2.0) };
+                    assert!(out[0].is_nan() && out[1].is_nan(), "overflow difference and negative sqrt");
+                    assert_eq!(out[2], -2.0);
+                    assert_eq!(out[3].to_bits(), (-0.0 as $float).to_bits());
+                    for (left, right) in [(0.0, -0.0), (-0.0, 0.0)] {
+                        unsafe { run(out.as_mut_ptr(), left, right) };
+                        let tie: $float = if cfg!(target_arch = "x86_64") {
+                            right
+                        } else if op == FOp::Min {
+                            -0.0
+                        } else {
+                            0.0
+                        };
+                        assert_eq!(out.map(<$float>::to_bits), [left, left, tie, tie].map(<$float>::to_bits));
+                    }
+                }};
+            }
+            if wide { check!(f64); } else { check!(f32); }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn packed_trees_read_the_current_scalar_across_stores_and_backedges() {
+    use relax_backend::standalone::{emit, Alloc};
+
+    let options = Options::default();
+    let mut f = Func::new("packed_loop".into(), 0);
+    let [out, remaining] = std::array::from_fn(|_| f.vreg(Cls::I));
+    let [x, y, scale, next] = std::array::from_fn(|_| f.vreg(Cls::F64));
+    f.params.extend([out, x, y, scale, next]);
+    for _ in 0..3 { f.block(); }
+    f.blocks[0].insts.push(Inst::Iconst(remaining, 2));
+    f.blocks[0].term = Term::Jump(1);
+    for offset in [0, 8] {
+        let mut roots = [x, y];
+        for root in &mut roots {
+            // Eleven operations amortize the packer's two lane extracts and input broadcasts.
+            for _ in 0..11 {
+                let dst = f.vreg(Cls::F64);
+                f.blocks[1].insts.push(Inst::FBin(FOp::Mul, true, dst, *root, scale));
+                *root = dst;
+            }
+        }
+        let result = f.vreg(Cls::F64);
+        f.blocks[1].insts.extend([
+            Inst::FBin(FOp::Sub, true, result, roots[0], roots[1]),
+            Inst::Store(Mem::F64, out, offset, result),
+        ]);
+        if offset == 0 { f.blocks[1].insts.push(Inst::Mov(scale, next)); }
+    }
+    f.blocks[1].insts.extend([
+        Inst::IBinI(IOp::Add, U64, out, out, 16),
+        Inst::IBinI(IOp::Sub, U64, remaining, remaining, 1),
+    ]);
+    f.blocks[1].term = Term::Branch(remaining, 1, 2);
+    f.blocks[2].term = Term::Ret(vec![]);
+    for block in &mut f.blocks { block.pos.resize(block.insts.len(), 0); }
+    vectorize_reductions(&options, &mut f);
+    f.verify().unwrap();
+    assert!(f.blocks[1].insts.iter().any(|i| matches!(i, Inst::VX(VX::FMul(VW::D, _), ..))));
+    let code = emit(&options, &f, Alloc::Thorough, &|_| None).unwrap();
+    let run: relax_backend::host_fn_ptr!(fn(*mut f64, f64, f64, f64, f64)) =
+        unsafe { std::mem::transmute(code.code.ptr()) };
+    let mut out = [0.0; 4];
+    unsafe { run(out.as_mut_ptr(), 3.0, 2.0, 2.0, 1.0) };
+    assert_eq!(out, [2048.0, 1.0, 1.0, 1.0], "the second tree and the next iteration use the replacement scale");
+}
+
 #[test]
 fn contract_only_with_permission_hardware_and_live_factors() {
     for (target, fast, fma, avx, clobber, expect) in [
