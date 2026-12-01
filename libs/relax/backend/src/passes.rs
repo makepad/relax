@@ -655,16 +655,28 @@ pub fn zero_above(options: &relax_session::Options, f: &Func, low: &[bool]) -> V
             to[fill[s as usize] as usize] = d;
             fill[s as usize] += 1;
         }
-        let mut work: Vec<u32> = copies.iter().map(|c| c.1).collect();
+        let mut in_work = vec![false; nv];
+        let mut work: Vec<u32> = Vec::new();
+        for &(_, s) in &copies {
+            let si = s as usize;
+            if z[si] != NONE && !in_work[si] {
+                in_work[si] = true;
+                work.push(s);
+            }
+        }
         while let Some(s) = work.pop() {
-            let k = z[s as usize];
+            let si = s as usize;
+            in_work[si] = false;
+            let k = z[si];
             if k == NONE {
                 continue;
             }
-            for &d in &to[off[s as usize] as usize..off[s as usize + 1] as usize] {
-                let old = z[d as usize];
-                merge(&mut z, d as usize, k);
-                if z[d as usize] != old {
+            for &d in &to[off[si] as usize..off[si + 1] as usize] {
+                let di = d as usize;
+                let old = z[di];
+                merge(&mut z, di, k);
+                if z[di] != old && !in_work[di] {
+                    in_work[di] = true;
                     work.push(d);
                 }
             }
@@ -2918,118 +2930,198 @@ pub fn live_dce(f: &mut Func) -> bool {
         return false;
     }
     let mut uses = Vec::new();
-    let mut defs = Vec::new();
-    // only multi-def vregs take part (a single-def dead vreg is dce's, by use counts):
-    // liveness runs over their dense indices
+    // only multi-def vregs take part (a single-def dead vreg is dce's, by use counts)
     let mut ndef = vec![0u8; nv];
-    // vregs reaching a second definition (the candidates), numbered below in vreg order
-    let mut multi: Vec<u32> = Vec::new();
+    let mut any_multi = false;
     for b in &f.blocks {
         for i in &b.insts {
             for_defs(i, |d| {
                 let c = &mut ndef[d.0 as usize];
                 if *c == 1 {
-                    multi.push(d.0);
+                    any_multi = true;
                 }
                 *c = c.saturating_add(1);
             });
         }
     }
+    if !any_multi {
+        return false;
+    }
     for p in &f.params {
         ndef[p.0 as usize] = 0;
     }
-    multi.retain(|v| ndef[*v as usize] > 1);
-    if multi.is_empty() {
-        return false;
-    }
-    multi.sort_unstable();
-    let mut idx = vec![u32::MAX; nv];
-    for (k, v) in multi.iter().enumerate() {
-        idx[*v as usize] = k as u32;
-    }
-    let m = multi.len() as u32;
-    let words = (m as usize + 63) / 64;
     let reach = reachable(f);
-    let mut gen = vec![0u64; nb * words];
-    let mut kill = vec![0u64; nb * words];
+    // Split multi-def vregs into global (live across blocks or used before def in a block) vs
+    // block-local (only referenced inside one reachable block, defined before any use there):
+    // local ones never enter the global liveness bitset, shrinking `words` drastically.
+    let mut home = vec![u32::MAX; nv];
+    let mut defd = vec![u32::MAX; nv];
+    let mut is_global = vec![false; nv];
     for (bi, b) in f.blocks.iter().enumerate() {
         if !reach[bi] {
             continue;
         }
-        let g = &mut gen[bi * words..(bi + 1) * words];
-        let k = &mut kill[bi * words..(bi + 1) * words];
+        let bu = bi as u32;
         for i in &b.insts {
             for_uses(i, |u| {
-                let x = idx[u.0 as usize];
-                if x != u32::MAX && k[x as usize / 64] & (1u64 << (x % 64)) == 0 {
-                    g[x as usize / 64] |= 1u64 << (x % 64);
+                let v = u.0 as usize;
+                if ndef[v] > 1 {
+                    if (home[v] != u32::MAX && home[v] != bu) || defd[v] != bu {
+                        is_global[v] = true;
+                    }
+                    home[v] = bu;
                 }
             });
             for_defs(i, |d| {
-                let x = idx[d.0 as usize];
-                if x != u32::MAX {
-                    k[x as usize / 64] |= 1u64 << (x % 64);
+                let v = d.0 as usize;
+                if ndef[v] > 1 {
+                    if home[v] != u32::MAX && home[v] != bu {
+                        is_global[v] = true;
+                    }
+                    home[v] = bu;
+                    defd[v] = bu;
                 }
             });
         }
         term_uses(&b.term, &mut uses);
         for u in &uses {
-            let x = idx[u.0 as usize];
-            if x != u32::MAX && k[x as usize / 64] & (1u64 << (x % 64)) == 0 {
-                g[x as usize / 64] |= 1u64 << (x % 64);
+            let v = u.0 as usize;
+            if ndef[v] > 1 {
+                if (home[v] != u32::MAX && home[v] != bu) || defd[v] != bu {
+                    is_global[v] = true;
+                }
+                home[v] = bu;
             }
         }
     }
-    let (live_in, _) = crate::regalloc::solve_liveness(f, &reach, words, &gen, &kill, false);
+    let mut idx = vec![u32::MAX; nv];
+    let mut ng = 0u32;
+    let mut any_cand = false;
+    for v in 0..nv {
+        if ndef[v] > 1 && home[v] != u32::MAX {
+            any_cand = true;
+            if is_global[v] {
+                idx[v] = ng;
+                ng += 1;
+            }
+        }
+    }
+    if !any_cand {
+        return false;
+    }
+    let words = (ng as usize + 63) / 64;
+    let live_in = if words > 0 {
+        let mut gen = vec![0u64; nb * words];
+        let mut kill = vec![0u64; nb * words];
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if !reach[bi] {
+                continue;
+            }
+            let g = &mut gen[bi * words..(bi + 1) * words];
+            let k = &mut kill[bi * words..(bi + 1) * words];
+            for i in &b.insts {
+                for_uses(i, |u| {
+                    let x = idx[u.0 as usize];
+                    if x != u32::MAX && k[x as usize >> 6] & (1u64 << (x & 63)) == 0 {
+                        g[x as usize >> 6] |= 1u64 << (x & 63);
+                    }
+                });
+                for_defs(i, |d| {
+                    let x = idx[d.0 as usize];
+                    if x != u32::MAX {
+                        k[x as usize >> 6] |= 1u64 << (x & 63);
+                    }
+                });
+            }
+            term_uses(&b.term, &mut uses);
+            for u in &uses {
+                let x = idx[u.0 as usize];
+                if x != u32::MAX && k[x as usize >> 6] & (1u64 << (x & 63)) == 0 {
+                    g[x as usize >> 6] |= 1u64 << (x & 63);
+                }
+            }
+        }
+        crate::regalloc::solve_liveness(f, &reach, words, &gen, &kill, false).0
+    } else {
+        Vec::new()
+    };
     let mut any = false;
     let mut live = vec![0u64; words];
+    let mut loc_live = vec![0u32; nv];
+    let mut ep = 0u32;
+    let mut keep: Vec<bool> = Vec::new();
     for bi in 0..nb {
-        if !reach[bi] {
+        if !reach[bi] || f.blocks[bi].insts.is_empty() {
             continue;
         }
-        live.iter_mut().for_each(|w| *w = 0);
-        for t in f.blocks[bi].term.succs() {
-            for w in 0..words {
-                live[w] |= live_in[t as usize * words + w];
+        if ep == u32::MAX {
+            loc_live.fill(0);
+            ep = 0;
+        }
+        ep += 1;
+        let cur_ep = ep;
+        if words > 0 {
+            live.fill(0);
+            for t in f.blocks[bi].term.succs() {
+                let base = t as usize * words;
+                for w in 0..words {
+                    live[w] |= live_in[base + w];
+                }
             }
         }
         let b = &mut f.blocks[bi];
         term_uses(&b.term, &mut uses);
         for u in &uses {
-            let x = idx[u.0 as usize];
+            let vi = u.0 as usize;
+            let x = idx[vi];
             if x != u32::MAX {
-                live[x as usize / 64] |= 1u64 << (x % 64);
+                live[x as usize >> 6] |= 1u64 << (x & 63);
+            } else if ndef[vi] > 1 {
+                loc_live[vi] = cur_ep;
             }
         }
-        let mut keep = vec![true; b.insts.len()];
+        keep.clear();
+        keep.resize(b.insts.len(), true);
         let mut dropped = false;
         for k in (0..b.insts.len()).rev() {
             let i = &b.insts[k];
-            uses_defs(i, &mut uses, &mut defs);
-            let dead = !defs.is_empty()
-                && defs.iter().all(|d| {
-                    let x = idx[d.0 as usize];
-                    x != u32::MAX && live[x as usize / 64] & (1u64 << (x % 64)) == 0
-                })
-                && is_pure(i)
-                && !matches!(i, Inst::Call(..));
-            if dead {
+            let mut has_def = false;
+            let mut all_dead = true;
+            for_defs(i, |d| {
+                has_def = true;
+                let vi = d.0 as usize;
+                let x = idx[vi];
+                if x != u32::MAX {
+                    if live[x as usize >> 6] & (1u64 << (x & 63)) != 0 {
+                        all_dead = false;
+                    }
+                } else if ndef[vi] <= 1 || loc_live[vi] == cur_ep {
+                    all_dead = false;
+                }
+            });
+            if has_def && all_dead && is_pure(i) && !matches!(i, Inst::Call(..)) {
                 keep[k] = false;
                 dropped = true;
                 continue;
             }
-            for d in &defs {
-                let x = idx[d.0 as usize];
+            for_defs(i, |d| {
+                let vi = d.0 as usize;
+                let x = idx[vi];
                 if x != u32::MAX {
-                    live[x as usize / 64] &= !(1u64 << (x % 64));
+                    live[x as usize >> 6] &= !(1u64 << (x & 63));
+                } else if ndef[vi] > 1 {
+                    loc_live[vi] = 0;
                 }
-            }
-            for u in &uses {
-                let x = idx[u.0 as usize];
+            });
+            for_uses(i, |u| {
+                let vi = u.0 as usize;
+                let x = idx[vi];
                 if x != u32::MAX {
-                    live[x as usize / 64] |= 1u64 << (x % 64);
+                    live[x as usize >> 6] |= 1u64 << (x & 63);
+                } else if ndef[vi] > 1 {
+                    loc_live[vi] = cur_ep;
                 }
-            }
+            });
         }
         if dropped {
             any = true;
@@ -3302,10 +3394,10 @@ static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn thread_known(f: &mut Func) -> bool {
     let n = f.blocks.len();
+    let nv = f.vregs.len();
     // a branch on a vreg whose last definition in its own block is a constant (multi-def drop
     // flags, `Iconst(c, 0); ...; Branch(c)`): a jump
     let mut folded = false;
-    let (mut us, mut ds) = (Vec::new(), Vec::new());
     for b in f.blocks.iter_mut() {
         if let Term::Branch(c, t, e) = b.term {
             for i in b.insts.iter().rev() {
@@ -3316,8 +3408,9 @@ pub fn thread_known(f: &mut Func) -> bool {
                         break;
                     }
                 }
-                uses_defs(i, &mut us, &mut ds);
-                if ds.contains(&c) {
+                let mut hit = false;
+                for_defs(i, |d| hit |= d == c);
+                if hit {
                     break;
                 }
             }
@@ -3327,12 +3420,9 @@ pub fn thread_known(f: &mut Func) -> bool {
     let mut npred = vec![0u32; n];
     let mut pred1 = vec![u32::MAX; n];
     for (bi, b) in f.blocks.iter().enumerate() {
-        let mut add = |t: u32| {
+        for t in b.term.succs() {
             npred[t as usize] += 1;
             pred1[t as usize] = bi as u32;
-        };
-        for t in b.term.succs() {
-            add(t);
         }
     }
     // candidate branch blocks: few pure instructions, ending in Branch
@@ -3344,45 +3434,74 @@ pub fn thread_known(f: &mut Func) -> bool {
     if !cand.iter().any(|x| *x) {
         return folded;
     }
-    // known integer values at a block's end (from its own constants and moves, entering with
-    // its single predecessor's when it has one); computed on demand, a short chain
-    fn eval(i: &Inst, kn: &mut std::collections::HashMap<u32, i64>, uses: &mut Vec<VReg>, defs: &mut Vec<VReg>) {
-        let get = |kn: &std::collections::HashMap<u32, i64>, v: VReg| kn.get(&v.0).copied();
+    // Epoch-stamped dense known-value table (reused across all predecessors: zero HashMap alloc/hashing).
+    struct KnTab {
+        val: Vec<i64>,
+        ver: Vec<u32>,
+        ep: u32,
+        cnt: usize,
+    }
+    impl KnTab {
+        #[inline]
+        fn reset(&mut self) {
+            if self.ep == u32::MAX {
+                self.ver.fill(0);
+                self.ep = 0;
+            }
+            self.ep += 1;
+            self.cnt = 0;
+        }
+        #[inline]
+        fn get(&self, v: VReg) -> Option<i64> {
+            (self.ver[v.0 as usize] == self.ep).then(|| self.val[v.0 as usize])
+        }
+        #[inline]
+        fn set(&mut self, v: VReg, x: i64) {
+            let i = v.0 as usize;
+            if self.ver[i] != self.ep {
+                self.ver[i] = self.ep;
+                self.cnt += 1;
+            }
+            self.val[i] = x;
+        }
+        #[inline]
+        fn clear(&mut self, v: VReg) {
+            let i = v.0 as usize;
+            if self.ver[i] == self.ep {
+                self.ver[i] = 0;
+                self.cnt -= 1;
+            }
+        }
+    }
+    fn eval(i: &Inst, kn: &mut KnTab) {
         let (d, val) = match i {
             Inst::Iconst(d, v) => (*d, Some(*v)),
-            Inst::Mov(d, a) => (*d, get(kn, *a)),
-            Inst::IBinI(op, it, d, a, k) => (*d, get(kn, *a).and_then(|x| fold_ibin(*op, *it, x, *k))),
-            Inst::IBin(op, it, d, a, b) => (*d, match (get(kn, *a), get(kn, *b)) {
+            Inst::Mov(d, a) => (*d, kn.get(*a)),
+            Inst::IBinI(op, it, d, a, k) => (*d, kn.get(*a).and_then(|x| fold_ibin(*op, *it, x, *k))),
+            Inst::IBin(op, it, d, a, b) => (*d, match (kn.get(*a), kn.get(*b)) {
                 (Some(x), Some(y)) => fold_ibin(*op, *it, x, y),
                 _ => None,
             }),
-            Inst::ICmpI(c, sg, d, a, k) => (*d, get(kn, *a).map(|x| cmp_i(*c, *sg, x, *k) as i64)),
-            Inst::ICmp(c, sg, d, a, b) => (*d, match (get(kn, *a), get(kn, *b)) {
+            Inst::ICmpI(c, sg, d, a, k) => (*d, kn.get(*a).map(|x| cmp_i(*c, *sg, x, *k) as i64)),
+            Inst::ICmp(c, sg, d, a, b) => (*d, match (kn.get(*a), kn.get(*b)) {
                 (Some(x), Some(y)) => Some(cmp_i(*c, *sg, x, y) as i64),
                 _ => None,
             }),
-            Inst::Conv(c @ Conv::IntToInt(_), d, a) => (*d, get(kn, *a).and_then(|x| match fold_conv(*c, K::I(x)) {
+            Inst::Conv(c @ Conv::IntToInt(_), d, a) => (*d, kn.get(*a).and_then(|x| match fold_conv(*c, K::I(x)) {
                 Some(K::I(v)) => Some(v),
                 _ => None,
             })),
             _ => {
-                if kn.is_empty() {
+                if kn.cnt == 0 {
                     return;
                 }
-                uses_defs(i, uses, defs);
-                for d in defs.iter() {
-                    kn.remove(&d.0);
-                }
+                for_defs(i, |d| kn.clear(d));
                 return;
             }
         };
         match val {
-            Some(v) => {
-                kn.insert(d.0, v);
-            }
-            None => {
-                kn.remove(&d.0);
-            }
+            Some(v) => kn.set(d, v),
+            None => kn.clear(d),
         }
     }
     // loop headers (blocks with a predecessor they dominate): a path may not pass through
@@ -3390,12 +3509,13 @@ pub fn thread_known(f: &mut Func) -> bool {
     // based passes -- CSE's join rules, LICM -- assume away)
     let mut header: Option<(Vec<Vec<u32>>, Vec<Vec<u32>>)> = None;
     let mut loop_body: std::collections::HashMap<usize, Vec<bool>> = std::collections::HashMap::new();
-    let mut kn: std::collections::HashMap<u32, i64> = std::collections::HashMap::new();
-    let (mut uses, mut defs) = (Vec::new(), Vec::new());
+    let mut kn = KnTab { val: vec![0; nv], ver: vec![0; nv], ep: 0, cnt: 0 };
+    let mut path: Vec<usize> = Vec::with_capacity(4);
+    let mut chain: Vec<usize> = Vec::with_capacity(4);
     let mut changed = false;
     for p in 0..n {
         // the path P jumps along: blocks of few pure instructions ending in Jump, then a branch
-        let mut path: Vec<usize> = Vec::new();
+        path.clear();
         let mut ninst = 0;
         let mut x = match f.blocks[p].term {
             Term::Jump(b) => b as usize,
@@ -3421,32 +3541,33 @@ pub fn thread_known(f: &mut Func) -> bool {
             _ => continue,
         };
         // known values at P's end: walk up P's single-predecessor chain (bounded)
-        let mut chain = vec![p];
+        chain.clear();
+        chain.push(p);
         let mut q = p;
         while chain.len() < 4 && npred[q] == 1 && !chain.contains(&(pred1[q] as usize)) && matches!(f.blocks[pred1[q] as usize].term, Term::Jump(_)) {
             q = pred1[q] as usize;
             chain.push(q);
         }
-        kn.clear();
+        kn.reset();
         for &c in chain.iter().rev() {
             for i in &f.blocks[c].insts {
-                eval(i, &mut kn, &mut uses, &mut defs);
+                eval(i, &mut kn);
             }
         }
-        if kn.is_empty() {
+        if kn.cnt == 0 {
             continue;
         }
         for &pb in &path {
             for i in &f.blocks[pb].insts {
-                eval(i, &mut kn, &mut uses, &mut defs);
+                eval(i, &mut kn);
             }
         }
         let (c, t, e) = match f.blocks[b].term {
             Term::Branch(c, t, e) => (c, t, e),
             _ => continue,
         };
-        let cv = match kn.get(&c.0) {
-            Some(x) => *x,
+        let cv = match kn.get(c) {
+            Some(x) => x,
             None => continue,
         };
         let target = if cv != 0 { t } else { e };
@@ -6417,69 +6538,109 @@ pub fn forward_narrow_stores(f: &mut Func) -> bool {
 }
 
 pub fn local_copy_prop(f: &mut Func) -> bool {
+    let nv = f.vregs.len();
+    if nv == 0 {
+        return false;
+    }
     let mut changed = false;
-    let mut uses = Vec::new();
-    let mut defs = Vec::new();
-    let mut map: Vec<(VReg, VReg)> = Vec::new();
+    // Dense epoch-stamped copy map: map_ver[a] == ep => a holds copy of map_src[a].
+    // src_refs[s] (stamped by src_ver[s] == ep) counts active mappings whose RHS is s, so
+    // redefining a vreg never scans `active` unless it is actually the RHS of an active copy.
+    let mut map_src = vec![VReg(0); nv];
+    let mut map_ver = vec![0u32; nv];
+    let mut src_refs = vec![0u32; nv];
+    let mut src_ver = vec![0u32; nv];
+    let mut active: Vec<u32> = Vec::new();
+    let mut ep = 0u32;
     for b in &mut f.blocks {
-        map.clear();
+        if b.insts.is_empty() || !b.insts.iter().any(|i| matches!(i, Inst::Mov(d, s) if d != s)) {
+            continue;
+        }
+        if ep == u32::MAX {
+            map_ver.fill(0);
+            src_ver.fill(0);
+            ep = 0;
+        }
+        ep += 1;
+        let cur = ep;
+        active.clear();
+        let mut live_count = 0usize;
         for k in 0..b.insts.len() {
-            let mut copied = false;
-            if !map.is_empty() {
-                for_uses(&b.insts[k], |u| copied |= map.iter().any(|(a, _)| *a == u));
+            if live_count > 0 {
+                let mut copied = false;
+                for_uses(&b.insts[k], |u| copied |= map_ver[u.0 as usize] == cur);
                 // (`rename` also maps the second operand a one-operand vector op ignores)
                 if let Inst::VX(_, _, _, y) = b.insts[k] {
-                    copied |= map.iter().any(|(a, _)| *a == y);
+                    copied |= map_ver[y.0 as usize] == cur;
                 }
-            }
-            if copied {
-                let look = |v: VReg| -> VReg {
-                    for (a, s) in map.iter() {
-                        if *a == v {
-                            return *s;
+                if copied {
+                    let look = |v: VReg| -> VReg {
+                        if map_ver[v.0 as usize] == cur { map_src[v.0 as usize] } else { v }
+                    };
+                    let n = rename(&b.insts[k], &look);
+                    if n != b.insts[k] {
+                        b.insts[k] = n;
+                        changed = true;
+                    }
+                }
+                for_defs(&b.insts[k], |d| {
+                    let di = d.0 as usize;
+                    if map_ver[di] == cur {
+                        map_ver[di] = 0;
+                        live_count -= 1;
+                        let si = map_src[di].0 as usize;
+                        if src_ver[si] == cur && src_refs[si] > 0 {
+                            src_refs[si] -= 1;
                         }
                     }
-                    v
-                };
-                let n = rename(&b.insts[k], &look);
-                if n != b.insts[k] {
-                    b.insts[k] = n;
-                    changed = true;
-                }
-            }
-            if !map.is_empty() {
-                uses_defs(&b.insts[k], &mut uses, &mut defs);
-                for d in &defs {
-                    map.retain(|(a, s)| a != d && s != d);
-                }
+                    if src_ver[di] == cur && src_refs[di] > 0 {
+                        let mut i = 0;
+                        while i < active.len() {
+                            let ai = active[i] as usize;
+                            if map_ver[ai] != cur {
+                                active.swap_remove(i);
+                            } else if map_src[ai].0 as usize == di {
+                                map_ver[ai] = 0;
+                                live_count -= 1;
+                                active.swap_remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        src_refs[di] = 0;
+                    }
+                });
             }
             if let Inst::Mov(d, s) = b.insts[k] {
                 if d != s {
-                    map.push((d, s));
+                    let (di, si) = (d.0 as usize, s.0 as usize);
+                    // d was just cleared above if it had an active mapping
+                    map_ver[di] = cur;
+                    map_src[di] = s;
+                    live_count += 1;
+                    active.push(d.0);
+                    if src_ver[si] != cur {
+                        src_ver[si] = cur;
+                        src_refs[si] = 1;
+                    } else {
+                        src_refs[si] += 1;
+                    }
                 }
             }
         }
-        if !map.is_empty() {
+        if live_count > 0 {
             let look = |v: VReg| -> VReg {
-                for (a, s) in map.iter() {
-                    if *a == v {
-                        return *s;
-                    }
-                }
-                v
+                if map_ver[v.0 as usize] == cur { map_src[v.0 as usize] } else { v }
             };
-            let t = match &b.term {
-                Term::Branch(c, x, y) => Term::Branch(look(*c), *x, *y),
+            match &mut b.term {
+                Term::Branch(c, _, _) => *c = look(*c),
                 Term::Ret(v) => {
-                    let mut n = Vec::new();
-                    for x in v {
-                        n.push(look(*x));
+                    for x in v.iter_mut() {
+                        *x = look(*x);
                     }
-                    Term::Ret(n)
                 }
-                t => t.clone(),
-            };
-            b.term = t;
+                _ => {}
+            }
         }
     }
     changed
@@ -7187,6 +7348,9 @@ pub fn local_cse(options: &relax_session::Options, f: &mut Func) -> bool {
     // vregs ever entered into an avail or copies list (on any path): a def of any other
     // vreg has nothing to invalidate there
     let mut mentioned = vec![false; nv];
+    // Reachability cache shared across all join blocks in the function (bitsets, never rebuilt per join).
+    let rwords = (n + 63) / 64;
+    let reaches_memo: std::cell::RefCell<std::collections::HashMap<u32, Vec<u64>>> = Default::default();
     while let Some(wk) = work.pop() {
         let (bi, mut st, edge, parent) = match wk {
             CseWork::Leave(mark) => {
@@ -7228,24 +7392,25 @@ pub fn local_cse(options: &relax_session::Options, f: &mut Func) -> bool {
             None if parent != u32::MAX => {
                 // a join: keep what cannot change on the way from the dominator `parent`
                 let header = is_header[bi];
-                // blocks reachable from a definition block (memoised): a definition that `bi` dominates
-                // still reaches `bi` again when both sit in a loop, so it lies on a path from `parent`
-                let reaches: std::cell::RefCell<std::collections::HashMap<u32, Vec<bool>>> = Default::default();
+                // blocks reachable from a definition block (memoised across all joins): a definition
+                // that `bi` dominates still reaches `bi` again when both sit in a loop, so it lies
+                // on a path from `parent`
                 let reaches_bi = |db: u32| -> bool {
-                    let mut memo = reaches.borrow_mut();
+                    let mut memo = reaches_memo.borrow_mut();
                     let seen = memo.entry(db).or_insert_with(|| {
                         let blocks = unsafe { &*blocks_ptr };
-                        let mut seen = vec![false; n];
+                        let mut seen = vec![0u64; rwords];
                         let mut stack: Vec<u32> = blocks[db as usize].term.succs().collect();
                         while let Some(x) = stack.pop() {
-                            if !seen[x as usize] {
-                                seen[x as usize] = true;
-                                stack.extend(blocks[x as usize].term.succs());
+                            let xi = x as usize;
+                            if seen[xi >> 6] & (1u64 << (xi & 63)) == 0 {
+                                seen[xi >> 6] |= 1u64 << (xi & 63);
+                                stack.extend(blocks[xi].term.succs());
                             }
                         }
                         seen
                     });
-                    seen[bi]
+                    seen[bi >> 6] & (1u64 << (bi & 63)) != 0
                 };
                 let stable = |v: VReg| -> bool {
                     if v.0 == u32::MAX || single(v) {
@@ -7289,7 +7454,7 @@ pub fn local_cse(options: &relax_session::Options, f: &mut Func) -> bool {
         for k in 0..b.insts.len() {
             uses_defs(&b.insts[k], &mut uses, &mut defs);
             if !st.copies.is_empty() {
-                let hit_copy = uses.iter().any(|u| st.copies.iter().any(|(d, _)| d == u));
+                let hit_copy = uses.iter().any(|u| mentioned[u.0 as usize] && st.copies.iter().any(|(d, _)| d == u));
                 if hit_copy {
                     let cp = &st.copies;
                     let look = |v: VReg| -> VReg {
@@ -9078,23 +9243,13 @@ pub fn forward_only(f: &Func) -> bool {
 
 /// Predecessors of the reachable blocks and the natural loops (header, member flags), inner
 /// loops (fewer blocks) first.
-pub fn natural_loops(f: &Func) -> (Vec<Vec<u32>>, Vec<(u32, Vec<bool>)>) {
+fn natural_loops_with_dom(f: &Func) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<Vec<u32>>, Vec<(u32, Vec<bool>)>) {
     let n = f.blocks.len();
     let idom = idoms(f);
+    let (pre, post, _) = dom_numbers(&idom);
     let dominates = |a: u32, b: u32| -> bool {
-        let mut x = b;
-        let mut guard = 0;
-        loop {
-            if x == a {
-                return true;
-            }
-            let p = idom[x as usize];
-            if p == u32::MAX || p == x || guard > 10000 {
-                return false;
-            }
-            x = p;
-            guard += 1;
-        }
+        let (a, b) = (a as usize, b as usize);
+        pre[a] != u32::MAX && pre[b] != u32::MAX && pre[a] <= pre[b] && post[b] <= post[a]
     };
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -9107,19 +9262,19 @@ pub fn natural_loops(f: &Func) -> (Vec<Vec<u32>>, Vec<(u32, Vec<bool>)>) {
     }
     // natural loops per header
     let mut loops: Vec<(u32, Vec<bool>)> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
     for h in 0..n {
-        let mut latches = Vec::new();
+        stack.clear();
         for &p in &preds[h] {
             if dominates(h as u32, p) {
-                latches.push(p);
+                stack.push(p);
             }
         }
-        if latches.is_empty() {
+        if stack.is_empty() {
             continue;
         }
         let mut body = vec![false; n];
         body[h] = true;
-        let mut stack = latches.clone();
         while let Some(x) = stack.pop() {
             if body[x as usize] {
                 continue;
@@ -9133,6 +9288,11 @@ pub fn natural_loops(f: &Func) -> (Vec<Vec<u32>>, Vec<(u32, Vec<bool>)>) {
     }
     // inner loops first
     loops.sort_by_key(|l| l.1.iter().filter(|x| **x).count());
+    (idom, pre, post, preds, loops)
+}
+
+pub fn natural_loops(f: &Func) -> (Vec<Vec<u32>>, Vec<(u32, Vec<bool>)>) {
+    let (_, _, _, preds, loops) = natural_loops_with_dom(f);
     (preds, loops)
 }
 
@@ -10164,21 +10324,10 @@ pub fn rotate_loops(f: &mut Func) {
         return;
     }
     let n = f.blocks.len();
-    let idom = idoms(f);
+    let (idom, pre, post, _, loops) = natural_loops_with_dom(f);
     let dominates = |a: u32, b: u32| -> bool {
-        let mut x = b;
-        let mut guard = 0;
-        loop {
-            if x == a {
-                return true;
-            }
-            let p = idom[x as usize];
-            if p == u32::MAX || p == x || guard > 10000 {
-                return false;
-            }
-            x = p;
-            guard += 1;
-        }
+        let (a, b) = (a as usize, b as usize);
+        pre[a] != u32::MAX && pre[b] != u32::MAX && pre[a] <= pre[b] && post[b] <= post[a]
     };
     let mut uses = Vec::new();
     let mut defs = Vec::new();
@@ -10192,8 +10341,6 @@ pub fn rotate_loops(f: &mut Func) {
             nuse[u.0 as usize] += 1;
         }
     }
-    // the loops as they are before any rotation (a rotated latch changes the flow)
-    let loops = natural_loops(f).1;
     // the blocks' counts as they came (a counted build's): a header's copy runs at most as often
     // as its latch and its header's iterations
     let counts: Vec<f32> = f.blocks.iter().map(|b| b.count).collect();
@@ -10202,6 +10349,8 @@ pub fn rotate_loops(f: &mut Func) {
     let mut added = false;
     // the blocks added below (index n + k): the (latch, header) edge each one sits on
     let mut made: Vec<(u32, u32)> = Vec::new();
+    // small scratch for header-local use counts (hb.insts.len() <= 4 -> <= 12 uses, no O(nv) alloc!)
+    let mut local_uses: Vec<(VReg, u32)> = Vec::with_capacity(12);
     for l in 0..n {
         // (header, the latch is a branch, its true edge is the back edge)
         let (h, branch_latch, true_edge) = match f.blocks[l].term {
@@ -10215,10 +10364,10 @@ pub fn rotate_loops(f: &mut Func) {
             Term::Branch(_, t, e) if t != e && t as usize != l && idom[l] != u32::MAX && dominates(t, l as u32) => (t as usize, true, true),
             _ => continue,
         };
-        let hb = f.blocks[h].clone();
-        if hb.insts.len() > 4 || !matches!(hb.term, Term::Branch(..)) {
+        if f.blocks[h].insts.len() > 4 || !matches!(f.blocks[h].term, Term::Branch(..)) {
             continue;
         }
+        let hb = f.blocks[h].clone();
         // only a header that exits its loop (LLVM LoopRotate: `L->isLoopExiting(OrigHeader)`):
         // when both of its edges stay inside (inflate's block loop tests `in_len - in_pos >= 8`
         // for a fast or a slow refill), the latch's copy enters the loop at either target, the
@@ -10240,17 +10389,24 @@ pub fn rotate_loops(f: &mut Func) {
         }
         // header defs must be used only inside the header (they get fresh copies)
         let mut ok = true;
-        let mut local_uses = vec![0u32; f.vregs.len()];
+        local_uses.clear();
+        let mut bump_local = |u: VReg| {
+            if let Some(e) = local_uses.iter_mut().find(|x| x.0 == u) {
+                e.1 += 1;
+            } else {
+                local_uses.push((u, 1));
+            }
+        };
         for i in &hb.insts {
             match i {
                 Inst::Iconst(..) | Inst::Fconst(..) | Inst::ICmp(..) | Inst::ICmpI(..) | Inst::FCmp(..) | Inst::IBinI(..) | Inst::IBin(..) | Inst::Mov(..) | Inst::Conv(..) | Inst::Load(..) => {}
                 _ => ok = false,
             }
-            for_uses(i, |u| local_uses[u.0 as usize] += 1);
+            for_uses(i, &mut bump_local);
         }
         term_uses(&hb.term, &mut uses);
-        for u in &uses {
-            local_uses[u.0 as usize] += 1;
+        for &u in &uses {
+            bump_local(u);
         }
         // (header def, its copy's vreg): u32::MAX = a fresh one, the def itself when the loop
         // reads it outside the header
@@ -10261,7 +10417,8 @@ pub fn rotate_loops(f: &mut Func) {
                 ok = false;
             }
             for d in &defs {
-                let keep = nuse[d.0 as usize] != local_uses[d.0 as usize];
+                let loc_cnt = local_uses.iter().find(|x| x.0 == *d).map_or(0, |x| x.1);
+                let keep = nuse[d.0 as usize] != loc_cnt;
                 map.push((*d, if keep { *d } else { VReg(u32::MAX) }));
             }
         }

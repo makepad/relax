@@ -6130,110 +6130,109 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
             }
         }
     }
+    // Single Cow<'_, Func> across all backend pre-RA rewrites: at most one Func clone across the
+    // whole pipeline and old copies are dropped immediately rather than held live on the stack.
+    let mut cur: std::borrow::Cow<'_, Func> = std::borrow::Cow::Borrowed(f);
     // the x86 rule's negated fused multiply-add operands (keep_nan): negations of the non-NaN
     // lanes, as fmla/fmls negate NaNs too (legal.rs)
-    let unfused;
-    let f = if crate::legal::has_fma_negations(f, false) {
-        let mut g = f.clone();
-        crate::legal::expand_fma_negations(&mut g, false);
-        unfused = g;
-        &unfused
-    } else {
-        f
-    };
+    if crate::legal::has_fma_negations(&cur, false) {
+        crate::legal::expand_fma_negations(cur.to_mut(), false);
+    }
     // vector ops without an instruction sequence here: per-lane scalar code
-    let legal;
     // (RELAX_OPT=-vxnative: every expandable op, the legaliser's reference meaning)
     let all = crate::stats::opt_off(options, "-vxnative");
     let native = |op| !all && vx_native(op);
-    let f = if crate::legal::needed(f, &native, !all) {
-        let mut g = f.clone();
-        crate::legal::legalize(&mut g, &native, !all);
-        legal = g;
-        &legal
-    } else {
-        f
-    };
+    if crate::legal::needed(&cur, &native, !all) {
+        crate::legal::legalize(cur.to_mut(), &native, !all);
+    }
     // chains of compares of one value against constants: jump tables, bit tests, binary search
-    let switched = crate::switch::lower_switches(options, f, crate::switch::MIN_TABLE_CLUSTERS_ARM64);
-    let (f, freq_sw) = match &switched {
-        Some((g, origin)) => (g, freq.map(|fr| origin.iter().map(|b| fr.get(*b as usize).copied().unwrap_or(0.0)).collect::<Vec<f32>>())),
-        None => (f, None),
-    };
-    let freq = if switched.is_some() { freq_sw.as_deref() } else { freq };
+    let mut freq_owned: Option<Vec<f32>> = None;
+    if let Some((g, origin)) = crate::switch::lower_switches(options, &cur, crate::switch::MIN_TABLE_CLUSTERS_ARM64) {
+        cur = std::borrow::Cow::Owned(g);
+        if let Some(fr) = freq {
+            freq_owned = Some(origin.iter().map(|b| fr.get(*b as usize).copied().unwrap_or(0.0)).collect());
+        }
+    }
     // never-run blocks behind the hot ones (the switch lowering's re-layout is by shape)
-    let sunk = if env.opt_regs || f.full { regalloc::sink_cold_blocks(options, f, freq) } else { None };
-    let (f, freq) = match &sunk {
-        Some((g, fr)) => (g, fr.as_deref()),
-        None => (f, freq),
-    };
+    if env.opt_regs || cur.full {
+        let cur_freq = freq_owned.as_deref().or(freq);
+        if let Some((g, fr)) = regalloc::sink_cold_blocks(options, &cur, cur_freq) {
+            cur = std::borrow::Cow::Owned(g);
+            freq_owned = fr;
+        }
+    }
+    let freq = freq_owned.as_deref().or(freq);
     let _cost_ra = crate::probe::phase(9);
     let t_ra = crate::stats::pass_clock();
     // negations read only by a fused multiply-add: its sign flags (fmsub / fnmadd / fnmsub)
-    let nf = fold_fma_negs(f);
-    let f = nf.as_ref().unwrap_or(f);
+    if let Some(g) = fold_fma_negs(&cur) {
+        cur = std::borrow::Cow::Owned(g);
+    }
     // compares with a shared +0.0: each its own adjacent constant (fcmp #0.0; the shared zero
     // no longer holds a register over the function)
-    let zc = split_zero_compares(f);
-    let f = zc.as_ref().unwrap_or(f);
+    if let Some(g) = split_zero_compares(&cur) {
+        cur = std::borrow::Cow::Owned(g);
+    }
     // f32 splats read only by multiplies: the by-element forms (fmla / fmls / fmul v, v, v.s[0])
-    let lanes = fold_lane_splats(f);
-    let f = lanes.as_ref().unwrap_or(f);
+    if let Some(g) = fold_lane_splats(&cur) {
+        cur = std::borrow::Cow::Owned(g);
+    }
     // a vector constant made again in its block (an unrolled array init's zero per element):
     // the first one's register
-    let vk = if crate::stats::opt_off(options, "-a64vconst") { None } else { share_vconsts(f) };
-    let f = vk.as_ref().unwrap_or(f);
+    if !crate::stats::opt_off(options, "-a64vconst") {
+        if let Some(g) = share_vconsts(&cur) {
+            cur = std::borrow::Cow::Owned(g);
+        }
+    }
     // right shifts by `y + c`: ushl / sshl by `-c - y` (no neg per shift)
-    let shifts = fold_shift_amounts(f);
-    let f = shifts.as_ref().unwrap_or(f);
+    if let Some(g) = fold_shift_amounts(&cur) {
+        cur = std::borrow::Cow::Owned(g);
+    }
     // immediates arm64 cannot encode and float constants, inside loops: registers set up once
-    let hoisted = regalloc::hoist_loop_consts(f, &imm_fits, true, true, freq);
-    let f = hoisted.as_ref().unwrap_or(f);
+    regalloc::hoist_loop_consts_cow(&mut cur, &imm_fits, true, true, freq);
     // indexed accesses with displacements on one base and index: one address register
-    let shared = regalloc::share_index_bases(f);
-    let f = shared.as_ref().unwrap_or(f);
-    // counter steps after the last read of the old value (no copy per iteration)
-    let stepped = if env.opt_regs || f.full { regalloc::sink_increments(options, f) } else { None };
-    let f = stepped.as_ref().unwrap_or(f);
-    // branches and selects on their compares' flags (cmp + b.cond, cmp + csel)
-    let cmps = if env.opt_regs || f.full { regalloc::compares_into_readers(options, f, arm64_sel_ok) } else { None };
-    let f = cmps.as_ref().unwrap_or(f);
-    // add / sub overflow checks on the op's own flag (cmn / cmp; b.vs); no flag-setting multiply
-    let ovfs = if env.opt_regs || f.full { regalloc::overflows_into_branches(options, f, false) } else { None };
-    let f = ovfs.as_ref().unwrap_or(f);
-    // a slot's address + k read as a base: off the frame, whoever else holds the address
-    let based = if env.opt_regs || f.full { regalloc::own_slot_bases(options, f) } else { None };
-    let f = based.as_ref().unwrap_or(f);
-    // an f64's bits next to the vector build that reads them: a lane move between float registers
-    let moved = if env.opt_regs || f.full { regalloc::sink_bit_moves(options, f) } else { None };
-    let f = moved.as_ref().unwrap_or(f);
+    regalloc::share_index_bases_cow(&mut cur);
+    let thorough = env.opt_regs || cur.full;
+    if thorough {
+        // counter steps after the last read of the old value (no copy per iteration)
+        regalloc::sink_increments_cow(options, &mut cur);
+        // branches and selects on their compares' flags (cmp + b.cond, cmp + csel)
+        regalloc::compares_into_readers_cow(options, &mut cur, arm64_sel_ok);
+        // add / sub overflow checks on the op's own flag (cmn / cmp; b.vs); no flag-setting multiply
+        regalloc::overflows_into_branches_cow(options, &mut cur, false);
+        // a slot's address + k read as a base: off the frame, whoever else holds the address
+        regalloc::own_slot_bases_cow(options, &mut cur);
+        // an f64's bits next to the vector build that reads them: a lane move between float registers
+        regalloc::sink_bit_moves_cow(options, &mut cur);
+    }
     // the backend-internal rewrites above run after the last pipeline verify
-    f.verify_after("arm64 backend rewrites (legalize/switch/folds/hoist/share/sink)")?;
+    cur.verify_after("arm64 backend rewrites (legalize/switch/folds/hoist/share/sink)")?;
     // v0-v7 are allocatable outside the instructions that name them (arm64_clobbers), except
     // in an `extern "C"` body returning an aggregate in registers: its Ret loads the parts into
     // v0-v3 before the result moves (c_ret_parts)
     let mut cfg = RegConfig { sym_class: env.sym_class, ..reg_config() };
-    if f.cabi.as_ref().is_some_and(|s| matches!(cabi::plan(s, s.conv.target()).ret, RetPlan::Parts(_))) {
+    if cur.cabi.as_ref().is_some_and(|s| matches!(cabi::plan(s, s.conv.target()).ret, RetPlan::Parts(_))) {
         cfg.flt_caller.retain(|x| *x >= 8);
     }
-    let leaf = f.blocks.iter().all(|b| !b.insts.iter().any(|i| matches!(i, Inst::Call(..))));
+    let leaf = cur.blocks.iter().all(|b| !b.insts.iter().any(|i| matches!(i, Inst::Call(..))));
     // likewise x0 / x1 (integer results: the return's moves place them) and x8 (the large-copy and
     // atomic loops' scratch) in a function that calls nothing: small leaf fns kept values in
     // callee-saved registers and saved / restored them on every return path
     if leaf {
         cfg.int_caller.extend_from_slice(&[0, 1]);
-        let x8_free = f.blocks.iter().all(|b| {
+        let x8_free = cur.blocks.iter().all(|b| {
             !b.insts.iter().any(|i| matches!(i, Inst::AtomicLoad(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..)) || matches!(i, Inst::Copy(_, _, n) if *n > 256))
         });
         if x8_free {
             cfg.int_caller.push(X8);
         }
     }
-    let (split, mut al0, _) = regalloc::allocate_split(options, f, &cfg, env.opt_regs || f.full, freq);
-    let f = split.as_ref().unwrap_or(f);
-    if split.is_some() {
-        f.verify_after("split_loops")?;
+    let (split, mut al0, _) = regalloc::allocate_split(options, &cur, &cfg, thorough, freq);
+    if let Some(g) = split {
+        cur = std::borrow::Cow::Owned(g);
+        cur.verify_after("split_loops")?;
     }
+    let f = &*cur;
     crate::remark::note_spills(f, &al0);
     crate::stats::pass_time(11, t_ra);
     drop(_cost_ra);

@@ -7481,118 +7481,110 @@ fn imm_fits(i: &Inst) -> bool {
 }
 
 pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq: Option<&[f32]>) -> Result<Compiled, String> {
-    let covered = crate::passes::lower_coverage(f);
-    let f = covered.as_ref().unwrap_or(f);
-    let _warm = crate::probe::backend(&f.name);
+    // Single Cow<'_, Func> across all backend pre-RA rewrites: at most one Func clone across the
+    // whole pipeline and old copies are dropped immediately rather than held live on the stack.
+    let mut cur: std::borrow::Cow<'_, Func> = match crate::passes::lower_coverage(f) {
+        Some(g) => std::borrow::Cow::Owned(g),
+        None => std::borrow::Cow::Borrowed(f),
+    };
+    let _warm = crate::probe::backend(&cur.name);
     let _cost_codegen = crate::probe::phase(5);
-    crate::probe::size(f);
-    let expanded;
-    let f = if f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::IBit(..)))) {
+    crate::probe::size(&cur);
+    if cur.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::IBit(..)))) {
         let (pc, lz, tz) = host_bits(options);
-        let mut g = f.clone();
-        crate::bitops::expand_bit_ops(&mut g, &|o| match o {
+        crate::bitops::expand_bit_ops(cur.to_mut(), &|o| match o {
             BitOp::Popcnt => pc,
             BitOp::Clz => lz,
             BitOp::Ctz => tz,
             BitOp::Bswap => true,
             BitOp::Rev => false,
         });
-        expanded = g;
-        &expanded
-    } else {
-        f
-    };
+    }
     // negated fused multiply-add operands as explicit negations, except the x86 forms (NaN signs,
     // see legal.rs)
-    let unfused;
-    let f = if crate::legal::has_fma_negations(f, true) {
-        let mut g = f.clone();
-        crate::legal::expand_fma_negations(&mut g, true);
-        unfused = g;
-        &unfused
-    } else {
-        f
-    };
+    if crate::legal::has_fma_negations(&cur, true) {
+        crate::legal::expand_fma_negations(cur.to_mut(), true);
+    }
     // vector ops without an instruction sequence here: per-lane scalar code
-    let legal;
     // (RELAX_OPT=-vxnative: every expandable op, the legaliser's reference meaning)
     let all = crate::stats::opt_off(options, "-vxnative");
     let native = |op| !all && vx_native(options, op);
-    let f = if crate::legal::needed(f, &native, !all) {
-        let mut g = f.clone();
-        crate::legal::legalize(&mut g, &native, !all);
-        legal = g;
-        &legal
-    } else {
-        f
-    };
+    if crate::legal::needed(&cur, &native, !all) {
+        crate::legal::legalize(cur.to_mut(), &native, !all);
+    }
     // 256-bit vectors from pairs of 128-bit halves (AVX, optimised tiers)
-    let paired;
-    let f = if host_avx(options) && (env.opt_regs || f.full) && f.vregs.contains(&Cls::V128) && !crate::stats::opt_off(options, "-pair256") {
-        let mut g = f.clone();
-        let widened = options.cpu.avx2 && widen_sum_reductions(&mut g);
-        if crate::pair256::pair256(&mut g, crate::pair256::Caps { avx2: options.cpu.avx2, fma: options.cpu.fma, ints: options.cpu.avx2 }) || widened {
-            paired = g;
-            &paired
+    let thorough = env.opt_regs || cur.full;
+    if host_avx(options) && thorough && cur.vregs.contains(&Cls::V128) && !crate::stats::opt_off(options, "-pair256") {
+        let caps = crate::pair256::Caps { avx2: options.cpu.avx2, fma: options.cpu.fma, ints: options.cpu.avx2 };
+        if let std::borrow::Cow::Owned(ref mut g) = cur {
+            let _ = options.cpu.avx2 && widen_sum_reductions(g);
+            let _ = crate::pair256::pair256(g, caps);
         } else {
-            f
+            let mut g = cur.clone().into_owned();
+            let widened = options.cpu.avx2 && widen_sum_reductions(&mut g);
+            if crate::pair256::pair256(&mut g, caps) || widened {
+                cur = std::borrow::Cow::Owned(g);
+            }
         }
-    } else {
-        f
-    };
+    }
     // chains of compares of one value against constants: jump tables, bit tests, binary search
-    let switched = crate::switch::lower_switches(options, f, crate::switch::MIN_TABLE_CLUSTERS);
-    let (f, freq_sw) = match &switched {
-        Some((g, origin)) => (g, freq.map(|fr| origin.iter().map(|b| fr.get(*b as usize).copied().unwrap_or(0.0)).collect::<Vec<f32>>())),
-        None => (f, None),
-    };
-    let freq = if switched.is_some() { freq_sw.as_deref() } else { freq };
+    let mut freq_owned: Option<Vec<f32>> = None;
+    if let Some((g, origin)) = crate::switch::lower_switches(options, &cur, crate::switch::MIN_TABLE_CLUSTERS) {
+        cur = std::borrow::Cow::Owned(g);
+        if let Some(fr) = freq {
+            freq_owned = Some(origin.iter().map(|b| fr.get(*b as usize).copied().unwrap_or(0.0)).collect());
+        }
+    }
     // never-run blocks behind the hot ones (the switch lowering's re-layout is by shape)
-    let sunk = if env.opt_regs || f.full { regalloc::sink_cold_blocks(options, f, freq) } else { None };
-    let (f, freq) = match &sunk {
-        Some((g, fr)) => (g, fr.as_deref()),
-        None => (f, freq),
-    };
-    // constants used in loops defined once at the entry (the allocator keeps them in registers
-    // or recomputes them); constant operands that fit an imm32 become immediates
-    // (hot code only: the rewrite copies the function, +15% back-end time at O1)
-    let hoisted = if env.opt_regs || f.full { regalloc::hoist_loop_consts(f, &imm_fits, false, false, None) } else { None };
-    let f = hoisted.as_ref().unwrap_or(f);
-    // selects on one compare next to each other (the cmovs share its flags)
-    let paired = if env.opt_regs || f.full { regalloc::pair_selects(f) } else { None };
-    let f = paired.as_ref().unwrap_or(f);
-    // counter steps after the last read of the old value (no copy per iteration)
-    let stepped = if env.opt_regs || f.full { regalloc::sink_increments(options, f) } else { None };
-    let f = stepped.as_ref().unwrap_or(f);
-    // branches and selects on their compares' flags (cmp + jcc, cmp + cmov)
-    let cmps = if env.opt_regs || f.full { regalloc::compares_into_readers(options, f, x64_sel_ok) } else { None };
-    let f = cmps.as_ref().unwrap_or(f);
-    // overflow checks on the op's own flag (mov; add / sub / imul; jo)
-    let ovfs = if env.opt_regs || f.full { regalloc::overflows_into_branches(options, f, true) } else { None };
-    let f = ovfs.as_ref().unwrap_or(f);
-    // a carry read only by an add: next to it, for `adc`
-    let carries = if env.opt_regs || f.full { regalloc::sink_carries(options, f) } else { None };
-    let f = carries.as_ref().unwrap_or(f);
-    // a slot's address + k read as a base: off the frame, whoever else holds the address
-    let based = if env.opt_regs || f.full { regalloc::own_slot_bases(options, f) } else { None };
-    let f = based.as_ref().unwrap_or(f);
+    let mut was_sunk = false;
+    if thorough {
+        let cur_freq = freq_owned.as_deref().or(freq);
+        if let Some((g, fr)) = regalloc::sink_cold_blocks(options, &cur, cur_freq) {
+            cur = std::borrow::Cow::Owned(g);
+            freq_owned = fr;
+            was_sunk = true;
+        }
+    }
+    let freq = freq_owned.as_deref().or(freq);
+    if thorough {
+        // constants used in loops defined once at the entry (the allocator keeps them in registers
+        // or recomputes them); constant operands that fit an imm32 become immediates
+        // (hot code only: the rewrite copies the function, +15% back-end time at O1)
+        regalloc::hoist_loop_consts_cow(&mut cur, &imm_fits, false, false, None);
+        // selects on one compare next to each other (the cmovs share its flags)
+        regalloc::pair_selects_cow(&mut cur);
+        // counter steps after the last read of the old value (no copy per iteration)
+        regalloc::sink_increments_cow(options, &mut cur);
+        // branches and selects on their compares' flags (cmp + jcc, cmp + cmov)
+        regalloc::compares_into_readers_cow(options, &mut cur, x64_sel_ok);
+        // overflow checks on the op's own flag (mov; add / sub / imul; jo)
+        regalloc::overflows_into_branches_cow(options, &mut cur, true);
+        // a carry read only by an add: next to it, for `adc`
+        regalloc::sink_carries_cow(options, &mut cur);
+        // a slot's address + k read as a base: off the frame, whoever else holds the address
+        regalloc::own_slot_bases_cow(options, &mut cur);
+    }
     // the backend-internal rewrites above run after the last pipeline verify
-    f.verify_after("x64 backend rewrites (legalize/pair256/switch/hoist/sink)")?;
+    cur.verify_after("x64 backend rewrites (legalize/pair256/switch/hoist/sink)")?;
     let mut cfg = reg_config(options);
     cfg.sym_class = env.sym_class;
     // rax: allocatable over the instructions that keep it (keeps_rax), last of the caller-saved
     // registers; not in C ABI bodies (their prologue / epilogue use it). RELAX_OPT=-rax: off
-    if f.cabi.is_none() && !crate::stats::opt_off(options, "-rax") {
+    if cur.cabi.is_none() && !crate::stats::opt_off(options, "-rax") {
         cfg.int_caller.push(RAX);
     }
     let _cost_ra = crate::probe::phase(9);
     let t_ra = crate::stats::pass_clock();
-    let (split, al, split_freq) = regalloc::allocate_split(options, f, &cfg, env.opt_regs || f.full, freq);
-    let f = split.as_ref().unwrap_or(f);
+    let (split, al, split_freq) = regalloc::allocate_split(options, &cur, &cfg, thorough, freq);
+    let split_happened = split.is_some();
+    if let Some(g) = split {
+        cur = std::borrow::Cow::Owned(g);
+    }
+    let f = &*cur;
     // the loop split's made blocks have frequencies too: its loop heads are aligned as any other's
     // (RELAX_OPT=-splitfreq: a split function gets none, its heads no padding; A/B)
-    let freq = if split.is_none() { freq } else if crate::stats::opt_off(options, "-splitfreq") { None } else { split_freq.as_deref() };
-    if split.is_some() {
+    let freq = if !split_happened { freq } else if crate::stats::opt_off(options, "-splitfreq") { None } else { split_freq.as_deref() };
+    if split_happened {
         f.verify_after("split_loops")?;
     }
     crate::remark::note_spills(f, &al);
@@ -7688,7 +7680,7 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
         sel_flags: None,
         sel_gap: false,
         carry: None,
-        sunk: sunk.is_some(),
+        sunk: was_sunk,
         movbe: None,
         mul_low: false,
         keep_low: false,
