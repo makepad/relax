@@ -166,7 +166,7 @@ pub(crate) fn session_summary() -> Option<String> {
     let n = v.len();
     let count = |r: &str| v.iter().filter(|x| x.0 == r).count();
     let mut inplace: Vec<f64> = v.iter().filter(|x| x.0 == "patch" || x.0 == "unchanged" || x.0 == "partial").map(|x| x.1).collect();
-    inplace.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    inplace.sort_unstable_by(f64::total_cmp);
     let pct = |p: f64| -> f64 {
         if inplace.is_empty() {
             return 0.0;

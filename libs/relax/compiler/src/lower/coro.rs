@@ -1242,7 +1242,7 @@ pub(super) fn coroutine_transform(f: &mut Func, c: &Coro, ptr_bytes: u32, tys: &
     let mut slot_off: Vec<Option<u32>> = vec![None; ns];
     let mut off = c.up_size;
     let mut promoted: Vec<usize> = (0..ns).filter(|&s| !saved_at[s].is_empty() && variant_of[s].is_none()).collect();
-    promoted.sort_by_key(|&s| std::cmp::Reverse(f.slots[s].align.max(1)));
+    promoted.sort_unstable_by_key(|&s| (std::cmp::Reverse(f.slots[s].align.max(1)), s));
     for s in promoted {
         let a = f.slots[s].align.max(1);
         align = align.max(a);

@@ -21,7 +21,7 @@ pub(super) fn file_includes(pf: &crate::parser::ParsedFile, path: &str, exp: &Ex
     if names_include(&pf.src) {
         named.extend(crate::builtins::include_literals(&toks(pf, 0, pf.src.len() as u32, &[])).iter().map(|rel| crate::builtins::include_path(Some(path), rel)));
     }
-    named.sort(); named.dedup();
+    named.sort_unstable(); named.dedup();
     named
 }
 
@@ -35,7 +35,7 @@ pub(super) fn item_includes(pf: &crate::parser::ParsedFile, path: &str, it: &cra
     use crate::ast::ItemKind;
     if !matches!(it.kind, ItemKind::Fn(..) | ItemKind::Const(..) | ItemKind::Static(..)) { return Vec::new(); }
     let mut named: Vec<String> = exp.sites.iter().filter(|(at, _)| it.lo <= *at && *at < it.hi).map(|(_, p)| p.clone()).collect();
-    named.sort(); named.dedup();
+    named.sort_unstable(); named.dedup();
     // the expansions that name an include and were made by a call in the item (directly or
     // through the expansions their calls lie in)
     let mine: Vec<(u32, u32)> = exp.hot.iter().filter(|(_, calls)| calls.iter().any(|&c| it.lo <= c && c < it.hi)).map(|&(region, _)| region).collect();
@@ -46,7 +46,7 @@ pub(super) fn item_includes(pf: &crate::parser::ParsedFile, path: &str, it: &cra
         texts.extend(toks(pf, a, b, &[]));
     }
     named.extend(crate::builtins::include_literals(&texts).iter().map(|rel| crate::builtins::include_path(Some(path), rel)));
-    named.sort(); named.dedup();
+    named.sort_unstable(); named.dedup();
     named
 }
 

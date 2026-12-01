@@ -340,7 +340,7 @@ impl CheckAudit {
             failed = true;
         };
         let mut bodies: Vec<_> = krate.bodies.into_values().collect();
-        bodies.sort_by(|a, b| a.0.cmp(&b.0));
+        bodies.sort_unstable();
         let mut text = String::new();
         for (path, digest) in bodies { writeln!(text, "{path}\t{digest:032x}").unwrap(); }
         if let Some(key) = krate.hit {
@@ -1776,9 +1776,7 @@ fn par_map<T: Sync, R: Send>(items: &[T], jobs: usize, f: impl Fn(&T) -> R + Syn
             }).expect("check worker");
         }
     });
-    let mut v = out.into_inner().unwrap();
-    v.sort_by_key(|(i, _)| *i);
-    v.into_iter().map(|(_, r)| r).collect()
+    crate::lint::in_index_order(items.len(), out.into_inner().unwrap()).collect()
 }
 
 /// Check the selected crates; `selftest` also compiles every function (see the module doc).
@@ -2513,7 +2511,7 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     for (d, checked) in interpreted.into_inner().unwrap_or_else(|e| e.into_inner()) { unsafe { (*up).interp_ahead.insert(d, checked); } }
     if std::env::var_os("RELAX_CHECK_TIMES").is_some() { stderr_line!("relax check: owners {:.2} s, anon consts {:.2} s, bodies {:.2} s ({} jobs)", t_owners.as_secs_f64(), (t_par - t_owners).as_secs_f64(), (t_check.elapsed() - t_par).as_secs_f64(), jobs); }
     body_times_report();
-    outcomes.sort_by_key(|(i, _)| *i);
+    outcomes.sort_unstable_by_key(|(i, _)| *i);
     // owners that failed or met an unloaded module: every skipped file loaded, checked again
     // (only when some other crate's file is still skipped: else the first answer stands)
     let skipped_left = unsafe { !(&*up).prog.skipped_files.is_empty() };

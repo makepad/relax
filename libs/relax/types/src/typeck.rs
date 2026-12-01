@@ -404,36 +404,42 @@ impl Body {
         fn m<K, V>(x: &SideTable<K, V>) -> usize {
             x.heap_bytes()
         }
-        let mut add = |name: &'static str, n: usize, b: usize| {
+        macro_rules! row { ($f:ident) => { (stringify!($f), self.$f.len(), m(&self.$f)) } }
+        // (one table and one loop: every insert written out was its own copy of the map code)
+        let rows: [(&'static str, usize, usize); 44] = [
+            ("struct", 1, std::mem::size_of::<Body>()),
+            ("args", self.args.len(), t(&self.args)),
+            ("expr_ty", self.expr_ty.len(), t(&self.expr_ty)),
+            ("expr_typed", self.expr_typed.len(), self.expr_typed.heap_bytes()),
+            ("pat_ty", self.pat_ty.len(), t(&self.pat_ty)),
+            ("pat_typed", self.pat_typed.len(), self.pat_typed.heap_bytes()),
+            row!(res), row!(res_args), row!(methods), row!(binops), row!(ov_index), row!(mutable_index),
+            row!(std_index), row!(for_next), row!(for_into), row!(try_branch), row!(try_from_residual), row!(pat_res),
+            row!(pat_local), row!(hidden_types), row!(field_idx), row!(call_traits), row!(pat_derefs), row!(pat_bind_ref),
+            row!(pat_discriminant_reads), row!(fmt_named), row!(closure_expected_kinds), row!(closure_sigs), row!(inline_const_types),
+            ("adjustments", self.adjustments.len(), m(&self.adjustments) + self.adjustments.values().map(|a| a.heap_bytes()).sum::<usize>()),
+            ("user_provided_types", self.user_provided_types.len(), m(&self.user_provided_types) + self.user_provided_types.values().map(|user| {
+                std::mem::size_of_val(&**user) + user.var_kinds.capacity() * std::mem::size_of::<crate::next_solver::canonical::CanonicalVarKind>()
+            }).sum::<usize>()),
+            ("user_provided_sigs", self.user_provided_sigs.len(), m(&self.user_provided_sigs) + self.user_provided_sigs.values().map(|sig| std::mem::size_of_val(&**sig) + sig.var_kinds.capacity() * std::mem::size_of::<crate::next_solver::canonical::CanonicalVarKind>()).sum::<usize>()),
+            ("legacy_args", self.legacy_args.len(), m(&self.legacy_args) + self.legacy_args.values().map(v).sum::<usize>()),
+            ("closure_locals", self.closure_locals.len(), m(&self.closure_locals) + self.closure_locals.values().map(v).sum::<usize>()),
+            ("struct_defaults", self.struct_defaults.len(), m(&self.struct_defaults) + self.struct_defaults.values().map(v).sum::<usize>()),
+            ("min_captures", self.min_captures.len(), m(&self.min_captures) + self.min_captures.values().map(|c| v(&c.captures) + v(&c.fake_reads) + v(&c.errors) + c.captures.iter().map(|x| v(&x.place.projections)).sum::<usize>() + c.fake_reads.iter().map(|x| v(&x.0.projections)).sum::<usize>()).sum::<usize>()),
+            ("field_uses", self.field_uses.len(), t(&self.field_uses)),
+            ("struct_updates", self.struct_updates.len(), t(&self.struct_updates)),
+            ("dependencies", self.dependencies.len(), t(&self.dependencies)),
+            ("locals", self.locals.len(), t(&self.locals)),
+            ("param_pats", self.param_pats.len(), t(&self.param_pats)),
+            ("closures", self.closures.len(), t(&self.closures)),
+            ("errors", self.errors.len(), t(&self.errors) + self.errors.iter().map(|e| e.capacity()).sum::<usize>()),
+            ("deferred_misses", self.deferred_misses.len(), t(&self.deferred_misses)),
+        ];
+        for (name, n, b) in rows {
             let e = acc.entry(name).or_default();
             e.0 += n as u64;
             e.1 += b as u64;
-        };
-        add("struct", 1, std::mem::size_of::<Body>());
-        add("args", self.args.len(), t(&self.args));
-        add("expr_ty", self.expr_ty.len(), t(&self.expr_ty));
-        add("expr_typed", self.expr_typed.len(), self.expr_typed.heap_bytes());
-        add("pat_ty", self.pat_ty.len(), t(&self.pat_ty));
-        add("pat_typed", self.pat_typed.len(), self.pat_typed.heap_bytes());
-        macro_rules! maps { ($($f:ident),*) => { $( add(stringify!($f), self.$f.len(), m(&self.$f)); )* } }
-        maps!(res, res_args, methods, binops, ov_index, mutable_index, std_index, for_next, for_into, try_branch, try_from_residual, pat_res, pat_local, hidden_types, field_idx, call_traits, pat_derefs, pat_bind_ref, pat_discriminant_reads, fmt_named, closure_expected_kinds, closure_sigs, inline_const_types);
-        add("adjustments", self.adjustments.len(), m(&self.adjustments) + self.adjustments.values().map(|a| a.heap_bytes()).sum::<usize>());
-        add("user_provided_types", self.user_provided_types.len(), m(&self.user_provided_types) + self.user_provided_types.values().map(|user| {
-            std::mem::size_of_val(&**user) + user.var_kinds.capacity() * std::mem::size_of::<crate::next_solver::canonical::CanonicalVarKind>()
-        }).sum::<usize>());
-        add("user_provided_sigs", self.user_provided_sigs.len(), m(&self.user_provided_sigs) + self.user_provided_sigs.values().map(|sig| std::mem::size_of_val(&**sig) + sig.var_kinds.capacity() * std::mem::size_of::<crate::next_solver::canonical::CanonicalVarKind>()).sum::<usize>());
-        add("legacy_args", self.legacy_args.len(), m(&self.legacy_args) + self.legacy_args.values().map(v).sum::<usize>());
-        add("closure_locals", self.closure_locals.len(), m(&self.closure_locals) + self.closure_locals.values().map(v).sum::<usize>());
-        add("struct_defaults", self.struct_defaults.len(), m(&self.struct_defaults) + self.struct_defaults.values().map(v).sum::<usize>());
-        add("min_captures", self.min_captures.len(), m(&self.min_captures) + self.min_captures.values().map(|c| v(&c.captures) + v(&c.fake_reads) + v(&c.errors) + c.captures.iter().map(|x| v(&x.place.projections)).sum::<usize>() + c.fake_reads.iter().map(|x| v(&x.0.projections)).sum::<usize>()).sum::<usize>());
-        add("field_uses", self.field_uses.len(), t(&self.field_uses));
-        add("struct_updates", self.struct_updates.len(), t(&self.struct_updates));
-        add("dependencies", self.dependencies.len(), t(&self.dependencies));
-        add("locals", self.locals.len(), t(&self.locals));
-        add("param_pats", self.param_pats.len(), t(&self.param_pats));
-        add("closures", self.closures.len(), t(&self.closures));
-        add("errors", self.errors.len(), t(&self.errors) + self.errors.iter().map(|e| e.capacity()).sum::<usize>());
-        add("deferred_misses", self.deferred_misses.len(), t(&self.deferred_misses));
+        }
     }
 }
 
@@ -3585,7 +3591,7 @@ impl<'a> Fcx<'a> {
             missing.push(self.prog.syms.str(f.name).to_string());
         }
         if missing.is_empty() { return; }
-        missing.sort();
+        missing.sort_unstable();
         let len = missing.len();
         let names = match &missing[..] {
             [a] => format!("`{}`", a),
@@ -4738,7 +4744,7 @@ impl<'a> Fcx<'a> {
         if matches!(self.tcx.tys.kind(t), TyKind::Error) { return Vec::new(); }
         let mut traits = self.traits_in_scope();
         traits.extend(self.param_bound_traits(t));
-        traits.sort_by_key(|d| d.0);
+        traits.sort_unstable();
         traits.dedup();
         let mut out = Vec::new();
         for td in traits {
@@ -5069,7 +5075,7 @@ impl<'a> Fcx<'a> {
                 }
             })
             .collect();
-        close.sort();
+        close.sort_unstable();
         close.dedup();
         match close.len() {
             0 => String::new(),
@@ -9421,7 +9427,7 @@ pub fn type_name(prog: &Program, tcx: &Tcx, t: TyId) -> String {
 fn dyn_trait_names(d: DefId, autos: &[DefId], path: impl Fn(DefId) -> String) -> (String, Vec<String>) {
     let auto_only = autos.contains(&d);
     let mut names: Vec<String> = autos.iter().filter(|a| auto_only || **a != d).map(|a| path(*a)).collect();
-    names.sort();
+    names.sort_unstable();
     let head = if auto_only { names.remove(0) } else { path(d) };
     (head, names)
 }

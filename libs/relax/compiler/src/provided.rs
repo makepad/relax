@@ -1846,7 +1846,7 @@ pub(crate) fn same_layout_handles_with_reasons(prog: &Program, tcx: &Tcx, cands:
         }
     }
     let mut v: Vec<DefId> = ok.into_iter().collect();
-    v.sort_by_key(|d| d.0);
+    v.sort_unstable();
     (v, rejected)
 }
 

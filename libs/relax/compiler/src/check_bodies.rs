@@ -455,7 +455,7 @@ fn encode_blobs<'i, 'a>(index: &'i DefIndex<'a>, blobs: &[Encode<'_, 'i, 'a>]) -
     });
     // (the biggest first: the pool's workers end together)
     let mut order: Vec<usize> = (0..blobs.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(blobs[i].facts.len()), i));
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(blobs[i].facts.len()), i));
     let mut out: Vec<(usize, Encoded)> = order.iter().copied().zip(par_each(&order, |&i| {
         let blob = &blobs[i];
         let mut table = blob.extends.as_ref().map_or_else(|| FactTable::new(index), FactTable::extend);
@@ -467,7 +467,7 @@ fn encode_blobs<'i, 'a>(index: &'i DefIndex<'a>, blobs: &[Encode<'_, 'i, 'a>]) -
         let items = blob.items.and_then(|f| { let mut bytes = Vec::new(); f.encode(&mut table, &mut bytes).then_some(bytes) });
         Encoded { table, bodies, items }
     })).collect();
-    out.sort_by_key(|x| x.0);
+    out.sort_unstable_by_key(|x| x.0);
     out.into_iter().map(|x| x.1).collect()
 }
 

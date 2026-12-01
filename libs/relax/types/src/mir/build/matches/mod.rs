@@ -994,7 +994,10 @@ impl Candidate {
 
     /// Restores the invariant that or-patterns must be sorted to the end.
     fn sort_match_pairs(&mut self) {
-        self.match_pairs.sort_by_key(|pair| matches!(pair.testable_case, TestableCase::Or { .. }));
+        let (or_patterns, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.match_pairs).into_iter()
+            .partition(|pair| matches!(pair.testable_case, TestableCase::Or { .. }));
+        self.match_pairs = others;
+        self.match_pairs.extend(or_patterns);
     }
 
     /// Returns whether the first match pair of this candidate is an or-pattern.

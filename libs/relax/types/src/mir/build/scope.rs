@@ -195,7 +195,7 @@ impl DropTree {
 
         // Sort so that we only need to check the last value.
         let entry_points = &mut self.entry_points;
-        entry_points.sort();
+        entry_points.sort_unstable();
 
         for drop_idx in (0..self.drop_nodes.len()).rev() {
             let drop_node = &self.drop_nodes[drop_idx];

@@ -34,7 +34,7 @@ impl Inventory {
     }
     fn print(&self, title: &str) {
         let mut rows: Vec<_> = self.rows.iter().collect();
-        rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        rows.sort_unstable_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
         for (key, (n, at)) in rows {
             eprintln!("relax mir-borrowck: {title} {n:>6}  {key}   e.g. {at}");
         }

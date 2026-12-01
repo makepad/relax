@@ -521,7 +521,7 @@ pub fn par_each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     let jobs = crate::preload::jobs().min(items.len());
     if jobs < 2 { return items.iter().map(&f).collect(); }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut parts: Vec<(usize, R)> = crate::pool::scope(|sc| {
+    let parts: Vec<(usize, R)> = crate::pool::scope(|sc| {
         let hs: Vec<_> = (0..jobs).map(|_| sc.spawn(|| {
             let mut out = Vec::new();
             loop {
@@ -533,8 +533,16 @@ pub fn par_each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
         })).collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
-    parts.sort_by_key(|p| p.0);
-    parts.into_iter().map(|p| p.1).collect()
+    in_index_order(items.len(), parts).collect()
+}
+
+/// A parallel map's `(index, result)` pairs in index order. Every index below `n` is there once
+/// (a pool's workers claim each once), so each result goes to its slot: no sort.
+pub fn in_index_order<R>(n: usize, parts: Vec<(usize, R)>) -> impl Iterator<Item = R> {
+    debug_assert_eq!(parts.len(), n);
+    let mut slots: Vec<Option<R>> = std::iter::repeat_with(|| None).take(n).collect();
+    for (i, r) in parts { slots[i] = Some(r); }
+    slots.into_iter().map(|r| r.expect("a parallel map left an index out"))
 }
 
 /// `f` over `items` into one list in item order, in `split` pool tasks' worth of slices

@@ -366,7 +366,7 @@ pub fn discr_int(min: i128, max: i128, at_least: u32) -> (u32, bool) {
 pub fn tag_range(tags: &[u128], bytes: u32) -> (u128, u128) {
     let wmask = if bytes >= 16 { u128::MAX } else { (1u128 << (bytes * 8)) - 1 };
     let mut ts: Vec<u128> = tags.iter().map(|&v| v & wmask).collect();
-    ts.sort();
+    ts.sort_unstable();
     ts.dedup();
     if ts.is_empty() {
         ts.push(0);
@@ -1247,7 +1247,7 @@ impl Layouts {
         let nv = vfl.len();
         // the tags of inhabited variants (their discriminants, or the tags a live edit kept)
         let mut ds: Vec<i128> = (0..nv).filter(|&i| adt.repr_c || !vfl[i].iter().any(|f| f.uninhabited)).map(|i| adt.tag_for_variant(tcx, lcx.prog, i as u32).expect("existing layout variant").signed_value()).collect();
-        ds.sort();
+        ds.sort_unstable();
         let (min, max) = (ds.first().copied().unwrap_or(0), ds.last().copied().unwrap_or(0));
         // rustc_middle discr_range_of_repr; tags an in-place edit pinned keep the integer the
         // running values hold them in
@@ -1274,7 +1274,7 @@ impl Layouts {
             let u = self.univariant(lcx, fl, repr, Kind::Prefixed(min_bytes, prefix_align));
             // the first field (by offset) that is not a 1-ZST
             let mut idx: Vec<usize> = (0..fl.len()).collect();
-            idx.sort_by_key(|&i| u.offsets[i]);
+            idx.sort_unstable_by_key(|&i| (u.offsets[i], i));
             for i in idx {
                 if !fl[i].is_1zst() {
                     start_align = start_align.min(fl[i].align);

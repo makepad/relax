@@ -206,7 +206,7 @@ impl<'a> Gates<'a> {
             ItemKind::MacroRules(r) => Some((r.lo, r.hi)),
             _ => None,
         }).collect();
-        skip.sort();
+        skip.sort_unstable();
         let n = self.pf.toks.len();
         let mut i = 1;
         while i + 2 < n {
@@ -1204,7 +1204,7 @@ pub fn check_crates(prog: &Program, tcx: &crate::tcx::Tcx, crates: &[u32]) -> Ve
         if let Some(&s) = slot.get(k as usize).filter(|&&s| s != usize::MAX) { imports[s].push(i); }
     }
     let mut order: Vec<usize> = (0..uniq.len()).collect();
-    order.sort_by_key(|&s| (std::cmp::Reverse(defs[s].len()), s));
+    order.sort_unstable_by_key(|&s| (std::cmp::Reverse(defs[s].len()), s));
     // each crate's parts in the order their errors take, its bodies in slices (one big crate's
     // bodies are most of a check of it)
     let tasks: Vec<(usize, Part)> = order.iter().flat_map(|&s| {

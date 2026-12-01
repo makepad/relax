@@ -265,7 +265,7 @@ pub(crate) fn env_key(prog: &Program) -> u128 {
         // reads (vfs.rs SHARE: a second checkout of the same text checks nothing again)
         .map(|(k, v)| if k == "RELAX_VFS" { (k, crate::vfs::mounts_key_text()) } else { (k, v) })
         .collect();
-    vars.sort();
+    vars.sort_unstable();
     h.u32(vars.len() as u32);
     let trace = std::env::var_os("RELAX_CHECK_REUSE_TRACE").is_some();
     for (k, v) in vars {
@@ -1336,10 +1336,10 @@ impl Early {
         }
         let mut late = reuse.late.clone();
         late.extend(crate::sip::late_inputs());
-        late.sort();
+        late.sort_unstable();
         late.dedup();
         let mut stores: Vec<String> = crate::store::live().into_iter().map(|p| p.display().to_string()).collect();
-        stores.sort();
+        stores.sort_unstable();
         let stow = Stow::new(&reuse.anchors, reuse.checkout.as_ref(), reuse.files.iter().map(|(p, _)| p.as_str()));
         let free: Option<(Vec<_>, Vec<String>, Vec<String>)> = (|| Some((
             stow.late(&late)?,

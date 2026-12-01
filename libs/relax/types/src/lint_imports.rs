@@ -537,7 +537,7 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
             if unused.is_empty() { continue; }
             let pf = &prog.files[sc.file as usize];
             let mut snippets: Vec<String> = unused.iter().map(|&(a, b)| format!("`{}`", String::from_utf8_lossy(pf.bytes(a, b)).trim_end_matches(|c: char| c == ';' || c.is_whitespace()))).collect();
-            snippets.sort();
+            snippets.sort_unstable();
             let list = match snippets.len() {
                 1 => snippets[0].clone(),
                 2 => format!("{} and {}", snippets[0], snippets[1]),

@@ -167,7 +167,8 @@ impl Alloc {
     /// pointer).
     fn merge_frags(&mut self, ps: u64) {
         let mut i = 0;
-        self.frags.sort_by_key(|f| f.0);
+        // (one fragment per byte: every write clears its range first, so offsets are unique)
+        self.frags.sort_unstable_by_key(|f| f.0);
         while i < self.frags.len() {
             let (o, p, idx, bits) = self.frags[i];
             if idx == 0 && i + ps as usize <= self.frags.len() && (0..ps as usize).all(|k| { let f = self.frags[i + k]; f.0 == o + k as u64 && f.1 == p && f.2 as usize == k && f.3 == bits }) {

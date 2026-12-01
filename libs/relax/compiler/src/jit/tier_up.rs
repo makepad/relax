@@ -1273,7 +1273,7 @@ pub(super) unsafe fn churn_note(up: *mut Unit, id: u32, ns: u64, installed: bool
     let qlen = queue::counts()[2];
     let oldest = CHURN_QUEUED_AT.lock().unwrap().as_ref().and_then(|m| m.iter().min_by_key(|x| *x.1).map(|(i, t)| (*i, now.duration_since(*t).as_secs_f64())));
     let mut top: Vec<(&u32, &(u32, u64, u32))> = c.per.iter().collect();
-    top.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+    top.sort_unstable_by(|a, b| b.1 .1.cmp(&a.1 .1).then_with(|| a.0.cmp(b.0)));
     let total_builds: u32 = c.per.values().map(|x| x.0).sum();
     eprintln!(
         "O3-churn t={:.0}s: period {} builds ({} installed, {} dropped) {:.0} ms cpu; total {} builds of {} fns, {} retier requests; queue {} (oldest {})",

@@ -43,7 +43,7 @@ impl Session {
         paths.extend(self.failed_probes.iter().map(|(p, _)| p.clone()));
         if let Some(plan) = &self.unit.prog.demand_plan { paths.extend(plan.indexed_paths()); }
         paths.extend(crate::native_macros::paths());
-        paths.sort(); paths.dedup(); paths
+        paths.sort_unstable(); paths.dedup(); paths
     }
     pub fn file(&self, path: &str) -> Option<u32> {
         self.files.get(path).and_then(|of| of.last()).copied().or_else(|| {
@@ -108,7 +108,7 @@ impl Session {
         // (each module's version of a path)
         let mut hot: Vec<_> = files.iter().flat_map(|(p, of)| of.iter().map(move |&f| (p, f)))
             .filter(|(p, f)| p.ends_with(".rs") && own_crates.contains(&unit.prog.file_crate[*f as usize])).map(|(p, f)| (f, p.clone())).collect();
-        hot.sort_by_key(|(f, _)| *f);
+        hot.sort_unstable_by_key(|(f, _)| *f);
         let mut normalize = Vec::new();
         let mut primed = Vec::new();
         for (file, path) in hot {
@@ -234,7 +234,7 @@ impl Session {
                 (vec![p.record_error(def.file, pos, "typeck", format!("internal compiler error while type-checking {} -- Relax bug, report it", p.def_path(d)))], Vec::new())
             }
         };
-        edges.sort_by_key(|d| d.0); edges.dedup();
+        edges.sort_unstable(); edges.dedup();
         if let Some(old) = self.edges.insert(d, edges.clone()) {
             for dep in old { if let Some(v) = self.dependents.get_mut(dep.0 as usize) { v.retain(|i| *i != d.0); } }
         }
@@ -451,12 +451,12 @@ impl Session {
             self.parse_errors.remove(""); // Retry any failed crate recollection.
             // Recollect only edited crates. All package functions are rechecked because new
             // items/impls can change previously failed lookups (no old edge exists for those).
-            let mut crates: Vec<_> = rebuild.into_iter().collect(); crates.sort();
+            let mut crates: Vec<_> = rebuild.into_iter().collect(); crates.sort_unstable();
             let names: Vec<_> = crates.iter().map(|k| self.unit.prog.crates[*k as usize].name).collect();
             for (k, c) in self.unit.prog.crates.iter().enumerate() {
                 if names.contains(&c.name) && !crates.contains(&(k as u32)) { crates.push(k as u32); }
             }
-            crates.sort();
+            crates.sort_unstable();
             let mut affected = crates.clone();
             loop {
                 let n = affected.len();
@@ -467,7 +467,7 @@ impl Session {
             }
             // Consumers contain expanded syntax, so changing a macro also requires
             // reparsing dependent crates, in their original dependency/load order.
-            if macro_rebuild { crates = affected.clone(); crates.sort(); }
+            if macro_rebuild { crates = affected.clone(); crates.sort_unstable(); }
             let mut prescanned = HashMap::new();
             for &krate in &crates {
                 let old: Vec<_> = self.unit.prog.defs.iter().enumerate().filter(|(_, d)| d.krate == krate).map(|(i, _)| DefId(i as u32)).collect();
@@ -477,7 +477,7 @@ impl Session {
                 let mut texts: Vec<_> = self.files.iter().flat_map(|(p, of)| of.iter().map(move |&f| (p, f)))
                     .filter(|(_, f)| self.unit.prog.file_crate[*f as usize] == krate)
                     .filter_map(|(p, f)| self.sources.get(p).map(|t| (f, t.clone()))).collect();
-                texts.sort_by_key(|(f, _)| *f);
+                texts.sort_unstable_by_key(|(f, _)| *f);
                 let paths: Vec<_> = texts.iter().map(|(f, _)| self.unit.prog.file_paths[*f as usize].clone()).collect();
                 crate::macro_reg::clear_derive_failures(&paths);
                 if !prescanned.contains_key(&krate) {
@@ -542,7 +542,7 @@ impl Session {
             self.refresh_front();
         }
         let mut dirty: Vec<_> = dirty.into_iter().filter(|d| self.own_crates.contains(&self.unit.prog.def(*d).krate) && matches!(self.unit.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn)).collect();
-        dirty.sort_by_key(|d| d.0);
+        dirty.sort_unstable();
         if !check_bodies {
             if trace { crate::parse_work::finish().print("check startup"); }
             return;
@@ -583,7 +583,7 @@ impl Session {
             }
         }
         let mut sources = crate::source::SourceRegistry::default();
-        let mut saved: Vec<_> = self.sources.iter().collect(); saved.sort_by_key(|(p, _)| *p);
+        let mut saved: Vec<_> = self.sources.iter().collect(); saved.sort_unstable_by_key(|(p, _)| *p);
         for (path, text) in saved { sources = sources.overlay(path, text.clone().into()); }
         let eager = force_eager || !self.lazy;
         let mut probes = Vec::new();

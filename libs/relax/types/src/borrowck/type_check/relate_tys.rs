@@ -167,7 +167,8 @@ impl<'r, 'a> NllTypeRelating<'r, 'a> {
             .map(|i| (indices.and_then(|x| x.types_consts.get(i)).copied().unwrap_or(u32::MAX), false, i))
             .chain((0..a_regions.len()).map(|i| (indices.and_then(|x| x.lifetimes.get(i)).copied().unwrap_or(u32::MAX), true, i)))
             .collect();
-        order.sort_by_key(|&(full, _, _)| full);
+        // (built types first, then lifetimes, each by index: the whole tuple is that order)
+        order.sort_unstable();
         if self.ambient_variance == V::Inv {
             for &(_, region, i) in &order {
                 if region { self.relate_regions_with_variance(V::Inv, a_regions[i], b_regions[i]); }

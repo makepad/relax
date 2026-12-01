@@ -62,7 +62,7 @@ pub(crate) fn pair_items(old: &crate::parser::ParsedFile, new: &crate::parser::P
                 }
             }
         }
-        shared.sort_by_key(|&(n, a, b)| (std::cmp::Reverse(n), a, b));
+        shared.sort_unstable_by_key(|&(n, a, b)| (std::cmp::Reverse(n), a, b));
         let (mut old_done, mut new_done) = (vec![false; olds.len()], vec![false; news.len()]);
         for (_, a, b) in shared {
             if !old_done[a] && !new_done[b] {

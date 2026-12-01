@@ -409,7 +409,7 @@ pub(crate) fn capture_keys(c: &ClosureCaptures) -> Vec<(u32, String, u8)> {
         }
         (c.place.root, path, match c.info.kind { CaptureKind::ByValue => 3, CaptureKind::ByRef(k) => k as u8 })
     }).collect();
-    keys.sort(); keys
+    keys.sort_unstable(); keys
 }
 fn dump(prog: &Program, b: &Body) {
     for ce in &b.closures {

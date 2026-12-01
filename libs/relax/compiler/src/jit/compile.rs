@@ -2279,7 +2279,7 @@ pub(super) unsafe fn prepare_rir_from(up: *mut Unit, id: u32, defer: bool, lower
         let mut c: Vec<String> = snap.iter().map(|x| format!("ready {}", sig_name(u, x.0))).collect();
         c.extend(deferred.iter().map(|x| format!("deferred {}", sig_name(u, x.0))));
         c.extend(skipped.iter().map(|x| format!("skip-{} {}", x.1, sig_name(u, x.0))));
-        c.sort();
+        c.sort_unstable();
         for l in c {
             t.push_str(&l);
             t.push('\n');

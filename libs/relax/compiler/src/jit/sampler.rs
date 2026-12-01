@@ -297,7 +297,7 @@ pub(super) fn field_prof_write() {
         }
     }
     for v in by_file.values_mut() {
-        v.sort();
+        v.sort_unstable();
         let mut acc = 0u64;
         for x in v.iter_mut() {
             acc += x.1;
@@ -346,7 +346,7 @@ pub(super) fn profile_write() {
     let g = PROFILE.lock().unwrap();
     let Some(m) = g.as_ref() else { return };
     let mut rows: Vec<(&String, &(u64, bool, u32))> = m.iter().collect();
-    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
+    rows.sort_unstable_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
     let mut out = String::new();
     for (name, (n, t1, len)) in rows {
         out.push_str(&format!("{}\t{}\t{}\t{}\n", n, if *t1 { 1 } else { 0 }, len, name));
@@ -368,7 +368,7 @@ pub(super) fn profile_write() {
         }
         for (name, mut v) in by {
             if let Some(base) = dump_base(name) {
-                v.sort();
+                v.sort_unstable();
                 let s: String = v.iter().map(|(o, n)| format!("{:x} {}\n", o, n)).collect();
                 let t1 = codes.get(name).map_or(false, |c| c.1);
                 let _ = std::fs::write(format!("{}{}.prof", base, if t1 { ".t1" } else { "" }), s);
@@ -956,7 +956,7 @@ pub(super) fn tier_explain_at(u: &Unit, id: u32, place: Option<(queue::TierEntry
         // the linked code that kept its call to this twin, the clause at its link and its verdict now
         let key = u as *const Unit as usize;
         let mut kept: Vec<(u32, TwinKept)> = TWIN_KEPT_AT.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|x| x.0.0 == key && x.0.2 == id).map(|x| (x.0.1, *x.1)).collect();
-        kept.sort_by_key(|x| x.0);
+        kept.sort_unstable_by_key(|x| x.0);
         if !kept.is_empty() {
             rows.push(("twin calls kept".into(), format!("{} linked caller(s): {}", kept.len(), kept.iter().take(12).map(|&(c, why)| format!("#{} {} ({}; now {})", c, short_name(&u.fns[c as usize].name), TWIN_KEPT_NAMES[why as usize], u.twin_caller_kept(c).map_or("clean, no checks", |w| TWIN_KEPT_NAMES[w as usize]))).collect::<Vec<_>>().join(", "))));
         }

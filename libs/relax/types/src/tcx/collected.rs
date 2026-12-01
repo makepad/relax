@@ -109,8 +109,8 @@ impl Tcx {
 
     pub fn verify_collected(&self, saved_prog: &Program, prog: &Program, rebuilt: &Self) {
         assert_eq!(self.tys.ptr_bytes, rebuilt.tys.ptr_bytes, "collected Tcx pointer width differs");
-        let mut a_keys: Vec<_> = self.sigs.keys().copied().collect(); a_keys.sort_by_key(|d| d.0);
-        let mut b_keys: Vec<_> = rebuilt.sigs.keys().copied().collect(); b_keys.sort_by_key(|d| d.0);
+        let mut a_keys: Vec<_> = self.sigs.keys().copied().collect(); a_keys.sort_unstable();
+        let mut b_keys: Vec<_> = rebuilt.sigs.keys().copied().collect(); b_keys.sort_unstable();
         assert_eq!(a_keys, b_keys, "collected signature definitions differ");
         for d in a_keys {
             // Demand the same declarations on both sides, never their bodies.
@@ -137,8 +137,8 @@ impl Tcx {
                 rebuilt.tys.with_semantic_ids(|| crate::crate_image::encode(&rebuilt.$f)),
                 "collected Tcx {} differs", stringify!($f));
         )+ }; }
-        let mut a_keys: Vec<_> = self.const_tys.declaration_keys().collect(); a_keys.sort_by_key(|d| d.0);
-        let mut b_keys: Vec<_> = rebuilt.const_tys.declaration_keys().collect(); b_keys.sort_by_key(|d| d.0);
+        let mut a_keys: Vec<_> = self.const_tys.declaration_keys().collect(); a_keys.sort_unstable();
+        let mut b_keys: Vec<_> = rebuilt.const_tys.declaration_keys().collect(); b_keys.sort_unstable();
         assert_eq!(a_keys, b_keys, "collected constant definitions differ");
         for d in a_keys {
             // as for signatures: the same declarations on both sides, only those demanded
@@ -165,7 +165,7 @@ impl Tcx {
             // definition on both sides (a prefix restore keeps no entry of a dropped definition).
             let (fa, fb) = (self.const_tys.fed_types(), rebuilt.const_tys.fed_types());
             let mut extra: Vec<DefId> = fa.keys().filter(|d| !fb.contains_key(d)).copied().collect();
-            extra.sort_by_key(|d| d.0);
+            extra.sort_unstable();
             let identity = |p: &Program, d: DefId| (p.def(d).kind, p.def(d).sub, p.def_path(d));
             let moved: Vec<_> = extra.iter().filter(|d| {
                 (d.0 as usize) >= prog.defs.len() || identity(saved_prog, **d) != identity(prog, **d)
@@ -176,7 +176,7 @@ impl Tcx {
                 fa.len(), fb.len(), moved, missing);
             let common = |m: &crate::fxhash::HashMap<DefId, TyId>| {
                 let mut v: Vec<_> = m.iter().filter(|(d, _)| fb.contains_key(d)).map(|(d, t)| (*d, *t)).collect();
-                v.sort_by_key(|(d, _)| d.0); v
+                v.sort_unstable_by_key(|(d, _)| *d); v
             };
             let (ca, cb) = (common(&fa), common(&fb));
             assert_eq!(self.tys.with_semantic_ids(|| crate::crate_image::encode(&ca)),

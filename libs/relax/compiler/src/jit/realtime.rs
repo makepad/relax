@@ -994,7 +994,7 @@ pub(super) unsafe fn realtime_step_for(up: *mut Unit, budget: u64) {
             }
         }
         let mut v: Vec<(u32, usize)> = by.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let top: Vec<String> = v.iter().take(12).map(|(k, n)| format!("{} {}", u.prog.syms.str(u.prog.crates[*k as usize].name), n)).collect();
         eprintln!("relax rt: {}: the new slots by crate: {}", why, top.join(", "));
     }

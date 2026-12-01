@@ -253,7 +253,7 @@ pub(super) fn toks<'a>(pf: &'a crate::parser::ParsedFile, lo: u32, hi: u32, hole
         // expansion text: bytes outside the holes
         let mut at = lo;
         let mut hs: Vec<(u32, u32)> = holes.iter().copied().filter(|&(a, b)| a >= lo && b <= hi).collect();
-        hs.sort();
+        hs.sort_unstable();
         for (a, b) in hs {
             if a > at {
                 out.push(pf.bytes(at, a));
@@ -701,7 +701,7 @@ pub(super) fn item_keys(pf: &crate::parser::ParsedFile) -> Vec<String> {
     walk(pf, &ast.root_items, "", &derives, &mut key);
     trace_count("classify_unreached", key.iter().filter(|k| k.is_none()).count());
     let mut order: Vec<usize> = (0..ast.items.len()).collect();
-    order.sort_by_key(|&i| (ast.items[i].lo, std::cmp::Reverse(ast.items[i].hi), i));
+    order.sort_unstable_by_key(|&i| (ast.items[i].lo, std::cmp::Reverse(ast.items[i].hi), i));
     let mut holders: Vec<usize> = Vec::new();
     for i in order {
         let it = &ast.items[i];

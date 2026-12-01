@@ -368,7 +368,7 @@ impl<'a> Lcx<'a> {
                     }
                 }
                 if all_ints {
-                    merged.sort();
+                    merged.sort_unstable();
                     let mut m: Vec<(i128, i128)> = Vec::new();
                     for (lo, hi) in merged {
                         match m.last_mut() {
@@ -506,7 +506,7 @@ impl<'a> Lcx<'a> {
                 }
             }
         }
-        points.sort();
+        points.sort_unstable();
         points.dedup();
         // cells: [points[i], points[i+1] - 1], the last up to dmax; rows per cell
         let mut kids: Vec<(Vec<u32>, u32, Vec<(i128, i128)>, Vec<DRow>)> = Vec::new(); // (row ids, block, ranges, rows)
@@ -552,7 +552,7 @@ impl<'a> Lcx<'a> {
                 }
             }
         }
-        tests.sort();
+        tests.sort_unstable();
         let kc = |x: i128| x as i64;
         for (i, &(lo, hi, to)) in tests.iter().enumerate() {
             let next = if i + 1 == tests.len() { default } else { self.f.block() };

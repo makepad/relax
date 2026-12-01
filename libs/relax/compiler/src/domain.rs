@@ -1507,10 +1507,10 @@ pub(crate) fn identities(g: &crate::unitgraph::Graph, cfgs: &[crate::cfg::CfgSet
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (&c.name, &c.src_path, c.edition, c.proc_macro).hash(&mut h);
         let mut set = cfgs[ci].set.clone();
-        set.sort();
+        set.sort_unstable();
         set.hash(&mut h);
         let mut env = g.env[ci].clone();
-        env.sort();
+        env.sort_unstable();
         env.hash(&mut h);
         for (d, ext) in &c.deps {
             (ext, out.get(*d).copied().unwrap_or(0)).hash(&mut h);
@@ -1524,7 +1524,7 @@ pub(crate) fn record_loaded(ident: u64, krate: u32, c: &crate::crates::CrateUnit
     // the record is process state (see `Registry`): all of it is built in the kept heap
     let _kept = crate::zone_alloc::kept();
     let mut set = cfg.set.clone();
-    set.sort();
+    set.sort_unstable();
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     loaded.retain(|x| x.0 != ident);
     loaded.push((ident, krate, c.name.clone(), set, c.src_path.clone()));
@@ -1534,7 +1534,7 @@ pub(crate) fn record_loaded(ident: u64, krate: u32, c: &crate::crates::CrateUnit
 /// entries (features) that differ, a different source, or else a dependency (or env) that does.
 fn namesake_diff(c: &crate::crates::CrateUnit, cfg: &crate::cfg::CfgSet) -> Option<String> {
     let mut set = cfg.set.clone();
-    set.sort();
+    set.sort_unstable();
     let l = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     let other = l.iter().rev().find(|x| x.2 == c.name)?;
     if other.4 != c.src_path {
@@ -1624,7 +1624,7 @@ pub fn process_breakdown() -> String {
                 }
             }
             let mut v: Vec<_> = by.into_iter().collect();
-            v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+            v.sort_unstable_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
             for (n, (pss, size, count)) in v.into_iter().take(8) {
                 out.push_str(&format!("{n}={pss}/{size}x{count} "));
             }

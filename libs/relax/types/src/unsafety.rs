@@ -96,7 +96,7 @@ fn check_body_errors(prog: &Program, tcx: &Tcx, body: &Body) -> Vec<String> {
         }
         _ => return Vec::new(),
     }
-    v.unused.sort();
+    v.unused.sort_unstable();
     for (pos, enclosing) in std::mem::take(&mut v.unused) {
         if v.external(pos) { continue; }
         let msg = match enclosing {

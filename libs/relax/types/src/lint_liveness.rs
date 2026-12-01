@@ -169,7 +169,7 @@ fn rustc_order(reports: Vec<Report>, units: &[(u32, u32)]) -> Vec<Report> {
     for (u, &(parent, _)) in units.iter().enumerate() {
         if parent != NONE { children[parent as usize].push(u as u32); }
     }
-    for c in &mut children { c.sort_by_key(|&u| std::cmp::Reverse(units[u as usize].1)); }
+    for c in &mut children { c.sort_unstable_by_key(|&u| (std::cmp::Reverse(units[u as usize].1), u)); }
     let mut rank = vec![0u32; units.len()];
     let mut next = 0;
     // (post-order: a unit after its closures; an explicit stack, closures nest deep)

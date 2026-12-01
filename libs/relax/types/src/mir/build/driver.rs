@@ -272,7 +272,7 @@ pub fn build_all(prog: &Program, tcx: &Tcx, with_std: bool) -> usize {
     }
     for (title, h) in [("not built", &unbuilt), ("INVALID", &invalid), ("PANIC", &panicked), ("BLOCKED", &blocked), ("CONST ERROR", &const_errors)] {
         let mut rows: Vec<_> = h.counts.iter().collect();
-        rows.sort_by(|a, b| b.1.cmp(a.1));
+        rows.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         for (reason, n) in rows {
             eprintln!("relax mir-build: {title} {n:>6}  {reason}   e.g. {}", h.example.get(reason).map_or("", |s| s.as_str()));
         }

@@ -170,7 +170,7 @@ impl<'a> FileView<'a> {
 /// Plan the rewrites of `records` (one `PlannedRewrite` per file).
 pub fn plan(prog: &Program, records: &[FvRecordRaw]) -> Vec<PlannedRewrite> {
     let mut files: Vec<u32> = records.iter().map(|r| r.span.file).collect();
-    files.sort();
+    files.sort_unstable();
     files.dedup();
     let mut out = Vec::new();
     for file in files {

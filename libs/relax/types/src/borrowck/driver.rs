@@ -50,7 +50,7 @@ struct Prepared<'a> {
 fn closures_inner_first(prog: &Program, tcx: &Tcx, body: &typeck::Body) -> Vec<u32> {
     let ast = &prog.files[body.file as usize].ast;
     let mut closures: Vec<u32> = closure_children(prog, tcx, body).into_iter().filter_map(|c| match c.kind { OwnerKind::Closure(e) => Some(e.0), _ => None }).collect();
-    closures.sort_by_key(|&c| { let (lo, hi) = closure_extent(ast, c); (hi - lo, c) });
+    closures.sort_unstable_by_key(|&c| { let (lo, hi) = closure_extent(ast, c); (hi - lo, c) });
     closures
 }
 

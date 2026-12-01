@@ -257,7 +257,7 @@ pub fn goal_hist_report() {
     let g = GOAL_HIST.lock().unwrap_or_else(|e| e.into_inner());
     let Some(m) = g.as_ref() else { return };
     for (name, i, n) in [("computed-head", 0usize, 30usize), ("computed-full", 4, 30), ("root-weighted", 1, 30), ("cycle-head", 2, 30), ("cycle-head-index", 3, 12), ("rerun", 5, 40)] {
-        let mut v: Vec<_> = m[i].iter().collect(); v.sort_by(|x, y| y.1.cmp(x.1));
+        let mut v: Vec<_> = m[i].iter().collect(); v.sort_unstable_by(|x, y| y.1.cmp(x.1).then_with(|| x.0.cmp(y.0)));
         eprintln!("relax goal-hist {}: {} distinct, {} total", name, v.len(), v.iter().map(|x| *x.1).sum::<u64>());
         for (k, c) in v.into_iter().take(n) { eprintln!("relax goal-hist {} {:>9} {}", name, c, k); }
     }

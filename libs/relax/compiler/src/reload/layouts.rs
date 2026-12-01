@@ -168,7 +168,7 @@ pub(super) fn enum_edit(u: &Unit, d: DefId, old: &crate::tcx::AdtT, fresh: &crat
         let bytes = u.tcx.tys.int_info(ty).0;
         let signed = |v: u128| crate::tcx::Discr { val: v, ty, bytes }.signed_value();
         let mut by_old: Vec<usize> = (0..at.len()).collect();
-        by_old.sort_by_key(|&i| signed(running_discriminants[i]));
+        by_old.sort_unstable_by_key(|&i| (signed(running_discriminants[i]), i));
         if let Some(w) = by_old.windows(2).find(|w| signed(fresh_discriminants[at[w[0]]]) >= signed(fresh_discriminants[at[w[1]]])) {
             return Err(format!("enum `{}`: the running variants' discriminants change their order (`{}` is no longer below `{}`); values kept in that order (a sorted list, a `BTreeMap`) would be out of it -- restart the app", name, u.prog.syms.str(old.variants[w[0]].name), u.prog.syms.str(old.variants[w[1]].name)));
         }
@@ -817,7 +817,7 @@ pub(super) fn holders_note(u: &Unit, d: DefId) -> String {
         def_name(&u.prog, s)
     };
     let mut names: Vec<String> = u.statics.keys().chain(u.tls_places.keys()).filter(|&&s| u.tcx.const_ty(&u.prog, s).is_some_and(|t| ty_mentions(u, t, &[d], 0))).map(|&s| named(s)).collect();
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     if names.is_empty() {
         return String::new();

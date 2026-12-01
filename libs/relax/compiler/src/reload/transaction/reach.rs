@@ -651,7 +651,7 @@ pub(super) fn dependent_consts(u: &mut Unit, const_defs: &[DefId], fresh_consts:
                 }
             }
         }
-        cands.sort_by_key(|d| d.0);
+        cands.sort_unstable();
         cands.dedup();
         for c in cands {
             if !visible_crates[u.prog.def(c).krate as usize] { continue; }

@@ -219,7 +219,7 @@ impl Fcx<'_> {
             CastError::UnknownCastPtrKind | CastError::UnknownExprPtrKind => self.err(lo, "E0641: cannot cast to a pointer of an unknown kind".to_string()),
             CastError::PtrPtrAddingAutoTrait(added) => {
                 let mut names: Vec<String> = added.iter().map(|d| self.prog.def_path(*d)).collect();
-                names.sort();
+                names.sort_unstable();
                 self.err(lo, format!("E0804: cannot add {} to dyn bound via pointer cast", names.join(", ")));
             }
         }

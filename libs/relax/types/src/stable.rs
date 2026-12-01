@@ -305,7 +305,7 @@ fn type_into(prog: &Program, tcx: &Tcx, t: TyId, h: &mut Sip128, depth: u32) {
             }
             let mut auto_ids = Vec::new();
             for ad in tcx.tys.list(*autos) { let mut id = Sip128::new(); def_ident(prog, *ad, &mut id); auto_ids.push(id.finish128()); }
-            auto_ids.sort();
+            auto_ids.sort_unstable();
             h.u32(auto_ids.len() as u32);
             for id in auto_ids { h.u128(id); }
         }
@@ -559,7 +559,7 @@ pub fn report_fingerprints(prog: &Program, codegen_id: u128) {
             let ci = &prog.crates[c];
             if mode == "features" {
                 let mut f: Vec<&str> = ci.cfg.set.iter().map(|x| x.as_str()).collect();
-                f.sort();
+                f.sort_unstable();
                 let deps: Vec<String> = ci.deps.iter().map(|(n, d)| format!("{}={}", prog.syms.str(*n), prog.syms.str(prog.crates[*d as usize].name))).collect();
                 eprintln!("relax cache: crate {:032x} {} [{}] deps [{}]", fp, prog.syms.str(ci.name), f.join(" "), deps.join(" "));
             } else {

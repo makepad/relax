@@ -336,7 +336,7 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     const CHUNK: usize = 64;
-    let mut parts: Vec<(usize, Vec<R>)> = crate::pool::scope(|sc| {
+    let parts: Vec<(usize, Vec<R>)> = crate::pool::scope(|sc| {
         let hs: Vec<_> = (0..jobs)
             .map(|_| {
                 sc.spawn(|| {
@@ -347,7 +347,7 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
                             break;
                         }
                         let end = (k + CHUNK).min(items.len());
-                        out.push((k, items[k..end].iter().map(|x| f(x)).collect::<Vec<R>>()));
+                        out.push((k / CHUNK, items[k..end].iter().map(|x| f(x)).collect::<Vec<R>>()));
                     }
                     out
                 })
@@ -355,8 +355,7 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
             .collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
-    parts.sort_by_key(|p| p.0);
-    parts.into_iter().flat_map(|p| p.1).collect()
+    crate::lint::in_index_order(items.len().div_ceil(CHUNK), parts).flatten().collect()
 }
 
 /// The definitions an addition has before its headers and ADTs are lowered on the pool.
@@ -1149,7 +1148,7 @@ impl Tcx {
         } else if loaded {
             let mut items: Vec<DefId> = self.contracts_waiting.iter().copied().filter(sees).collect();
             items.extend_from_slice(defs);
-            items.sort_unstable_by_key(|d| d.0);
+            items.sort_unstable();
             items.dedup();
             self.collect_nominal_region_contracts(cx, prog, items.into_iter());
         } else {
@@ -2818,7 +2817,7 @@ impl Tcx {
                 }
             }
         }
-        autos.sort_by_key(|d| d.0);
+        autos.sort_unstable();
         autos.dedup();
         // hir_ty_lowering/dyn_trait.rs: at most one non-auto trait (E0225)
         let mut principals = 0;

@@ -778,11 +778,21 @@ pub fn bailing() -> bool {
 /// an install. `f` may not run what `forbid_in_publish` guards; doing so panics.
 #[track_caller]
 pub fn publish<R>(f: impl FnOnce() -> R) -> R {
-    request(std::panic::Location::caller(), Class::Publish, None, false, false, move || {
+    let site = std::panic::Location::caller();
+    let mut f = Some(f);
+    let mut out: Option<R> = None;
+    publish_dyn(site, &mut || out = Some((f.take().unwrap())()));
+    out.unwrap()
+}
+
+/// `publish`, one copy for every closure.
+fn publish_dyn(site: &'static std::panic::Location<'static>, run: &mut dyn FnMut()) {
+    let ran = request_dyn(site, Class::Publish, None, false, false, &mut || {
         let _p = Publishing::enter(PUB_STRICT);
-        f()
-    })
-    .unwrap()
+        run()
+    });
+    // (no deadline and nothing to yield to: it ran)
+    assert!(ran, "relax: a publish came back unserved");
 }
 
 /// `publish` for the take of a background build (rule I-PURE): Err when `f` reached an operation
@@ -791,21 +801,30 @@ pub fn publish<R>(f: impl FnOnce() -> R) -> R {
 /// there): it runs as it is, unguarded.
 #[track_caller]
 pub fn publish_or_bail<R>(f: impl FnOnce() -> R) -> Result<R, PublishBail> {
-    if is_owner() || CHILD.load(Ordering::Relaxed) {
-        return Ok(f());
-    }
     let site = std::panic::Location::caller();
+    let mut f = Some(f);
+    let mut out: Option<R> = None;
+    publish_or_bail_dyn(site, &mut || out = Some((f.take().unwrap())()))?;
+    Ok(out.unwrap())
+}
+
+/// `publish_or_bail`, one copy for every closure.
+fn publish_or_bail_dyn(site: &'static std::panic::Location<'static>, run: &mut dyn FnMut()) -> Result<(), PublishBail> {
+    if is_owner() || CHILD.load(Ordering::Relaxed) {
+        run();
+        return Ok(());
+    }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        request(site, Class::Publish, None, false, false, move || {
+        let ran = request_dyn(site, Class::Publish, None, false, false, &mut || {
             let _p = Publishing::enter(PUB_BAIL);
             let _ = take_needs();
             let _clear = ClearNeeds;
-            f()
-        })
-        .unwrap()
+            run()
+        });
+        assert!(ran, "relax: a publish came back unserved");
     }));
     match r {
-        Ok(r) => Ok(r),
+        Ok(()) => Ok(()),
         Err(p) => match p.downcast::<PublishBail>() {
             Ok(b) => Err(*b),
             Err(p) => resume_said(p),
@@ -1114,24 +1133,33 @@ pub fn call_within<R>(class: Class, ms: u64, f: impl FnOnce() -> R) -> Option<R>
     request(std::panic::Location::caller(), class, Some(std::time::Instant::now() + std::time::Duration::from_millis(ms.max(2))), false, ms == 0, f)
 }
 
+/// `request_dyn` for a closure's result. Generic only here: `f` is compiled once, in the closure
+/// both the owner's own path and the queued one call.
+#[inline]
 fn request<R>(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, yields: bool, probe: bool, f: impl FnOnce() -> R) -> Option<R> {
-    forbid_in_publish("a request", u32::MAX);
-    debug_assert!(!NO_WAIT.try_with(|n| n.get()).unwrap_or(false), "relax: a request to the compiler's owner on a JIT call's path (rule I-CALL: rt_hot waits for nothing)");
-    if is_owner() || CHILD.load(Ordering::Relaxed) {
-        return Some(f());
-    }
-    let mut out: Option<R> = None;
     let mut f = Some(f);
-    let mut run = || out = Some((f.take().unwrap())());
-    if !request_dyn(site, class, deadline, yields, probe, &mut run) {
+    let mut out: Option<R> = None;
+    if !request_dyn(site, class, deadline, yields, probe, &mut || out = Some((f.take().unwrap())())) {
         return None;
     }
     Some(out.unwrap())
 }
 
-/// `request` past its owner fast path, for every result type (one copy, not one per caller's
-/// closure): false when the request was withdrawn or given back, and the caller asks again.
+/// Runs `run` on the owner, for every caller and result type (one copy): at once on the owner,
+/// queued from any other thread. False when the request was withdrawn or given back (`run` did not
+/// run), and the caller asks again.
 fn request_dyn(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, yields: bool, probe: bool, run: &mut dyn FnMut()) -> bool {
+    forbid_in_publish("a request", u32::MAX);
+    debug_assert!(!NO_WAIT.try_with(|n| n.get()).unwrap_or(false), "relax: a request to the compiler's owner on a JIT call's path (rule I-CALL: rt_hot waits for nothing)");
+    if is_owner() || CHILD.load(Ordering::Relaxed) {
+        run();
+        return true;
+    }
+    request_queued(site, class, deadline, yields, probe, run)
+}
+
+/// `request_dyn` past the owner's own path.
+fn request_queued(site: &'static std::panic::Location<'static>, class: Class, deadline: Option<std::time::Instant>, yields: bool, probe: bool, run: &mut dyn FnMut()) -> bool {
     assert_no_leaf("a request to the compiler's owner");
     // the owner may wait for that read to take a front write: a waited request here deadlocks
     debug_assert!(!crate::run::capturing(), "relax: an owner request from the collected capture under its front read ({site})");
@@ -1295,17 +1323,22 @@ pub fn post(class: Class, f: impl FnOnce() + Send + 'static) {
 /// owner hands itself for later, after the requests waiting now.
 #[track_caller]
 pub fn post_queued(class: Class, f: impl FnOnce() + Send + 'static) {
+    let mut f = Some(f);
+    post_dyn(std::panic::Location::caller(), class, Box::new(move || (f.take().unwrap())()));
+}
+
+/// `post_queued`, one copy for every closure.
+fn post_dyn(site: &'static std::panic::Location<'static>, class: Class, mut run: Box<dyn FnMut() + Send>) {
     if CHILD.load(Ordering::Relaxed) {
-        f();
+        run();
         return;
     }
     start();
-    let mut f = Some(f);
-    let run: Box<dyn FnMut()> = Box::new(move || (f.take().unwrap())());
+    let run: Box<dyn FnMut()> = run;
     let req = Box::new(Req {
         run: Box::into_raw(run),
         class,
-        site: std::panic::Location::caller(),
+        site,
         from: me(),
         bg: is_background_request(class),
         ctx: std::ptr::null(),

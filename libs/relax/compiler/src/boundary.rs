@@ -110,7 +110,7 @@ pub(crate) fn options(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, cra
     // lists covers the type wherever it crosses
     let covered = target.map(|_| crates.iter().flat_map(|&k| crate::provided::option_listed_types(prog, tcx, k)).collect());
     let mut rows: Vec<_> = crates.iter().flat_map(|&k| crate::provided::option_entry_rows(prog, tcx, k, covered.as_ref())).collect();
-    rows.sort();
+    rows.sort_unstable();
     let missing = rows.len();
     let target = target.map_or(String::new(), |t| format!(" ({t})"));
     rows.push(format!("relax check --boundary options{target}: {} missing Option entries in {} provided crates", missing, crates.len()));
@@ -425,7 +425,7 @@ pub fn run(up: *mut Unit, root: u32) -> (String, usize) {
     use std::fmt::Write;
     let _ = writeln!(out, "# boundary audit: provided crates {}", a.crates.iter().map(|c| u.prog.syms.str(u.prog.crates[*c as usize].name).to_string()).collect::<Vec<_>>().join(", "));
     let _ = writeln!(out, "# lowered {} JIT-side bodies ({} failed to lower)", lowered, failed);
-    fails.sort();
+    fails.sort_unstable();
     for f in &fails {
         let _ = writeln!(out, "{}", f);
     }
@@ -497,7 +497,7 @@ pub fn run(up: *mut Unit, root: u32) -> (String, usize) {
     for (_, pc) in u.provided.iter() {
         let _ = writeln!(out, "# relax_api {}: {} ops, {} handles, {} plain", pc.name, pc.shims.len(), pc.types.len(), pc.layouts.len());
     }
-    entry_bad.sort();
+    entry_bad.sort_unstable();
     let _ = writeln!(out, "# relax_api entries without a matching fn: {}", entry_bad.len());
     for e in &entry_bad {
         let _ = writeln!(out, "{}", e);
@@ -511,7 +511,7 @@ pub fn run(up: *mut Unit, root: u32) -> (String, usize) {
             }
         }
     }
-    unreached.sort();
+    unreached.sort_unstable();
     let _ = writeln!(out, "# relax_api ops no body reaches: {}", unreached.len());
     for e in &unreached {
         let _ = writeln!(out, "{}", e);
@@ -962,7 +962,7 @@ pub fn statics(u: &Unit, registered: &[String], allowed: &[(String, String)], al
             }
         }
         let mut stale: Vec<&String> = pc.loader.keys().filter(|key| !named.contains(key.as_str())).collect();
-        stale.sort();
+        stale.sort_unstable();
         for key in stale {
             failed += 1;
             let _ = writeln!(rows, "loader\tFAIL\t{key}\tmarked #[relax_api(loader)] in {}, but no fn or static of this source has that path: the mark keeps nothing back", pc.name);

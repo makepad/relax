@@ -1422,7 +1422,7 @@ pub fn finish(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: impl FnO
     // the crates on the pool, the biggest first
     let traits: Vec<HashSet<DefId>> = crates.iter().map(|c| traits.remove(&c.krate).unwrap_or_default()).collect();
     let mut order: Vec<usize> = (0..crates.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(crates[i].defs.len()), i));
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(crates[i].defs.len()), i));
     // Like rustc's layout_of, cached cycle stand-ins suppress repeat E0391 reports from
     // later items/lints; fresh per-item tables could report the same cycle again.
     let lay = crate::layout::Layouts::new();
@@ -1444,7 +1444,7 @@ pub fn finish(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: impl FnO
         if let Some((i, candidates)) = d { deferred.push(Deferred { krate: crates[i].krate, traits: traits[i].clone(), candidates }); }
     }
     pt.report(crates.len());
-    deferred.sort_by_key(|d| d.krate);
+    deferred.sort_unstable_by_key(|d| d.krate);
     deferred
 }
 
