@@ -2291,7 +2291,7 @@ pub fn simplify(options: &relax_session::Options, f: &mut Func, ro: Option<RoRea
             changed |= fold_equal_arms(f);
         }
         if if_conv_on(options) {
-            changed |= if_convert(f, !opt_off(options, "-ifspec"));
+            changed |= if_convert(f, !opt_off(options, "-ifspec"), !opt_off(options, "-ifchain"));
         }
         changed |= merge_blocks(f);
         if thread_on(options) && !opt_off(options, "-phisel") {
@@ -5032,23 +5032,226 @@ enum ArmSrc {
     I(Inst),
 }
 
-pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
+/// With `chain` (RELAX_OPT=-ifchain turns it off) a lexicographic comparison of keys in memory (a
+/// tuple's or a derived `Ord`'s `a.0 < b.0 || a.0 == b.0 && a.1 < b.1 ..`) becomes one block.
+/// The wider rules hold for a branch on `==` or a strict order of two loaded values that the
+/// function compares both ways, whose arms order another pair and compare no constant:
+/// conversions repeat until none applies, so each inner choice becomes an arm of the one around
+/// it; an arm of copies may have other predecessors (the exit two levels share); copies through
+/// an arm's own temporaries are followed; and an arm may load what is shown readable at the
+/// branch (`readable_at`). Every other branch keeps the narrow rules: with the wider ones,
+/// ladders of compares with constants (character classes), equality-only chains (hash keys) and
+/// one-key compares and range checks ran 8 to 23% slower in lexer, glyph cache and shaping loops.
+pub fn if_convert(f: &mut Func, spec_on: bool, chain: bool) -> bool {
+    let chain = chain && spec_on;
+    let mut changed = false;
+    // a round that converts removes a branch: this ends. Later rounds only continue a chain
+    let mut first = true;
+    loop {
+        let (any, chained) = if_convert_round(f, spec_on, chain, first);
+        changed |= any;
+        if !chained {
+            return changed;
+        }
+        first = false;
+    }
+}
+
+/// A read of `[base + at, +len)` bounds the wanted `[base + off, +size)`: (from below, from
+/// above). Both together, on reads of one base value, show it readable: memory is unmapped in
+/// whole pages of at least 4096 bytes, and a span from the lower read's first byte to the upper
+/// one's last that is shorter than a page has no page of its own in between.
+fn read_bounds(off: i64, size: i64, at: i64, len: i64) -> (bool, bool) {
+    const NEAR: i64 = 2000;
+    let (end, want) = (at + len, off + size);
+    (at <= off && off - at < NEAR, end >= want && end - want < NEAR)
+}
+
+/// What an instruction reads through a base register at a constant offset: (base, offset, bytes).
+fn base_read(i: &Inst) -> Option<(VReg, i64, i64)> {
+    match *i {
+        Inst::Load(m, _, a, o) => Some((a, o as i64, mem_size(m) as i64)),
+        Inst::VLoad(_, a, o) => Some((a, o as i64, 16)),
+        Inst::Copy(_, a, len) if len > 0 => Some((a, 0, len as i64)),
+        _ => None,
+    }
+}
+
+/// Memory read before one of these may be unmapped after it: a call (it may free), or an access
+/// that orders this thread with others (one of them may then free).
+fn may_unmap(i: &Inst) -> bool {
+    matches!(i, Inst::Call(..) | Inst::AtomicLoad(..) | Inst::AtomicStore(..) | Inst::AtomicRmw(..) | Inst::AtomicCas(..) | Inst::Fence(..))
+}
+
+/// Whether `[base + off, +size)` may be read at the end of block `bi`, whose two ways lead
+/// straight to `j` through blocks that write no memory and call nothing:
+/// - `base` is a parameter dereferenceable that far for the whole call;
+/// - `j` reads it whatever way was taken, before anything that could unmap it;
+/// - on every path to the end of `bi` it was read (`read_bounds`) since the last instruction that
+///   could unmap it, through `base` or through the register `base` is only ever a copy of.
+fn readable_at(f: &Func, bi: usize, j: usize, base: VReg, off: i64, size: i64) -> bool {
+    let end = off + size;
+    let deref = |v: VReg| off >= 0 && f.deref.iter().any(|(p, sz)| *p == v && end <= *sz as i64);
+    // a parameter no instruction assigns: the value `deref` speaks of
+    let single_param = |v: VReg| f.params.contains(&v) && !f.blocks.iter().any(|b| b.insts.iter().any(|i| { let mut d = false; for_defs(i, |x| d |= x == v); d }));
+    if deref(base) && single_param(base) {
+        return true;
+    }
+    let (mut lo, mut hi) = (false, false);
+    for i in &f.blocks[j].insts {
+        if may_unmap(i) {
+            break;
+        }
+        if let Some((a, at, len)) = base_read(i) {
+            if a == base {
+                let (l, h) = read_bounds(off, size, at, len);
+                lo |= l;
+                hi |= h;
+                if lo && hi {
+                    return true;
+                }
+            }
+        }
+        let mut redefined = false;
+        for_defs(i, |d| redefined |= d == base);
+        if redefined {
+            break;
+        }
+    }
+    // `base`'s source, when every definition of it is a copy of that one register
+    let mut source: Option<Option<VReg>> = if f.params.contains(&base) { Some(None) } else { None };
+    for b in &f.blocks {
+        for i in &b.insts {
+            let mut d = false;
+            for_defs(i, |x| d |= x == base);
+            if d {
+                let s = match *i {
+                    Inst::Mov(_, s) if s != base => Some(s),
+                    _ => None,
+                };
+                source = Some(match source {
+                    None => s,
+                    Some(old) if old == s => s,
+                    Some(_) => None,
+                });
+            }
+        }
+    }
+    let source = source.flatten();
+    // a must-dataflow: the two registers hold one value; each has a lower / upper read bound
+    const EQ: u8 = 1;
+    const BASE: u8 = 2 | 4;
+    const SRC: u8 = 8 | 16;
+    let transfer = |mut s: u8, block: &Block| -> u8 {
+        for i in &block.insts {
+            if may_unmap(i) {
+                s &= EQ;
+            } else if let Some((a, at, len)) = base_read(i) {
+                let (l, h) = read_bounds(off, size, at, len);
+                let bits = l as u8 | (h as u8) << 1;
+                if a == base {
+                    s |= bits << 1;
+                    if s & EQ != 0 {
+                        s |= bits << 3;
+                    }
+                } else if Some(a) == source {
+                    s |= bits << 3;
+                    if s & EQ != 0 {
+                        s |= bits << 1;
+                    }
+                }
+            }
+            for_defs(i, |d| {
+                if Some(d) == source {
+                    s &= !(EQ | SRC);
+                } else if d == base {
+                    s = match *i {
+                        Inst::Mov(_, from) if Some(from) == source => (s & SRC) | (s & SRC) >> 2 | EQ,
+                        _ => s & !(EQ | BASE),
+                    };
+                }
+            });
+        }
+        s
+    };
+    let reach = reachable(f);
+    let n = f.blocks.len();
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (k, b) in f.blocks.iter().enumerate() {
+        if reach[k] {
+            for t in b.term.succs() {
+                preds[t as usize].push(k as u32);
+            }
+        }
+    }
+    // at entry only a dereferenceable parameter the source names is known
+    let entry = match source {
+        Some(s) if deref(s) && single_param(s) => SRC,
+        _ => 0,
+    };
+    let mut out = vec![EQ | BASE | SRC; n];
+    let mut queued = reach.clone();
+    let mut work: Vec<usize> = (0..n).rev().filter(|&k| reach[k]).collect();
+    while let Some(k) = work.pop() {
+        queued[k] = false;
+        let start = if k == 0 { entry } else { EQ | BASE | SRC };
+        let input = preds[k].iter().fold(start, |s, &p| s & out[p as usize]);
+        let s = transfer(input, &f.blocks[k]);
+        if s != out[k] {
+            out[k] = s;
+            for t in f.blocks[k].term.succs() {
+                if !queued[t as usize] {
+                    queued[t as usize] = true;
+                    work.push(t as usize);
+                }
+            }
+        }
+    }
+    out[bi] & BASE == BASE
+}
+
+/// One pass over the branches: (converted any, converted one under the chain rules). The first
+/// round converts under either set of rules, a later one under the chain's only.
+fn if_convert_round(f: &mut Func, spec_on: bool, chain: bool, first: bool) -> (bool, bool) {
     const MAX_MOVS: usize = 3;
     // cheap pure instructions an arm may compute into its own temporaries (speculated: they run on
     // both paths): an `Ordering` built from a compare (`if a < b { -1 } else { (a != b) as i8 }`)
     const MAX_SPEC: usize = 6;
+    // a comparison chain's compares, selects and key loads (three keys: about 12), and its loads
+    const MAX_CHAIN: usize = 16;
+    const MAX_LOADS: usize = 4;
+    let max_arm = MAX_MOVS + if chain { MAX_CHAIN } else { MAX_SPEC };
     let n = f.blocks.len();
     if n < 3 {
-        return false;
+        return (false, false);
     }
     // some branch must lead to a short block that jumps on (an arm)
     let short = |x: u32| {
         let a = &f.blocks[x as usize];
-        matches!(a.term, Term::Jump(_)) && a.insts.len() <= MAX_MOVS + MAX_SPEC
+        matches!(a.term, Term::Jump(_)) && a.insts.len() <= max_arm
     };
     if !f.blocks.iter().any(|b| matches!(b.term, Term::Branch(_, t, e) if t != e && (short(t) || short(e)))) {
-        return false;
+        return (false, false);
     }
+    // the chain rules need a pair of values compared both for equality and strictly: without one
+    // (most functions) none of their work below is done
+    let pair = |a: VReg, b: VReg| (a.0.min(b.0), a.0.max(b.0));
+    let ordered = |cc: Cond| match cc {
+        Cond::Eq | Cond::Ne => 1,
+        Cond::Lt | Cond::Gt => 2,
+        Cond::Le | Cond::Ge => 0,
+    };
+    let chain = chain && {
+        let mut seen: std::collections::HashMap<(u32, u32), u8> = Default::default();
+        f.blocks.iter().flat_map(|b| &b.insts).any(|i| match *i {
+            Inst::ICmp(cc, _, _, a, b) if ordered(cc) != 0 => {
+                let kinds = seen.entry(pair(a, b)).or_default();
+                *kinds |= ordered(cc);
+                *kinds == 3
+            }
+            _ => false,
+        })
+    };
     let reach = reachable(f);
     let mut npred = vec![0u32; n];
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -5074,12 +5277,66 @@ pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
             nuse[u.0 as usize] += 1;
         }
     }
+    // (a block an earlier round left dead no longer counts for a chain)
+    let (mut cdef, mut cuse) = (ndef.clone(), nuse.clone());
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !chain || reach[bi] {
+            continue;
+        }
+        for i in &b.insts {
+            for_defs(i, |d| cdef[d.0 as usize] -= 1);
+            for_uses(i, |u| cuse[u.0 as usize] -= 1);
+        }
+        term_uses(&b.term, &mut tu);
+        for u in tu.drain(..) {
+            cuse[u.0 as usize] -= 1;
+        }
+    }
     // integer constants (single definitions): a threaded branch may compare the choice to them
     let mut const_vreg = vec![false; nv];
     for b in &f.blocks {
         for i in &b.insts {
             if let Inst::Iconst(d, _) = i {
                 const_vreg[d.0 as usize] = ndef[d.0 as usize] == 1;
+            }
+        }
+    }
+    // compare outcomes (single definitions): a chain's copies of them are part of the choice;
+    // `keys`, the pair of a compare a chain may branch on: two loaded values that the function
+    // compares for equality and strictly
+    let constant_compare = |i: &Inst| matches!(i, Inst::ICmpI(..)) || matches!(i, Inst::ICmp(_, _, _, a, b) if const_vreg.get(a.0 as usize) == Some(&true) || const_vreg.get(b.0 as usize) == Some(&true));
+    let (mut outcome, mut keys, mut loaded) = (vec![false; nv], vec![None; nv], vec![false; nv]);
+    // per pair of loaded values: 1 compared for equality, 2 compared strictly
+    let mut compared: std::collections::HashMap<(u32, u32), u8> = Default::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if !chain || !reach[bi] {
+            continue;
+        }
+        for i in &b.insts {
+            if let Inst::Load(_, d, ..) | Inst::LoadX(_, d, ..) = i {
+                loaded[d.0 as usize] = cdef[d.0 as usize] == 1;
+            }
+        }
+    }
+    for second in [false, true] {
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if !chain || !reach[bi] {
+                continue;
+            }
+            for i in &b.insts {
+                match *i {
+                    Inst::ICmp(cc, _, d, a, b) if loaded[a.0 as usize] && loaded[b.0 as usize] => {
+                        if !second {
+                            *compared.entry(pair(a, b)).or_default() |= ordered(cc);
+                        } else if cdef[d.0 as usize] == 1 && ordered(cc) != 0 && compared.get(&pair(a, b)) == Some(&3) {
+                            keys[d.0 as usize] = Some(pair(a, b));
+                        }
+                    }
+                    _ => {}
+                }
+                if let Inst::ICmp(_, _, d, ..) | Inst::ICmpI(_, _, d, ..) = *i {
+                    outcome[d.0 as usize] = cdef[d.0 as usize] == 1;
+                }
             }
         }
     }
@@ -5091,10 +5348,14 @@ pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
     let speculatable = |i: &Inst| matches!(i, Inst::ICmp(..) | Inst::ICmpI(..) | Inst::Sel(..) | Inst::FUnary(FUn::Neg, ..));
     // an arm: (speculated temporaries, copies (dest, source or constant), join) when block x is
     // cheap temporaries (single-def, read only in x) then copies / constants into its results and a
-    // jump, entered only from the branch
-    let arm = |f: &Func, npred: &[u32], x: u32| -> Option<(Vec<Inst>, Vec<(VReg, ArmSrc)>, u32)> {
+    // jump, entered only from the branch (with chains, an arm of copies alone may have other
+    // predecessors: it stays for them)
+    let arm = |f: &Func, npred: &[u32], x: u32, chain: bool| -> Option<(Vec<Inst>, Vec<(VReg, ArmSrc)>, u32)> {
+        let (ndef, nuse) = if chain { (&cdef, &cuse) } else { (&ndef, &nuse) };
+        let max_arm = MAX_MOVS + if chain { MAX_CHAIN } else { MAX_SPEC };
         let b = &f.blocks[x as usize];
-        if npred[x as usize] != 1 || b.insts.len() > MAX_MOVS + MAX_SPEC {
+        let shared = chain && npred[x as usize] > 1;
+        if (npred[x as usize] != 1 && !shared) || b.insts.len() > max_arm {
             return None;
         }
         // a block an earlier conversion rewrote holds its fresh temporaries (vregs made after the
@@ -5121,7 +5382,19 @@ pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
                 None => local_uses.push((u, 1)),
             });
         }
-        for i in &b.insts {
+        // copies into the arm's own temporaries, followed to their sources: (temporary, source)
+        let mut forwarded: Vec<(VReg, VReg)> = Vec::new();
+        for (k, i) in b.insts.iter().enumerate() {
+            let followed;
+            let i = if forwarded.is_empty() {
+                i
+            } else {
+                // (a forwarded temporary has one definition, the copy: only reads of it change)
+                let mut x = i.clone();
+                x.vregs_mut(|v| *v = forwarded.iter().find(|e| e.0 == *v).map_or(*v, |e| e.1));
+                followed = x;
+                &followed
+            };
             let mut defs = Vec::new();
             for_defs(i, |d| defs.push(d));
             let temp = defs.len() == 1 && {
@@ -5131,8 +5404,24 @@ pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
                 let (nd, nu) = (ndef.get(d.0 as usize).copied().unwrap_or(1), nuse.get(d.0 as usize).copied().unwrap_or(1));
                 nd == 1 && nu > 0 && local_uses.iter().any(|e| e.0 == d && e.1 == nu)
             };
+            if chain {
+                if let Inst::Mov(d, s) = *i {
+                    if matches!(f.vregs[d.0 as usize], Cls::I | Cls::F32 | Cls::F64) {
+                        let reads = |u: &Inst| { let mut r = false; for_uses(u, |v| r |= v == d); r };
+                        // a source a later instruction writes would change under the reader
+                        let kept = !b.insts[k + 1..].iter().any(|u| { let mut w = false; for_defs(u, |v| w |= v == s); w });
+                        if temp && kept && b.insts[..k].iter().all(|u| !reads(u)) {
+                            forwarded.push((d, s));
+                        } else if d != s {
+                            mv.push((d, ArmSrc::V(s)));
+                        }
+                        continue;
+                    }
+                }
+            }
             match i {
                 _ if temp && speculatable(i) && mv.is_empty() => spec.push(i.clone()),
+                Inst::Load(..) if chain && temp && mv.is_empty() => spec.push(i.clone()),
                 Inst::Iconst(..) if temp && mv.is_empty() => spec.push(i.clone()),
                 Inst::Mov(d, s) if d != s && matches!(f.vregs[d.0 as usize], Cls::I | Cls::F32 | Cls::F64) => mv.push((*d, ArmSrc::V(*s))),
                 Inst::Iconst(d, k) if f.vregs[d.0 as usize] == Cls::I => mv.push((*d, ArmSrc::K(*k))),
@@ -5142,12 +5431,18 @@ pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
                 _ => return None,
             }
         }
-        if spec.len() > MAX_SPEC || mv.len() > MAX_MOVS || (!spec_on && (!spec.is_empty() || mv.iter().any(|(_, s)| !matches!(s, ArmSrc::V(_))))) {
+        if spec.len() > if chain { MAX_CHAIN } else { MAX_SPEC } || mv.len() > MAX_MOVS || (!spec_on && (!spec.is_empty() || mv.iter().any(|(_, s)| !matches!(s, ArmSrc::V(_))))) {
+            return None;
+        }
+        // a shared arm stays: its loads would run twice on the ways that still enter it
+        if shared && spec.iter().any(|i| matches!(i, Inst::Load(..))) {
             return None;
         }
         Some((spec, mv, j))
     };
-    let mut changed = false;
+    // the narrow rules' predecessor counts: an arm taken stays counted out, a join keeps its own
+    let mut narrow_pred = npred.clone();
+    let (mut changed, mut chained_any) = (false, false);
     for bi in 0..n {
         if !reach[bi] {
             continue;
@@ -5156,12 +5451,28 @@ pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
             Term::Branch(c, t, e) if t != e && t as usize != bi && e as usize != bi => (c, t, e),
             _ => continue,
         };
-        let (st, mt0, se, me0, j) = match (arm(f, &npred, t), arm(f, &npred, e)) {
-            (Some((st, mt, jt)), Some((se, me, je))) if jt == je => (st, mt, se, me, jt),
-            (Some((st, mt, jt)), _) if jt == e => (st, mt, Vec::new(), Vec::new(), e),
-            (_, Some((se, me, je))) if je == t => (Vec::new(), Vec::new(), se, me, t),
-            _ => continue,
+        let shape = |chain: bool| {
+            let counts = if chain { &npred } else { &narrow_pred };
+            match (arm(f, counts, t, chain), arm(f, counts, e, chain)) {
+                (Some((st, mt, jt)), Some((se, me, je))) if jt == je => Some((st, mt, se, me, jt)),
+                (Some((st, mt, jt)), _) if jt == e => Some((st, mt, Vec::new(), Vec::new(), e)),
+                (_, Some((se, me, je))) if je == t => Some((Vec::new(), Vec::new(), se, me, t)),
+                _ => None,
+            }
         };
+        // the chain rules: a branch on one key's compare whose arms order another pair, and no
+        // constant compare moved
+        let wide = keys.get(c.0 as usize).copied().flatten().and_then(|key| {
+            shape(true).filter(|(st, mt, se, me, _)| {
+                let computed = || st.iter().chain(se.iter()).chain(mt.iter().chain(me.iter()).filter_map(|(_, s)| if let ArmSrc::I(i) = s { Some(i) } else { None }));
+                !computed().any(|i| constant_compare(i)) && computed().any(|i| matches!(*i, Inst::ICmp(Cond::Lt | Cond::Gt, _, _, a, b) if pair(a, b) != key))
+            })
+        });
+        let chain = wide.is_some();
+        if !chain && !first {
+            continue;
+        }
+        let Some((st, mt0, se, me0, j)) = wide.or_else(|| shape(false)) else { continue };
         if mt0.is_empty() && me0.is_empty() {
             continue;
         }
@@ -5170,10 +5481,14 @@ pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
         // value): an arm that also copies values keeps its branch (iterator loops: position / any /
         // count arms speculated cost iter_chain +26% instructions)
         let speculated = !st.is_empty() || !se.is_empty() || konst(&mt0) + konst(&me0) > 0;
-        if speculated && mt0.iter().chain(me0.iter()).any(|(_, s)| matches!(s, ArmSrc::V(v) if !st.iter().chain(se.iter()).any(|i| { let mut d = false; for_defs(i, |x| d |= x == *v); d }))) {
+        let loads = st.iter().chain(se.iter()).filter(|i| matches!(i, Inst::Load(..))).count();
+        // a copied value must be computed in an arm (not loaded there) or be a compare outcome
+        if speculated && mt0.iter().chain(me0.iter()).any(|(_, s)| matches!(s, ArmSrc::V(v) if !(chain && outcome.get(v.0 as usize) == Some(&true)) && !st.iter().chain(se.iter()).any(|i| { let mut d = false; if !matches!(i, Inst::Load(..)) { for_defs(i, |x| d |= x == *v) }; d }))) {
             continue;
         }
-        if st.len() + se.len() + konst(&mt0) + konst(&me0) > MAX_SPEC {
+        // a chain of compares, selects and loads has the larger budget
+        let chained = chain && st.iter().chain(se.iter()).all(|i| matches!(i, Inst::ICmp(..) | Inst::ICmpI(..) | Inst::Sel(..) | Inst::FUnary(FUn::Neg, ..) | Inst::Load(..) | Inst::Iconst(..)));
+        if st.len() + se.len() + konst(&mt0) + konst(&me0) > if chained { MAX_CHAIN } else { MAX_SPEC } || loads > MAX_LOADS {
             continue;
         }
         let as_movs = |m: &Vec<(VReg, ArmSrc)>| -> Vec<(VReg, VReg)> { m.iter().map(|(d, s)| (*d, if let ArmSrc::V(v) = s { *v } else { *d })).collect() };
@@ -5233,11 +5548,48 @@ pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
                 continue;
             }
         }
+        // a load runs on both ways now: its base must be there before the arms, and the bytes
+        // readable on either
+        if loads > 0 {
+            let in_arm = |v: VReg| dests.contains(&v) || st.iter().chain(se.iter()).any(|i| { let mut d = false; for_defs(i, |x| d |= x == v); d });
+            let safe = st.iter().chain(se.iter()).all(|i| match *i {
+                Inst::Load(m, _, base, off) => !in_arm(base) && readable_at(f, bi, j as usize, base, off as i64, mem_size(m) as i64),
+                _ => true,
+            });
+            if !safe {
+                continue;
+            }
+        }
+        // a shared arm stays for its other predecessors: its temporaries get new names here
+        let (mut st, mut se, mut mt0, mut me0) = (st, se, mt0, me0);
+        for (x, spec, movs) in [(t, &mut st, &mut mt0), (e, &mut se, &mut me0)] {
+            if x == j || npred[x as usize] < 2 {
+                continue;
+            }
+            let mut names: Vec<(VReg, VReg)> = Vec::new();
+            let renamed = |i: &mut Inst, names: &[(VReg, VReg)]| i.vregs_mut(|v| *v = names.iter().find(|n| n.0 == *v).map_or(*v, |n| n.1));
+            for i in spec.iter_mut() {
+                renamed(i, &names);
+                let mut def = None;
+                for_defs(i, |d| def = Some(d));
+                if let Some(d) = def {
+                    let new = f.vreg(f.vregs[d.0 as usize]);
+                    names.push((d, new));
+                    renamed(i, &names);
+                }
+            }
+            for (_, source) in movs.iter_mut() {
+                match source {
+                    ArmSrc::V(v) => *v = names.iter().find(|n| n.0 == *v).map_or(*v, |n| n.1),
+                    ArmSrc::I(i) => renamed(i, &names),
+                    ArmSrc::K(_) => {}
+                }
+            }
+        }
         let pos = f.blocks[bi].term_pos;
         // the speculated temporaries run here, both arms' (they only define arm-local values);
         // an arm's constant goes through a fresh temporary
-        let mut mt = mt;
-        let mut me = me;
+        let (mut mt, mut me) = (as_movs(&mt0), as_movs(&me0));
         for i in st.iter().chain(se.iter()) {
             f.blocks[bi].insts.push(i.clone());
             f.blocks[bi].pos.push(pos);
@@ -5278,12 +5630,21 @@ pub fn if_convert(f: &mut Func, spec_on: bool) -> bool {
             f.blocks[bi].pos.push(pos);
         }
         f.blocks[bi].term = Term::Jump(j);
-        // the arms are entered from here only: now unreachable
-        npred[t as usize] = 0;
+        // the edges to both ways are one edge to the join; an arm nothing else enters is dead
+        npred[t as usize] = npred[t as usize].saturating_sub(1);
         npred[e as usize] = npred[e as usize].saturating_sub(1);
+        npred[j as usize] += 1;
+        for x in [t, e] {
+            if x != j && npred[x as usize] == 0 {
+                npred[j as usize] = npred[j as usize].saturating_sub(1);
+            }
+        }
+        narrow_pred[t as usize] = 0;
+        narrow_pred[e as usize] = narrow_pred[e as usize].saturating_sub(1);
         changed = true;
+        chained_any |= chain;
     }
-    changed
+    (changed, chained_any)
 }
 
 /// A compare's outcome over a select tree (simplify's select-tree fold): a leaf (Ok: constant 0 / 1,
