@@ -21,6 +21,7 @@
 //! it uses: a rebuild that changed what generates code starts from no stored code; one that changed
 //! only the rest of the binary (devhub, platform glue) keeps every stored build.
 use relax_session::sync::Mutex;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -120,17 +121,17 @@ pub fn loader_replaced() -> bool {
     loader().is_some_and(|p| replaced(LOADED.get().copied().flatten(), &p))
 }
 
-/// Whether this process can rebuild its loader in place ([`command`]): never a loader outside a
-/// cargo target directory (a copy a deployment replaces under a run, a JIT picked by its inputs'
-/// content). Its restart into a replaced file then goes into the file as it is ([`route_of`]).
-/// Asked once the runner named the package (a few `stat`s), then kept: the loader's path stays.
-fn loader_buildable() -> bool {
+/// Whether this process may rebuild its cargo loader in place. None for an external loader
+/// (a deployment's copy or a JIT picked by content): a replacement is ready as it is.
+/// The loader's location stays. Its write access can change when the app enters confinement.
+fn loader_buildable() -> Option<bool> {
     static BUILDABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if let Some(buildable) = BUILDABLE.get() { return *buildable; }
     // (with no linked package nothing is known, and off unix no restart goes into another file:
     // the route stays build-first, as it was)
-    if !cfg!(unix) || loader_package().is_none() { return true; }
-    *BUILDABLE.get_or_init(|| command(Priority::Background).is_ok())
+    if !cfg!(unix) || loader_package().is_none() { return Some(true); }
+    let in_target = *BUILDABLE.get_or_init(|| cargo_command(Priority::Background).is_ok());
+    // A build reports unrelated I/O errors through its normal failure path.
+    in_target.then(|| !rebuild_access(false).as_ref().is_err_and(rebuild_denied))
 }
 
 /// `path` holds another file than the one whose identity was `loaded`.
@@ -205,6 +206,12 @@ enum Priority {
 /// once: cargo's lock on the profile's build directory keeps the others waiting for that build,
 /// and their cargo then finds makepad current.
 fn command(priority: Priority) -> Result<(std::process::Command, String), String> {
+    let cmd = cargo_command(priority)?;
+    rebuild_access(true).map_err(|e| format!("cannot prepare the loader rebuild: {e}"))?;
+    Ok(cmd)
+}
+
+fn cargo_command(priority: Priority) -> Result<(std::process::Command, String), String> {
     if !cfg!(unix) {
         return Err(format!("this platform cannot replace a running {tool} binary", tool = crate::tool_name()));
     }
@@ -238,6 +245,23 @@ fn command(priority: Priority) -> Result<(std::process::Command, String), String
     let mut cmd = std::process::Command::new(line[0]);
     cmd.args(&line[1..]).env_remove("RELAX_RESTORE").env_remove("RELAX_RESTART_T0").stdin(std::process::Stdio::null());
     Ok((cmd, shown))
+}
+
+fn rebuild_denied(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+}
+
+fn confined() -> bool {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).confined
+}
+
+fn rebuild_access(check_creation: bool) -> io::Result<()> {
+    if confined() { return Err(io::ErrorKind::PermissionDenied.into()); }
+    let exe = loader().ok_or_else(|| io::Error::other("unknown loader path"))?;
+    let profile = exe.parent().ok_or_else(|| io::Error::other("unknown loader profile directory"))?;
+    Gate::probe(profile, check_creation).inspect_err(|e| {
+        if rebuild_denied(e) { STATE.lock().unwrap_or_else(|e| e.into_inner()).confined = true; }
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -295,6 +319,8 @@ struct State {
     offered: bool,
     /// A change of the JIT's own inputs came and this process cannot build it.
     cannot_build: bool,
+    /// A rebuild was denied in this process, even if an earlier offer could build.
+    confined: bool,
     /// What makepad is built from changed since the binary this process runs (a change the
     /// watcher saw, the boot's source check), and no rebuild has shown makepad unchanged by it:
     /// set whether or not this process can build it, kept through the build and its failure
@@ -306,7 +332,7 @@ struct State {
     update_message: Option<std::sync::Arc<str>>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { phase: Phase::Idle, since: None, why: String::new(), paths: Vec::new(), again: false, failed: String::new(), provided: None, offered: false, cannot_build: false, stale: false, low_cargo: None, progress: BuildProgress { done: 0, total: 0, building: String::new(), waiting: String::new() }, update_message: None });
+static STATE: Mutex<State> = Mutex::new(State { phase: Phase::Idle, since: None, why: String::new(), paths: Vec::new(), again: false, failed: String::new(), provided: None, offered: false, cannot_build: false, confined: false, stale: false, low_cargo: None, progress: BuildProgress { done: 0, total: 0, building: String::new(), waiting: String::new() }, update_message: None });
 
 /// Best effort, once on the compiler worker when the mismatch is found. Group paths by their
 /// repository (a worktree's .git may be a file); removed inputs still name a commit in git log.
@@ -436,11 +462,16 @@ pub fn update_message() -> Option<std::sync::Arc<str>> {
 /// The ring button and `session relaunch` both arrive here. A source-check offer starts the
 /// existing background build; a build already running finishes before requesting a safe point.
 pub(super) fn relaunch() -> Option<Result<String, String>> {
-    // (looked at before the state's lock: a stat, and the first time a few more, which the ring's
-    // thread need not wait behind)
+    // Filesystem probes run outside the state lock.
     let replaced = loader_replaced();
+    let needs_probe = {
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(st.phase, Phase::Idle | Phase::Failed) && !st.cannot_build
+            && (replaced || st.offered || st.provided.is_some())
+    };
+    let buildable = if needs_probe { loader_buildable() } else { Some(true) };
     #[cfg(unix)]
-    let (buildable, loader_path) = (!replaced || loader_buildable(), loader());
+    let loader_path = loader();
     let (phase, why, paths) = {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if st.phase == Phase::Idle && st.provided.is_none() && !st.offered && !replaced { return None; }
@@ -453,10 +484,10 @@ pub(super) fn relaunch() -> Option<Result<String, String>> {
         }
         // a replaced loader nothing here can build (a deployment's copy, outside any cargo target
         // directory): the restart goes into the file at its path as it is, as into a rebuilt one
+        let route = route_of(st.phase, st.cannot_build, st.offered || st.provided.is_some(), || replaced, || buildable);
+        if route == Route::CannotBuild { return None; } // relaunch_pending restarts the run on this JIT
         #[cfg(unix)]
-        if matches!(st.phase, Phase::Idle | Phase::Failed)
-            && route_of(st.phase, st.cannot_build, st.offered || st.provided.is_some(), || replaced, || buildable) == Route::Built
-        {
+        if st.phase != Phase::Restarting && route == Route::Built {
             if let Some(loader) = loader_path {
                 let stamps = stamps(&st.paths);
                 *HANDOVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Handover { loader, stamps });
@@ -467,7 +498,7 @@ pub(super) fn relaunch() -> Option<Result<String, String>> {
     };
     if phase == Phase::Restarting { return Some(apply_ready(why)); }
     RESTART_AFTER_BUILD.store(true, std::sync::atomic::Ordering::SeqCst);
-    Some(request(why, paths).map(|()| format!("rebuild {tool}, then restart with the program's state", tool = crate::tool_name())).map_err(|e| {
+    Some(start_build(why, paths).map(|()| format!("rebuild {tool}, then restart with the program's state", tool = crate::tool_name())).map_err(|e| {
         RESTART_AFTER_BUILD.store(false, std::sync::atomic::Ordering::SeqCst);
         fail(e.clone());
         e
@@ -560,7 +591,7 @@ pub fn status() -> (Phase, std::time::Duration) {
     (st.phase, st.since.map_or(std::time::Duration::ZERO, |t| t.elapsed()))
 }
 
-/// What a click on the dot would do now (cached state: this is for the UI thread).
+/// What a click on the dot would do now. Probe write access only for a pending loader update.
 pub fn route() -> Route {
     let (phase, cannot_build, offered) = {
         let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -574,13 +605,16 @@ pub fn route() -> Route {
 /// this process can build its loader ([`loader_buildable`]); each asked only where it decides the
 /// route. A replaced loader is built first (cargo finds it current, then the restart goes into
 /// it); one nothing can build is gone into as it is (a deployment's copy the run started from).
-fn route_of(phase: Phase, cannot_build: bool, offered: bool, replaced: impl Fn() -> bool, buildable: impl Fn() -> bool) -> Route {
+fn route_of(phase: Phase, cannot_build: bool, offered: bool, replaced: impl Fn() -> bool, buildable: impl Fn() -> Option<bool>) -> Route {
     match phase {
         Phase::Building => Route::Building,
         Phase::Restarting => Route::Built,
         Phase::Idle | Phase::Failed if cannot_build => Route::CannotBuild,
-        Phase::Idle | Phase::Failed if offered => Route::BuildFirst,
-        Phase::Idle | Phase::Failed if replaced() => if buildable() { Route::BuildFirst } else { Route::Built },
+        Phase::Idle | Phase::Failed if offered || replaced() => match buildable() {
+            Some(true) => Route::BuildFirst,
+            None if !offered => Route::Built,
+            _ => Route::CannotBuild,
+        },
         Phase::Idle | Phase::Failed => Route::Plain,
     }
 }
@@ -657,7 +691,9 @@ fn stamps(paths: &[String]) -> Vec<super::inputs::Stamp> {
 pub(super) fn offer(why: String, paths: Vec<String>) -> Result<(), String> {
     let _k = crate::zone_alloc::kept();
     note_stale();
-    command(Priority::Background)?;
+    if let Err(e) = command(Priority::Background) {
+        if !confined() { return Err(e); }
+    }
     {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.why = why.clone();
@@ -687,7 +723,13 @@ pub(crate) fn request(why: String, paths: Vec<String>) -> Result<(), String> {
     let _k = crate::zone_alloc::kept();
     note_stale();
     command(Priority::Background)?;
+    start_build(why, paths)
+}
+
+fn start_build(why: String, paths: Vec<String>) -> Result<(), String> {
+    let _k = crate::zone_alloc::kept();
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.stale = true;
     st.why = why;
     st.paths = paths;
     st.offered = false;
@@ -780,6 +822,45 @@ struct Gate {
 }
 
 impl Gate {
+    /// Exercise creation under the same policy as cargo and the gate, including when both
+    /// directories already exist. Never lock, truncate or remove another build's turn file.
+    fn probe(profile: &Path, check_creation: bool) -> io::Result<()> {
+        fn probe_dir(dir: &Path, lock: &str, check_creation: bool) -> io::Result<()> {
+            // Opening an existing lock for writing exercises Seatbelt without taking the lock
+            // or changing its contents. For the ring, also check the directory permissions.
+            // The build command checks creation itself, as does a ring with no lock file yet.
+            match std::fs::OpenOptions::new().write(true).open(dir.join(lock)) {
+                Ok(_) if !check_creation => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::ffi::OsStrExt;
+                        extern "C" { fn access(path: *const std::ffi::c_char, mode: i32) -> i32; }
+                        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+                        const W_OK: i32 = 2;
+                        return if unsafe { access(path.as_ptr(), W_OK) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let pid = std::process::id();
+            let mut n = 0u64;
+            loop {
+                let path = dir.join(format!(".relax-probe-{pid}-{n}"));
+                match std::fs::File::create_new(&path) {
+                    Ok(_) => return std::fs::remove_file(path),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        probe_dir(profile, ".cargo-lock", check_creation)?;
+        let dir = profile.join(".relax-rebuilds");
+        std::fs::create_dir_all(&dir)?;
+        probe_dir(&dir, "turn", check_creation)
+    }
+
     fn enter(dir: &Path, asked: bool, waits: impl FnOnce()) -> std::io::Result<Gate> {
         std::fs::create_dir_all(dir)?;
         let turn = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("turn"))?;
@@ -895,6 +976,40 @@ fn run_cargo(cmd: &mut std::process::Command, started: impl FnOnce(u32)) -> std:
     Ok((child.wait()?, log))
 }
 
+/// Confinement took effect after the offer. Keep the edit pending and consume a click that
+/// arrived at any point during the build, including while the gate was waiting.
+fn build_denied(why: String) {
+    let at_the_run = crate::run_threads::process_work();
+    let asked = {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.confined = true;
+        st.cannot_build = true;
+        st.phase = Phase::Idle;
+        st.since = None;
+        st.failed.clear();
+        st.progress = BuildProgress::default();
+        st.low_cargo = None;
+        RESTART_AFTER_BUILD.swap(false, std::sync::atomic::Ordering::SeqCst)
+    };
+    super::offer_restart(&why);
+    drop(at_the_run);
+    if asked {
+        if let Err(e) = super::restart_in_place(why) {
+            eprintln!("relax live: the relaunch cannot restart the app: {e}");
+        }
+    }
+}
+
+fn build_io<T>(result: std::io::Result<T>, why: &str, failure: impl FnOnce(std::io::Error) -> String) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(e) => {
+            if rebuild_denied(&e) { build_denied(why.to_string()); } else { fail(failure(e)); }
+            None
+        }
+    }
+}
+
 fn build_loop() {
     loop {
         let (why, paths) = {
@@ -907,14 +1022,14 @@ fn build_loop() {
         let asked = RESTART_AFTER_BUILD.load(std::sync::atomic::Ordering::SeqCst);
         let (mut cmd, shown) = match command(if asked { Priority::Asked } else { Priority::Background }) {
             Ok(c) => c,
+            Err(_) if confined() => return build_denied(why),
             Err(e) => return fail(format!("{why}; cannot rebuild {tool}: {e}; the app runs the previous code -- restart it by hand", tool = crate::tool_name())),
         };
         let Some(dir) = loader().as_deref().and_then(Path::parent).map(|d| d.join(".relax-rebuilds")) else { return fail(format!("the {tool} binary's path is unknown", tool = crate::tool_name())) };
         let waits = || STATE.lock().unwrap_or_else(|e| e.into_inner()).progress.waiting = "another restart's build".into();
-        let mut gate = match Gate::enter(&dir, asked, waits) {
-            Ok(g) => g,
-            Err(e) => return fail(format!("{why}; cannot rebuild {tool}: {}: {e}; the app runs the previous code", dir.display(), tool = crate::tool_name())),
-        };
+        let Some(mut gate) = build_io(Gate::enter(&dir, asked, waits), &why, |e|
+            format!("{why}; cannot rebuild {tool}: {}: {e}; the app runs the previous code", dir.display(), tool = crate::tool_name())
+        ) else { return };
         STATE.lock().unwrap_or_else(|e| e.into_inner()).progress.waiting.clear();
         eprintln!("relax live: {why}; restarting {tool}: it builds first in the background (`{shown}`, a no-op when {tool} is current); the app keeps running the previous code", tool = crate::tool_name());
         super::live_log(&format!("{{\"event\":\"host_rebuild\",\"started\":true,\"why\":{}}}", super::json_str(&why)));
@@ -927,16 +1042,19 @@ fn build_loop() {
             // (the click came while this cargo started)
             if RESTART_AFTER_BUILD.load(std::sync::atomic::Ordering::SeqCst) { end_low_cargo(&mut st); }
         };
-        let (status, log) = match run_cargo(&mut cmd, started) {
-            Ok(done) => done,
-            Err(e) => return fail(format!("rebuilding {tool}: cannot start `{shown}`: {e}; the app runs the previous code", tool = crate::tool_name())),
-        };
+        let result = run_cargo(&mut cmd, started);
         STATE.lock().unwrap_or_else(|e| e.into_inner()).low_cargo = None;
-        if gate.ended_for_asked() {
+        let ended_for_asked = gate.ended_for_asked();
+        let Some((status, log)) = build_io(result, &why, |e|
+            format!("rebuilding {tool}: cannot start `{shown}`: {e}; the app runs the previous code", tool = crate::tool_name())
+        ) else { return };
+        if ended_for_asked {
             eprintln!("relax live: a restart was asked for: its build goes first, at the person's priority");
             continue;
         }
         if !status.success() {
+            // Cargo itself may have reached the denied write after it successfully spawned.
+            if rebuild_access(true).as_ref().is_err_and(rebuild_denied) { return build_denied(why); }
             return fail(format!("rebuilding {tool} FAILED ({status}); the app runs the previous code; fix and save to build again:\n  {}", errors(&log), tool = crate::tool_name()));
         }
         if STATE.lock().unwrap_or_else(|e| e.into_inner()).again || stamps(&paths) != before {
@@ -1031,7 +1149,7 @@ pub(super) fn restart_now(state: &[u8]) -> bool {
     let handover = {
         let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let handover = take();
-        if handover.is_none() && (st.phase == Phase::Building || st.provided.is_some()) {
+        if handover.is_none() && (st.phase == Phase::Building || (st.provided.is_some() && !st.cannot_build && !st.confined)) {
             // A newer landing may have started another build after the app was asked. Keep
             // its running domain and ask for a fresh snapshot only when that build finishes.
             if st.phase == Phase::Building && super::RESTART_CONFIRMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1082,7 +1200,7 @@ fn restart(h: Handover, state: Option<&[u8]>) {
         STATE.lock().unwrap_or_else(|e| e.into_inner()).phase = Phase::Idle;
         // asked for (a dock app restarts only so): restart once the binary is current
         RESTART_AFTER_BUILD.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Err(e) = request(format!("{why} (and changed again before the restart)"), paths) { fail(e); }
+        if let Err(e) = start_build(format!("{why} (and changed again before the restart)"), paths) { fail(e); }
         return;
     }
     #[cfg(unix)]
@@ -1130,6 +1248,87 @@ fn restart(h: Handover, state: Option<&[u8]>) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn reload_host_confined_restart() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering::SeqCst;
+        const CHILD: &str = "RELAX_TEST_CONFINED_REBUILD";
+        let Some(profile) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            // The loader, its access latch and the app's safe point belong to a whole process.
+            let root = std::env::temp_dir().join(format!("relax-confined-test-{}", std::process::id()));
+            let profile = root.join("release");
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(root.join("CACHEDIR.TAG"), "").unwrap();
+            fs::write(root.join("Cargo.toml"), "").unwrap();
+            fs::write(profile.join(".cargo-lock"), "").unwrap();
+            let loader = profile.join("loader");
+            fs::write(&loader, "").unwrap();
+            let out = crate::test_child::output(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "reload::host::tests::reload_host_confined_restart", "--nocapture"])
+                .current_dir(&root).env(CHILD, &profile).env("RELAX_LOADER", loader));
+            if profile.join(".relax-rebuilds").exists() {
+                fs::set_permissions(profile.join(".relax-rebuilds"), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::remove_dir_all(root).unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        set_loader_package("loader", "Cargo.toml");
+        let dir = profile.join(".relax-rebuilds");
+        assert!(loader_buildable().unwrap(), "the loader can build before confinement");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "a probe left files in the new gate directory");
+        assert_eq!(fs::read_dir(&profile).unwrap().count(), 3, "a probe left files in the profile");
+        let change = crate::provided::ProvidedChange { crate_name: "test".into(), files: Vec::new(), features: Vec::new() };
+        offer_provided(change, None);
+        assert_eq!(route(), Route::BuildFirst);
+
+        let readonly = profile.with_file_name("readonly");
+        fs::create_dir(&readonly).unwrap();
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+        let turn = dir.join("turn");
+        fs::write(&turn, "held").unwrap();
+        assert_eq!(route(), Route::BuildFirst);
+        assert_eq!(fs::read_to_string(&turn).unwrap(), "held", "the probe truncated the turn file");
+        fs::set_permissions(&turn, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // A privileged test runner would bypass the fixture's mode bits. Drop that privilege
+        // only in this isolated child, after it has exercised the writable case.
+        extern "C" { fn geteuid() -> u32; fn seteuid(uid: u32) -> i32; }
+        if unsafe { geteuid() } == 0 { assert_eq!(unsafe { seteuid(65534) }, 0); }
+        assert!(rebuild_denied(&Gate::probe(&readonly, true).unwrap_err()), "a read-only profile cannot build");
+        assert!(rebuild_denied(&Gate::probe(&profile, true).unwrap_err()), "an existing read-only gate cannot build");
+        assert_eq!(route(), Route::CannotBuild, "the offer must recheck pre-confinement access");
+        assert_eq!(loader_buildable(), Some(false));
+        assert!(command(Priority::Asked).is_err());
+        assert!(relaunch().is_none(), "the click must take relaunch_pending's in-place path");
+
+        // A background spawn denied after preflight leaves the update available to click.
+        let spawn = run_cargo(&mut std::process::Command::new(profile.join("loader")), |_| panic!("the file is not executable"));
+        assert!(spawn.as_ref().is_err_and(rebuild_denied));
+        STATE.lock().unwrap().phase = Phase::Building;
+        assert!(build_io(spawn, "JIT edit", |_| panic!("spawn denial reported as a build failure")).is_none());
+        assert_eq!(status().0, Phase::Idle);
+        assert!(!restart_asked());
+
+        // The worker already passed preflight when the gate became read-only.
+        STATE.lock().unwrap().phase = Phase::Building;
+        super::super::RESTART_SUPPORTED.store(true, SeqCst);
+        RESTART_AFTER_BUILD.store(true, SeqCst);
+        let gate = Gate::enter(&dir, true, || panic!("a denied open never waits"));
+        assert!(gate.as_ref().is_err_and(rebuild_denied));
+        assert!(build_io(gate, "JIT edit", |_| panic!("permission denial reported as a build failure")).is_none());
+        assert_eq!(status().0, Phase::Idle);
+        assert!(failure().is_empty());
+        assert_eq!(route(), Route::CannotBuild);
+        assert!(restart_asked(), "the click must reach the app's safe point");
+        assert!(!restart_now(&[]), "a pending provided update must let the app restart on this JIT");
+        assert!(rebuild_denied(&std::io::Error::from_raw_os_error(1)), "EPERM");
+        assert!(rebuild_denied(&std::io::ErrorKind::ReadOnlyFilesystem.into()));
+    }
+
     /// The next run takes none of this run's native builds: a run's end in place forgets the
     /// native libraries it noted (they stay loaded; run.rs reset_statics), and a restart into a
     /// rebuilt loader hands it neither receipt (reload.rs NATIVE_RECEIPTS) and the rest of the
@@ -1171,11 +1370,11 @@ mod tests {
         std::fs::rename(&built, &loader).unwrap();
         assert!(replaced(started, &loader), "a build put a new file at the loader's path");
         for phase in [Phase::Idle, Phase::Failed] {
-            assert_eq!(route_of(phase, false, false, || replaced(started, &loader), || true), Route::BuildFirst, "a replaced loader: the click builds first, then restarts into it ({phase:?})");
+            assert_eq!(route_of(phase, false, false, || replaced(started, &loader), || Some(true)), Route::BuildFirst, "a replaced loader: the click builds first, then restarts into it ({phase:?})");
             // the jitlegs relaunch gate's `swap` case: a run from a copy outside any cargo target
             // directory, the copy replaced under it, found nothing to restart into (11-22)
-            assert_eq!(route_of(phase, false, false, || replaced(started, &loader), || false), Route::Built, "a replaced loader nothing can build: the restart goes into the file as it is, nothing built ({phase:?})");
-            assert_eq!(route_of(phase, false, true, || panic!("not asked"), || panic!("not asked")), Route::BuildFirst, "an offered update builds first, the loader's file aside ({phase:?})");
+            assert_eq!(route_of(phase, false, false, || replaced(started, &loader), || None), Route::Built, "a replaced loader nothing can build: the restart goes into the file as it is, nothing built ({phase:?})");
+            assert_eq!(route_of(phase, false, true, || panic!("not asked"), || Some(true)), Route::BuildFirst, "an offered update builds first, the loader's file aside ({phase:?})");
             assert_eq!(route_of(phase, true, false, || panic!("not asked"), || panic!("not asked")), Route::CannotBuild, "a process that cannot build stays on its loader ({phase:?})");
         }
         assert_eq!(route_of(Phase::Building, false, false, || panic!("not asked"), || panic!("not asked")), Route::Building);
