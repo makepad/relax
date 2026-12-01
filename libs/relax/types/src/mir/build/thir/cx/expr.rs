@@ -638,7 +638,7 @@ impl Cx<'_> {
         let Some(m) = tb.methods.get(&e.0).copied() else { return self.unresolved(span, "method resolution") };
         let args_list = tcx.tys.list(m.args);
         let callee_ty = self.fn_def_ty(m.def, args_list);
-        let fn_span = self.span(row.name.lo, span.hi);
+        let fn_span = self.span(self.ast().seg_name(row.seg).lo, span.hi);
         // Rewrite `a.b(c)` into UFCS form like `Trait::b(a, c)`.
         let fun = self.push(self.mk_at(e, fn_span, ExprKind::ZstLiteral { user_ty: self.user_ty_of(UserTypeKey::Expr(e.0)) }, callee_ty));
         let receiver = self.method_receiver(e, recv, &m)?;

@@ -475,7 +475,7 @@ impl<'a> Late<'a> {
                 if let Some(Res::Def(d)) = self.body.res.get(&e.0) { let p = self.ast.row(row).path.lo; self.check_deprecated(*d, p); }
             }
             ExprKind::MethodCall(_, row) => {
-                if let Some(m) = self.body.methods.get(&e.0) { let (d, pos) = (m.def, self.ast.row(row).name.lo); self.check_deprecated(d, pos); }
+                if let Some(m) = self.body.methods.get(&e.0) { let (d, pos) = (m.def, self.ast.seg_name(self.ast.row(row).seg).lo); self.check_deprecated(d, pos); }
                 self.check_unused_allocation(e);
                 self.check_noop_method_call(e);
                 self.check_atomic_load_store(e);
@@ -523,7 +523,7 @@ impl<'a> Late<'a> {
     fn inherent_atomic_method_call(&self, e: ExprId, names: &[&str]) -> Option<(String, Vec<ExprId>)> {
         let ExprKind::MethodCall(_, row) = self.ast.expr(e).kind else { return None };
         let m = *self.ast.row(row);
-        let name = self.prog.files[self.body.file as usize].text(m.name).to_string();
+        let name = self.prog.files[self.body.file as usize].seg_text(m.seg).to_string();
         if !names.contains(&name.as_str()) { return None; }
         let md = self.body.methods.get(&e.0)?.def;
         let parent = self.prog.def(md).parent;
@@ -697,7 +697,7 @@ impl<'a> Late<'a> {
     fn check_noop_method_call(&self, e: ExprId) {
         let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
         let m = *self.ast.row(row);
-        if lint::external(self.prog, self.body.file, m.name.lo) { return; }
+        if lint::external(self.prog, self.body.file, self.ast.seg_name(m.seg).lo) { return; }
         let Some(mr) = self.body.methods.get(&e.0) else { return };
         let did = mr.def;
         let d = self.prog.def(did);
@@ -730,7 +730,7 @@ impl<'a> Late<'a> {
         if (0..mr.derefs as usize).any(|i| [e.0, recv.0, unparen(self.ast, recv).0].iter().any(|k| self.body.ov_deref(*k, i).is_some())) { return; }
         let pos = self.ast.expr(recv).hi;
         let (rt, et) = (self.tcx.tys.erase_all_regions(rt), self.tcx.tys.erase_all_regions(et));
-        let method = self.prog.files[self.body.file as usize].text(m.name).to_string();
+        let method = self.prog.files[self.body.file as usize].seg_text(m.seg).to_string();
         if rt == et {
             let mut orig = et;
             while let TyKind::Ref(_, i, _) = self.kind(orig) { orig = i; }
@@ -772,8 +772,8 @@ impl<'a> Late<'a> {
         let args = self.ast.list(m.args);
         if args.len() != 1 { return; }
         let pf = &self.prog.files[self.body.file as usize];
-        if pf.text(m.name) != "map" { return; }
-        let pos = m.name.lo;
+        if pf.seg_text(m.seg) != "map" { return; }
+        let pos = self.ast.seg_name(m.seg).lo;
         let recv = unparen(self.ast, recv);
         let arg = unparen(self.ast, args[0]);
         if [stmt_expr, recv, arg].into_iter().any(|id| {
@@ -2217,7 +2217,7 @@ fn ast_extern_fnptrs(pf: &crate::parser::ParsedFile, t: crate::ast::TyId, out: &
         Ty::Tuple(l) => { for &x in ast.list(l) { ast_extern_fnptrs(pf, x, out); } }
         Ty::Path(p) => {
             for seg in ast.segs(p.segs) {
-                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
                     for a in ast.list(l) { if let GenericArgKind::Type(x) = a.kind() { ast_extern_fnptrs(pf, x, out); } }
                 }
             }

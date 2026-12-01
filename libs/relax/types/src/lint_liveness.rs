@@ -931,7 +931,7 @@ impl<'c, 'a> Unit<'c, 'a> {
         let exprs = ast.list(args.exprs);
         let name = {
             let segs = ast.segs(m.path.segs);
-            segs.last().map(|s| self.cx.prog.files[self.cx.body.file as usize].text(s.name).to_string()).unwrap_or_default()
+            segs.last().map(|s| self.cx.prog.files[self.cx.body.file as usize].seg_text(*s).to_string()).unwrap_or_default()
         };
         // assert!(cond, msg..): the message is only evaluated when the assertion fails
         let checked = match name.as_str() {

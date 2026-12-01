@@ -8,7 +8,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn lower_mac(&mut self, e: ExprId, m: &MacCall, t: TyId) -> Val {
         let ast = self.ast();
         let name = match ast.segs(m.path.segs).last() {
-            Some(s) => self.ident_text(s.name),
+            Some(s) => self.ident_text(ast.seg_name(*s)),
             None => "",
         };
         if name == "cfg" {

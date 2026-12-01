@@ -58,7 +58,7 @@ impl<'a> Paths<'a> {
         let segs = ast.segs(p.segs);
         // generic arguments of every segment
         for s in segs {
-            if let Some(ga) = ast.gargs(s.args()) {
+            if let Some(ga) = ast.gargs(ast.seg_args(*s)) {
                 match ga.kind() {
                     GenericArgsKind::Angle(l) => for a in ast.list(l) {
                         match a.kind() {
@@ -78,7 +78,7 @@ impl<'a> Paths<'a> {
         }
         // a lone type parameter is no item
         if segs.len() == 1 {
-            let n = self.prog.files[self.file as usize].text(segs[0].name);
+            let n = self.prog.files[self.file as usize].seg_text(segs[0]);
             if self.params.iter().any(|x| x == n) || n == "Self" { return; }
         }
         let d = self.tcx.resolve_type_path_def(self.prog, self.file, self.module, p).or_else(|| {

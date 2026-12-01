@@ -1089,7 +1089,8 @@ pub(super) fn impl_of_added_type(pf: &crate::parser::ParsedFile, r: crate::ast::
     let crate::ast::Ty::Path(p) = na.ty(na.row(r).self_ty) else { return false };
     let segs = na.segs(p.segs);
     if !p.no_qself() || segs.len() != 1 || at.is_err() { return false; }
-    let name = &pf.src[segs[0].name.lo as usize..segs[0].name.hi as usize];
+    let name = na.seg_name(segs[0]);
+    let name = &pf.src[name.lo as usize..name.hi as usize];
     added.iter().any(|&(k, where_)| {
         let it = &na.items[k as usize];
         where_ == at && matches!(it.kind, crate::ast::ItemKind::Struct(_) | crate::ast::ItemKind::Enum(_) | crate::ast::ItemKind::Union(_))

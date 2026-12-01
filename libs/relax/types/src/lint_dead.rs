@@ -273,7 +273,7 @@ impl<'a> TypeWalker<'a> {
     /// The generic arguments written on a path's segments (types inside are references too).
     pub fn path_args(&mut self, p: &Path) {
         let ast = self.ast;
-        for s in ast.segs(p.segs) { self.generic_args(s.args()); }
+        for s in ast.segs(p.segs) { self.generic_args(ast.seg_args(*s)); }
         if let Some(q) = ast.qself(p) {
             self.ty(q.ty);
             if let Some(tp) = q.trait_path.get() { self.path(&tp, true); }
@@ -857,7 +857,7 @@ impl<'a> Visitor<'a> for BodyRefs<'a> {
             ExprKind::Path(p) => self.path_expr(e, &p),
             ExprKind::MethodCall(_, row) => {
                 let r = *ast.row(row);
-                self.tw.generic_args(r.turbofish);
+                self.tw.generic_args(ast.seg_args(r.seg));
                 if let Some(m) = self.body.methods.get(&e.0) {
                     let d = m.def;
                     crate::lint_imports::note_method(self.prog, self.tcx, self.prog.def(self.body.def).krate, d);
@@ -1089,7 +1089,7 @@ impl Reach {
                     let mut leaves = Vec::new();
                     use_leaves(ast, &u.tree, &mut Vec::new(), &mut leaves);
                     for (segs, rename, glob) in leaves {
-                        let syms: Vec<(SegKind, crate::program::Sym)> = segs.iter().map(|s| (s.kind(), prog.syms.intern_late(prog.files[file as usize].text(s.name)))).collect();
+                        let syms: Vec<(SegKind, crate::program::Sym)> = segs.iter().map(|s| (ast.seg_kind(*s), prog.syms.intern_late(prog.files[file as usize].seg_text(*s)))).collect();
                         if glob {
                             if let Some(t) = prog.resolve_mod_path(m, u.global, &syms, false, true) {
                                 if prog.def(t).kind == DefKind::Mod { self.module(prog, prog.def(t).sub, done); }

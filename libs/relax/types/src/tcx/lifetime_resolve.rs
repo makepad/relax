@@ -96,9 +96,9 @@ pub(super) fn elided_path_lifetimes(tcx: &Tcx, prog: &Program, owner: DefId, fil
         if let Some(def) = tcx.lifetime_path_def(prog, owner, file, module, &prefix) { break def; }
         proj_start -= 1;
     };
-    let has_generic_args = |i: usize| ast.gargs(segs[i].args()).is_some();
+    let has_generic_args = |i: usize| ast.gargs(ast.seg_args(segs[i])).is_some();
     for (i, segment) in segs.iter().enumerate() {
-        if matches!(ast.gargs_kind(segment.args()), Some(GenericArgsKind::Angle(args)) if ast.list(args).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(_)))) { continue; }
+        if matches!(ast.gargs_kind(ast.seg_args(*segment)), Some(GenericArgsKind::Angle(args)) if ast.list(args).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(_)))) { continue; }
         let type_def = match prog.def(base).kind {
             DefKind::AssocTy if i + 2 == proj_start => prog.def(base).parent,
             DefKind::Variant if i + 2 == proj_start && has_generic_args(i) => prog.def(base).parent,
@@ -390,8 +390,8 @@ impl LifetimeResolver<'_> {
         // names one type constructor: a struct, union, enum or primitive type.
         let primitive = |file: u32, path: &ast::Path| -> Option<&'static str> {
             let a = &self.prog.files[file as usize].ast;
-            if !path.no_qself() || path.global() || path.segs.len() != 1 || a.gargs(a.segs(path.segs)[0].args()).is_some() { return None; }
-            let text = self.prog.files[file as usize].text(a.segs(path.segs)[0].name);
+            if !path.no_qself() || path.global() || path.segs.len() != 1 || a.gargs(a.seg_args(a.segs(path.segs)[0])).is_some() { return None; }
+            let text = self.prog.files[file as usize].seg_text(a.segs(path.segs)[0]);
             crate::program::PRIMS.iter().find(|(name, _)| *name == text).map(|(name, _)| *name)
         };
         let impl_self = if parent.kind == DefKind::Impl {
@@ -416,7 +416,7 @@ impl LifetimeResolver<'_> {
                     match *ast.ty(child) {
                         ast::Ty::ImplicitSelf => { contains_self = true; break; }
                         ast::Ty::Path(path) if path.no_qself() => {
-                            if (path.segs.len() == 1 && ast.segs(path.segs)[0].kind() == SegKind::SelfType) ||
+                            if (path.segs.len() == 1 && ast.seg_kind(ast.segs(path.segs)[0]) == SegKind::SelfType) ||
                                 impl_self.is_some_and(|(d, prim)| match d {
                                     Some(d) => self.tcx.resolve_type_path_def(self.prog, self.file, self.module, &path) == Some(d),
                                     None => self.tcx.resolve_type_path_def(self.prog, self.file, self.module, &path).is_none() && primitive(self.file, &path) == prim,
@@ -544,7 +544,7 @@ impl LifetimeResolver<'_> {
         }
         self.resolve_elided_lifetimes_in_path(path, inferred);
         for segment in ast.segs(path.segs) {
-            if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(segment.args()) {
+            if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(ast.seg_args(*segment)) {
                 let crate::ast::ParenArgsRow { inputs: params, ret } = *ast.row(row);
                 // Probe the lifetime ribs: the nearest poly-trait binder introduces the
                 // sugar's lifetimes; with no binder in between, walk the arguments normally.
@@ -565,7 +565,7 @@ impl LifetimeResolver<'_> {
                     }
                 }
             } else {
-                self.visit_generic_args(segment.args());
+                self.visit_generic_args(ast.seg_args(*segment));
             }
         }
     }
@@ -579,7 +579,7 @@ impl LifetimeResolver<'_> {
         if inferred { return; }
         let segs = self.prog.files[self.file as usize].ast.segs(path.segs);
         for (i, count) in elided_path_lifetimes(self.tcx, self.prog, self.owner, self.file, self.module, path) {
-            let name = segs[i].name.lo;
+            let name = self.prog.files[self.file as usize].ast.seg_name(segs[i]).lo;
             for index in 0..count {
                 self.resolve_lifetime(LifetimeKey::Path(path.segs.lo + i as u32, index), None, name, true);
             }
@@ -732,8 +732,10 @@ impl LifetimeResolver<'_> {
             ast::ExprKind::Binary(_, a, b) | ast::ExprKind::Assign(a, b) | ast::ExprKind::AssignOp(_, a, b) | ast::ExprKind::Index(a, b) => { self.visit_expr(a); self.visit_expr(b); }
             ast::ExprKind::Call(f, args) => { self.visit_expr(f); for e in self.prog.files[self.file as usize].ast.list(args) { self.visit_expr(*e); } }
             ast::ExprKind::MethodCall(recv, row) => {
-                let ast::MethodCallRow { turbofish, args, .. } = *self.prog.files[self.file as usize].ast.row(row);
-                self.visit_expr(recv); self.visit_generic_args(turbofish); for e in self.prog.files[self.file as usize].ast.list(args) { self.visit_expr(*e); }
+                let ast = &self.prog.files[self.file as usize].ast;
+                let ast::MethodCallRow { seg, args } = *ast.row(row);
+                let turbofish = ast.seg_args(seg);
+                self.visit_expr(recv); self.visit_generic_args(turbofish); for e in ast.list(args) { self.visit_expr(*e); }
             }
             ast::ExprKind::Cast(e, t) => { self.visit_expr(e); self.visit_ty(t); }
             ast::ExprKind::Block(b, _) | ast::ExprKind::Unsafe(b) | ast::ExprKind::TryBlock(b) | ast::ExprKind::Loop(b, _) => self.visit_block(b),
@@ -791,7 +793,7 @@ fn path_types(ast: &ast::Ast, path: &ast::Path, out: &mut Vec<ast::TyId>) {
         out.push(qself.ty);
         if let Some(path) = qself.trait_path.get() { path_types(ast, &path, out); }
     }
-    for segment in ast.segs(path.segs) { argument_types(ast, segment.args(), out); }
+    for segment in ast.segs(path.segs) { argument_types(ast, ast.seg_args(*segment), out); }
 }
 fn argument_types(ast: &ast::Ast, args: ast::GenericArgsId, out: &mut Vec<ast::TyId>) {
     match ast.gargs_kind(args) {

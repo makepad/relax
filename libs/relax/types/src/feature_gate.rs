@@ -705,7 +705,7 @@ impl<'a> Gates<'a> {
             Ty::Tuple(l) => for &t in ast.list(l) { self.impl_traits(t, out) },
             Ty::Path(p) => {
                 for seg in ast.segs(p.segs) {
-                    if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                    if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
                         for ga in ast.list(l) {
                             match ga.kind() {
                                 GenericArgKind::Type(t) => self.impl_traits(t, out),
@@ -801,7 +801,7 @@ impl<'a> Gates<'a> {
     fn trait_path_sugar(&mut self, path: &Path) {
         let ast = self.ast;
         let Some(last) = ast.segs(path.segs).last().copied() else { return };
-        let paren = match ast.gargs_kind(last.args()) {
+        let paren = match ast.gargs_kind(ast.seg_args(last)) {
             Some(GenericArgsKind::Paren(..)) => true,
             Some(GenericArgsKind::Angle(_)) => false,
             None => return,
@@ -838,7 +838,7 @@ impl<'a> Gates<'a> {
     fn path_stability(&mut self, p: &Path) {
         if p.has_qself() || !matches!(self.pf.expansion_kind(p.lo), crate::parser::ExpnKind::Root | crate::parser::ExpnKind::LocalRules) { return; }
         let segs = self.ast.segs(p.segs);
-        let names: Vec<&str> = segs.iter().map(|sg| self.pf.text(sg.name)).collect();
+        let names: Vec<&str> = segs.iter().map(|sg| self.pf.seg_text(*sg)).collect();
         if !matches!(names.first(), Some(&"std" | &"core" | &"alloc")) { return; }
         // (a local item or crate of that name shadows the library's)
         if !p.global() {
@@ -852,7 +852,7 @@ impl<'a> Gates<'a> {
             // (no module of rustc's library: its resolve error for the path)
             // (at the segment that does not resolve, rustc's span)
             if !self.feats.has(RELAX_INTERNALS) {
-                self.errors.push(self.prog.record_error(self.file, segs[1].name.lo, "typeck", format!("E0433: cannot find `intrinsics_mem` in `{root}`")));
+                self.errors.push(self.prog.record_error(self.file, self.ast.seg_name(segs[1]).lo, "typeck", format!("E0433: cannot find `intrinsics_mem` in `{root}`")));
             }
             return;
         }
@@ -873,7 +873,7 @@ impl<'a> Gates<'a> {
             }
         }
         for seg in self.ast.segs(p.segs).to_vec() {
-            self.generic_args(seg.args());
+            self.generic_args(self.ast.seg_args(seg));
         }
     }
 
@@ -1063,8 +1063,8 @@ impl<'a> Gates<'a> {
                 return;
             }
         };
-        if seg.kind() != SegKind::Ident { return; }
-        let name = self.pf.text(seg.name).to_string();
+        if ast.seg_kind(seg) != SegKind::Ident { return; }
+        let name = self.pf.seg_text(seg).to_string();
         // (an item of the enclosing blocks with that name wins over an outer rib)
         let declared = |ns_type: bool| items.iter().any(|&i| {
             let it = ast.item(i);
@@ -1084,7 +1084,7 @@ impl<'a> Gates<'a> {
             if let Some(tp) = hit {
                 if tp != ns_type { continue; }
                 let what = if ns_type { "type parameters" } else { "local variables" };
-                self.uncoded(seg.name.lo, &format!("imports cannot refer to {}", what));
+                self.uncoded(ast.seg_name(seg).lo, &format!("imports cannot refer to {}", what));
             }
         }
     }
@@ -1167,7 +1167,7 @@ impl<'a> Gates<'a> {
             ExprKind::MethodCall(recv, r) => {
                 self.expr(recv);
                 let m = *ast.row(r);
-                self.generic_args(m.turbofish);
+                self.generic_args(ast.seg_args(m.seg));
                 for &a in ast.list(m.args).to_vec().iter() { self.expr(a) }
             }
             ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => self.block(b),
@@ -1209,7 +1209,7 @@ impl<'a> Gates<'a> {
                 let m = *ast.row(r);
                 // `cfg!(pred)`: the predicate's cfg gates
                 let segs = ast.segs(m.path.segs);
-                if segs.len() == 1 && self.pf.text(segs[0].name) == "cfg" {
+                if segs.len() == 1 && self.pf.seg_text(segs[0]) == "cfg" {
                     self.cfg_gates(m.toks.lo as usize, m.toks.hi as usize);
                 }
                 // rustc_ast_lowering asm.rs lower_inline_asm: `options(may_unwind)` needs asm_unwind

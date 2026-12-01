@@ -121,7 +121,7 @@ pub(super) fn converted(u: &Unit, body: &relax_types::typeck::Body, pf: &crate::
             if pointer_like(u, from, false) {
                 if pointer_like(u, to, true) {
                     // (a byte offset keeps the type and moves off its fields)
-                    let bytewise = matches!(pf.text(ast.row(row).name), "byte_add" | "byte_sub" | "byte_offset" | "wrapping_byte_add" | "wrapping_byte_sub" | "wrapping_byte_offset");
+                    let bytewise = matches!(pf.seg_text(ast.row(row).seg), "byte_add" | "byte_sub" | "byte_offset" | "wrapping_byte_add" | "wrapping_byte_sub" | "wrapping_byte_offset");
                     mark(pointee_adt(u, from), if bytewise { None } else { pointee_adt(u, to) });
                 }
             } else if pointer_like(u, to, false) && pointee_adt(u, to).is_none() {
@@ -130,7 +130,7 @@ pub(super) fn converted(u: &Unit, body: &relax_types::typeck::Body, pf: &crate::
             }
         }
         ExprKind::Call(f, args) => {
-            let transmute = matches!(ast.expr(f).kind, ExprKind::Path(p) if ast.segs(p.segs).last().is_some_and(|s| matches!(pf.text(s.name), "transmute" | "transmute_copy")));
+            let transmute = matches!(ast.expr(f).kind, ExprKind::Path(p) if ast.segs(p.segs).last().is_some_and(|s| matches!(pf.seg_text(*s), "transmute" | "transmute_copy")));
             let to = body.ty(e);
             for &x in ast.list(args) {
                 if !body.has_expr(x) {
@@ -276,11 +276,11 @@ pub(super) fn parsed_raw_write(prog: &Program, d: DefId) -> bool {
             match kind {
                 ExprKind::Cast(_, t) => match *self.ast.ty(t) {
                     Ty::Ptr(..) => true,
-                    Ty::Path(p) => self.ast.segs(p.segs).last().is_some_and(|s| matches!(self.pf.text(s.name), "usize" | "isize" | "u64" | "i64" | "u128")),
+                    Ty::Path(p) => self.ast.segs(p.segs).last().is_some_and(|s| matches!(self.pf.seg_text(*s), "usize" | "isize" | "u64" | "i64" | "u128")),
                     _ => false,
                 },
-                ExprKind::MethodCall(_, row) => named(self.pf.text(self.ast.row(row).name)),
-                ExprKind::Call(f, _) => matches!(self.ast.expr(f).kind, ExprKind::Path(p) if self.ast.segs(p.segs).last().is_some_and(|s| named(self.pf.text(s.name)))),
+                ExprKind::MethodCall(_, row) => named(self.pf.seg_text(self.ast.row(row).seg)),
+                ExprKind::Call(f, _) => matches!(self.ast.expr(f).kind, ExprKind::Path(p) if self.ast.segs(p.segs).last().is_some_and(|s| named(self.pf.seg_text(*s)))),
                 _ => false,
             }
         }

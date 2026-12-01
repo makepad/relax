@@ -233,11 +233,11 @@ fn leaves(prog: &Program, file: u32, ast: &Ast, t: &UseTree, start: u32, item_hi
         UseTree::Name(seg, rename) => {
             let mut segs = prefix.clone();
             segs.push(seg);
-            let end = rename.get().map_or(seg.name.hi, |r| r.hi);
+            let end = rename.get().map_or(ast.seg_name(seg).hi, |r| r.hi);
             let name = match rename.get() {
                 Some(r) => { let n = pf.text(r); if n == "_" { None } else { Some(n.to_string()) } }
                 None => {
-                    if seg.kind() == SegKind::SelfValue { prefix.last().map(|s| pf.text(s.name).to_string()) } else { Some(pf.text(seg.name).to_string()) }
+                    if ast.seg_kind(seg) == SegKind::SelfValue { prefix.last().map(|s| pf.seg_text(*s).to_string()) } else { Some(pf.seg_text(seg).to_string()) }
                 }
             };
             let under = rename.get().is_some_and(|r| pf.text(r) == "_");
@@ -251,7 +251,7 @@ fn leaves(prog: &Program, file: u32, ast: &Ast, t: &UseTree, start: u32, item_hi
         }
         UseTree::Glob => {
             // `*` has no segment of its own: ends at the last segment's end + `::*`
-            let end = prefix.last().map_or(start, |s| s.name.hi);
+            let end = prefix.last().map_or(start, |s| ast.seg_name(*s).hi);
             out.push(Leaf { name: None, glob: true, empty: false, under: false, span: (start, end + 3) , segs: prefix.clone() });
         }
         UseTree::Group(l) => {
@@ -275,7 +275,7 @@ fn ast_item_lo(prog: &Program, d: DefId) -> u32 {
 
 fn first_pos(ast: &Ast, t: &UseTree) -> Option<u32> {
     match *t {
-        UseTree::Name(seg, _) | UseTree::Path(seg, _) => Some(seg.name.lo),
+        UseTree::Name(seg, _) | UseTree::Path(seg, _) => Some(ast.seg_name(seg).lo),
         UseTree::Group(l) => ast.list(l).first().and_then(|c| first_pos(ast, c)),
         UseTree::Glob => None,
     }
@@ -494,7 +494,7 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
             let pf0 = &prog.files[sc.file as usize];
             let dup_glob = |l: &Leaf| -> bool {
                 if !l.glob { return false; }
-                let text: Vec<&str> = l.segs.iter().map(|s| pf0.text(s.name)).collect();
+                let text: Vec<&str> = l.segs.iter().map(|s| pf0.seg_text(*s)).collect();
                 let mut n = 0;
                 for &o in &sc.items {
                     let oi = sc.ast.item(o);
@@ -502,7 +502,7 @@ pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems,
                     let u2 = *sc.ast.row(r2);
                     let mut l2 = Vec::new();
                     leaves(prog, sc.file, sc.ast, &u2.tree, first_pos(sc.ast, &u2.tree).unwrap_or(oi.lo), oi.hi, &mut Vec::new(), &mut l2);
-                    n += l2.iter().filter(|x| x.glob && x.segs.iter().map(|s| pf0.text(s.name)).collect::<Vec<_>>() == text).count();
+                    n += l2.iter().filter(|x| x.glob && x.segs.iter().map(|s| pf0.seg_text(*s)).collect::<Vec<_>>() == text).count();
                 }
                 n > 1
             };
@@ -741,7 +741,7 @@ impl Ctx<'_, '_> {
         let prog = self.prog;
         let pf = &prog.files[self.sc.file as usize];
         unresolved.iter().any(|im| !im.ext && im.module == self.sc.module && im.glob == l.glob && if l.glob {
-            im.segs.len() == l.segs.len() && im.segs.iter().zip(&l.segs).all(|((_, s), ls)| prog.syms.str(*s) == pf.text(ls.name))
+            im.segs.len() == l.segs.len() && im.segs.iter().zip(&l.segs).all(|((_, s), ls)| prog.syms.str(*s) == pf.seg_text(*ls))
         } else {
             l.name.as_deref().is_some_and(|n| im.bind.is_some_and(|b| prog.syms.str(b) == n))
         })
@@ -752,7 +752,7 @@ impl Ctx<'_, '_> {
         let prog = self.prog;
         let pf = &prog.files[self.sc.file as usize];
         if self.sc.block { return false; }
-        let segs: Vec<(SegKind, crate::program::Sym)> = l.segs.iter().map(|s| (s.kind(), prog.syms.intern_late(pf.text(s.name)))).collect();
+        let segs: Vec<(SegKind, crate::program::Sym)> = l.segs.iter().map(|s| (pf.ast.seg_kind(*s), prog.syms.intern_late(pf.seg_text(*s)))).collect();
         let Some(target) = prog.resolve_mod_path(self.sc.module, false, &segs, false, true).or_else(|| prog.resolve_mod_path(self.sc.module, true, &segs, false, true)) else { return false };
         let td = prog.def(target);
         if td.kind != DefKind::Mod { return false; }
@@ -768,8 +768,8 @@ impl Ctx<'_, '_> {
         let pf = &prog.files[self.sc.file as usize];
         if self.sc.block || self.sc.module == u32::MAX { return true; }
         let Some((last, prefix)) = l.segs.split_last() else { return true };
-        let segs: Vec<(SegKind, crate::program::Sym)> = prefix.iter().map(|s| (s.kind(), prog.syms.intern_late(pf.text(s.name)))).collect();
-        let name = prog.syms.intern_late(pf.text(last.name));
+        let segs: Vec<(SegKind, crate::program::Sym)> = prefix.iter().map(|s| (pf.ast.seg_kind(*s), prog.syms.intern_late(pf.seg_text(*s)))).collect();
+        let name = prog.syms.intern_late(pf.seg_text(*last));
         let found = if segs.is_empty() {
             prog.lookup_in_scope(self.sc.module, name, true)
         } else {
@@ -794,7 +794,7 @@ impl Ctx<'_, '_> {
         let Some(name) = l.name.as_deref() else { return false };
         let pf = &prog.files[sc.file as usize];
         // `use source as target` with another name is never redundant
-        if l.segs.last().is_none_or(|s| pf.text(s.name) != name) { return false; }
+        if l.segs.last().is_none_or(|s| pf.seg_text(*s) != name) { return false; }
         let sym = prog.syms.intern_late(name);
         let mut any = false;
         for ns in [true, false] {
@@ -818,7 +818,7 @@ impl Ctx<'_, '_> {
         let pf = &prog.files[sc.file as usize];
         if sc.module == u32::MAX { return !l.empty; }
         if l.glob {
-            let segs: Vec<(SegKind, crate::program::Sym)> = l.segs.iter().map(|s| (s.kind(), prog.syms.intern_late(pf.text(s.name)))).collect();
+            let segs: Vec<(SegKind, crate::program::Sym)> = l.segs.iter().map(|s| (pf.ast.seg_kind(*s), prog.syms.intern_late(pf.seg_text(*s)))).collect();
             let Some(target) = prog.resolve_mod_path(sc.module, false, &segs, false, true).or_else(|| prog.resolve_mod_path(sc.module, true, &segs, false, true)) else { return true };
             let td = prog.def(target);
             // a proc-macro crate's macros are not bindings Relax lists: its glob cannot be judged

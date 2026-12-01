@@ -520,7 +520,7 @@ impl V<'_> {
                 let args = *self.ast.mac_arg(m.args);
                 // rustc check_unsafety: `asm!` is an unsafe operation (UseOfInlineAssembly);
                 // `naked_asm!` is not, its `#[unsafe(naked)]` function is the unit of unsafety
-                if args.asm.is_some() && self.ast.segs(m.path.segs).last().is_some_and(|s| self.pf.text(s.name) == "asm") {
+                if args.asm.is_some() && self.ast.segs(m.path.segs).last().is_some_and(|s| self.pf.seg_text(*s) == "asm") {
                     self.requires_unsafe(lo, Op::UseOfInlineAssembly);
                 }
                 // rustc check_unsafety: a label block of `asm!` is a safe context of its own

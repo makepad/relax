@@ -308,7 +308,7 @@ impl BoundVarContext<'_> {
             let (name, pos, lifetime) = match arg.kind() {
                 GenericArgKind::Lifetime(lt) => (text(lt), lt.lo, true),
                 GenericArgKind::Type(t) => match ast.ty(t) {
-                    ast::Ty::Path(p) if p.no_qself() && ast.segs(p.segs).len() == 1 => { let seg = ast.segs(p.segs)[0]; (text(seg.name), seg.name.lo, false) }
+                    ast::Ty::Path(p) if p.no_qself() && ast.segs(p.segs).len() == 1 => { let seg = ast.segs(p.segs)[0]; (text(ast.seg_name(seg)), ast.seg_name(seg).lo, false) }
                     _ => continue,
                 },
                 _ => continue,
@@ -429,8 +429,8 @@ impl LifetimeCollector<'_> {
             if path.has_qself() { return; }
             if path.segs.len() > 1 {
                 let root = ast.segs(path.segs)[0];
-                let symbol = self.prog.syms.get(self.prog.files[file as usize].text(root.name));
-                if root.kind() == SegKind::SelfType || symbol.is_some_and(|name| self.tcx.lifetime_path_is_parameter(self.prog, self.owner, name)) { return; }
+                let symbol = self.prog.syms.get(self.prog.files[file as usize].seg_text(root));
+                if ast.seg_kind(root) == SegKind::SelfType || symbol.is_some_and(|name| self.tcx.lifetime_path_is_parameter(self.prog, self.owner, name)) { return; }
             }
             let resolved = self.tcx.lifetime_path_def(self.prog, self.owner, file, self.tcx.item_module(self.prog, self.owner), path);
             if let Some(def) = resolved {
@@ -441,7 +441,7 @@ impl LifetimeCollector<'_> {
                 }
             }
             if let Some(last) = ast.segs(path.segs).last() {
-                self.args(last.args());
+                self.args(ast.seg_args(*last));
                 let segment = path.segs.lo + path.segs.len() as u32 - 1;
                 self.implicit_args(segment);
             }
@@ -451,7 +451,7 @@ impl LifetimeCollector<'_> {
                 if let Some(path) = qself.trait_path.get() { self.path(&path); }
             }
             for (i, segment) in ast.segs(path.segs).iter().enumerate() {
-                self.args(segment.args());
+                self.args(ast.seg_args(*segment));
                 self.implicit_args(path.segs.lo + i as u32);
             }
         }
@@ -500,7 +500,7 @@ impl LifetimeCollector<'_> {
             if walker.constrained.get(i as usize) == Some(&true) { self.lifetime(LifetimeKey::Path(segment, i)); }
             i += 1;
         }
-        if let Some(GenericArgsKind::Angle(arguments)) = ast.gargs_kind(last.args()) {
+        if let Some(GenericArgsKind::Angle(arguments)) = ast.gargs_kind(ast.seg_args(*last)) {
             for &arg in ast.list(arguments) {
                 if matches!(arg.kind(), GenericArgKind::Binding(..) | GenericArgKind::Constraint(..)) { continue; }
                 match walker.constrained.get(i as usize) {
@@ -820,12 +820,12 @@ impl BoundVarContext<'_> {
         };
         let segments = ast.segs(path.segs);
         let Some(segment) = segments.first() else { return; };
-        let symbol = self.prog.syms.get(self.prog.files[self.file as usize].text(segment.name));
-        let parameter = path.no_qself() && segments.len() == 1 && segment.args().is_none() && symbol.is_some_and(|name| self.tcx.lifetime_path_is_parameter(self.prog, self.owner, name));
-        if segment.kind() == SegKind::SelfType && !parameter {
-            self.tcx.dcx.report_unowned(self.cause(segment.name.lo), "precise capture cannot name the Self alias of an impl".into());
+        let symbol = self.prog.syms.get(self.prog.files[self.file as usize].seg_text(*segment));
+        let parameter = path.no_qself() && segments.len() == 1 && ast.seg_args(*segment).is_none() && symbol.is_some_and(|name| self.tcx.lifetime_path_is_parameter(self.prog, self.owner, name));
+        if ast.seg_kind(*segment) == SegKind::SelfType && !parameter {
+            self.tcx.dcx.report_unowned(self.cause(ast.seg_name(*segment).lo), "precise capture cannot name the Self alias of an impl".into());
         } else if !parameter {
-            self.tcx.dcx.report_unowned(self.cause(segment.name.lo), "precise capture must name a type or const parameter".into());
+            self.tcx.dcx.report_unowned(self.cause(ast.seg_name(*segment).lo), "precise capture must name a type or const parameter".into());
         }
     }
 
@@ -979,8 +979,10 @@ impl BoundVarContext<'_> {
             ast::ExprKind::Binary(_, a, b) | ast::ExprKind::Assign(a, b) | ast::ExprKind::AssignOp(_, a, b) | ast::ExprKind::Index(a, b) => { self.visit_expr(a); self.visit_expr(b); }
             ast::ExprKind::Call(f, args) => { self.visit_expr(f); for e in self.prog.files[self.file as usize].ast.list(args) { self.visit_expr(*e); } }
             ast::ExprKind::MethodCall(recv, row) => {
-                let ast::MethodCallRow { turbofish, args, .. } = *self.prog.files[self.file as usize].ast.row(row);
-                self.visit_expr(recv); self.visit_constraint_args(turbofish); for e in self.prog.files[self.file as usize].ast.list(args) { self.visit_expr(*e); }
+                let ast = &self.prog.files[self.file as usize].ast;
+                let ast::MethodCallRow { seg, args } = *ast.row(row);
+                let turbofish = ast.seg_args(seg);
+                self.visit_expr(recv); self.visit_constraint_args(turbofish); for e in ast.list(args) { self.visit_expr(*e); }
             }
             ast::ExprKind::Cast(e, t) => { self.visit_expr(e); self.visit_ty(t); }
             ast::ExprKind::Block(b, _) | ast::ExprKind::Unsafe(b) | ast::ExprKind::TryBlock(b) | ast::ExprKind::Loop(b, _) => self.visit_block(b),
@@ -1030,8 +1032,8 @@ impl BoundVarContext<'_> {
         if let Some(qself) = ast.qself(path) { return if qself.trait_path.is_none() { 0 } else { segs.len() }; }
         if segs.len() < 2 || path.global() { return segs.len(); }
         let first = &segs[0];
-        let first_is_param = first.kind() == SegKind::SelfType || (first.kind() == SegKind::Ident
-            && self.prog.syms.get(self.prog.files[self.file as usize].text(first.name)).is_some_and(|name| self.tcx.lifetime_path_is_parameter(self.prog, self.owner, name)));
+        let first_is_param = ast.seg_kind(*first) == SegKind::SelfType || (ast.seg_kind(*first) == SegKind::Ident
+            && self.prog.syms.get(self.prog.files[self.file as usize].seg_text(*first)).is_some_and(|name| self.tcx.lifetime_path_is_parameter(self.prog, self.owner, name)));
         if first_is_param { return 1; }
         if self.tcx.lifetime_path_def(self.prog, self.owner, self.file, self.module, path).is_some() { return segs.len(); }
         (1..segs.len()).rev().find(|&k| {
@@ -1047,7 +1049,7 @@ impl BoundVarContext<'_> {
         let ast = &self.prog.files[self.file as usize].ast;
         // The resolved prefix only picks the containers whose bounds give the written arguments'
         // object lifetime defaults: a path without arguments (most body paths) resolves nothing.
-        let angle_args = |s: &ast::PathSeg| matches!(ast.gargs_kind(s.args()), Some(GenericArgsKind::Angle(a)) if !ast.list(a).is_empty());
+        let angle_args = |s: &ast::PathSeg| matches!(ast.gargs_kind(ast.seg_args(*s)), Some(GenericArgsKind::Angle(a)) if !ast.list(a).is_empty());
         let resolved_len = if ast.qself(path).is_some() || ast.segs(path.segs).iter().any(angle_args) { self.resolved_prefix_len(path) } else { 0 };
         let resolved = ast::Path { segs: path.segs.prefix(resolved_len), ..*path };
         // rustc visit_qpath, QPath::TypeRelative: the defaults such a path induces would need
@@ -1060,7 +1062,7 @@ impl BoundVarContext<'_> {
             if let Some(trait_path) = qself.trait_path.get() { self.visit_path(&trait_path, inferred); }
         }
         for (i, segment) in ast.segs(path.segs).iter().enumerate() {
-            if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(segment.args()) {
+            if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(ast.seg_args(*segment)) {
                 let crate::ast::ParenArgsRow { inputs, ret: output } = *ast.row(row);
                 self.scopes.push(Scope::ObjectLifetimeDefault(Some(ResolvedArg::StaticLifetime)));
                 for &ty in ast.list(inputs) { self.visit_ty(ty); }
@@ -1069,7 +1071,7 @@ impl BoundVarContext<'_> {
                 continue;
             }
             let segment_id = path.segs.lo + i as u32;
-            let arguments = match ast.gargs_kind(segment.args()) { Some(GenericArgsKind::Angle(arguments)) => ast.list(arguments), _ => &[] };
+            let arguments = match ast.gargs_kind(ast.seg_args(*segment)) { Some(GenericArgsKind::Angle(arguments)) => ast.list(arguments), _ => &[] };
             let mut lifetimes = Vec::new();
             for argument in arguments {
                 if let GenericArgKind::Lifetime(name) = argument.kind() {
@@ -1080,7 +1082,7 @@ impl BoundVarContext<'_> {
             let mut j = 0;
             while self.rbv.names.uses.contains_key(&LifetimeKey::Path(segment_id, j)) {
                 let key = LifetimeKey::Path(segment_id, j);
-                self.visit_lifetime(key, segment.name.lo);
+                self.visit_lifetime(key, ast.seg_name(*segment).lo);
                 lifetimes.push(self.mapped(key));
                 j += 1;
             }
@@ -1222,7 +1224,7 @@ impl BoundVarContext<'_> {
                 if let ast::WherePred::Bound { hrtb, ty, bounds } = *pred {
                     if !hrtb.is_empty() { continue; }
                     if let ast::Ty::Path(path) = file.ast.ty(ty) {
-                        if path.no_qself() && path.segs.len() == 1 && file.text(file.ast.segs(path.segs)[0].name) == name { add(bounds); }
+                        if path.no_qself() && path.segs.len() == 1 && file.seg_text(file.ast.segs(path.segs)[0]) == name { add(bounds); }
                     }
                 }
             }
@@ -1258,7 +1260,7 @@ impl BoundVarContext<'_> {
                     };
                     let index = segments.len().checked_sub(reverse_index + 1)?;
                     let segment = ast.segs(segments)[index];
-                    if let Some(GenericArgsKind::Angle(args)) = ast.gargs_kind(segment.args()) {
+                    if let Some(GenericArgsKind::Angle(args)) = ast.gargs_kind(ast.seg_args(segment)) {
                         let mut ordinal = 0;
                         for arg in ast.list(args) {
                             if let GenericArgKind::Lifetime(lt) = arg.kind() {

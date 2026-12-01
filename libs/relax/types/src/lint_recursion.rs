@@ -435,7 +435,7 @@ impl<'a> Rec<'a> {
                     let args = *ast.mac_arg(m.args);
                     if !self.exprs(args.exprs) { return false; }
                 }
-                let name = ast.segs(m.path.segs).last().map(|s| self.prog.files[self.body.file as usize].text(s.name).to_string()).unwrap_or_default();
+                let name = ast.segs(m.path.segs).last().map(|s| self.prog.files[self.body.file as usize].seg_text(*s).to_string()).unwrap_or_default();
                 match name.as_str() {
                     "panic" | "unreachable" | "todo" | "unimplemented" => self.diverging(),
                     // the failing branch panics

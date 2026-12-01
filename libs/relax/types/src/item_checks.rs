@@ -262,12 +262,12 @@ fn vis_path_segments(prog: &Program, file: u32, scope: u32, p: crate::ast::Row<c
     let written = ast.segs(p.segs);
     let from = prog.mods[scope as usize].normal;
     for k in 1..segs.len().saturating_sub(1) {
-        if written[k].kind() != SegKind::Ident { continue; }
+        if ast.seg_kind(written[k]) != SegKind::Ident { continue; }
         match prog.resolve_mod_path(from, p.global(), &segs[..=k], false, false) {
             Some(m) if prog.def(m).kind != DefKind::Mod => {
-                let at = written[k].name.lo;
+                let at = ast.seg_name(written[k]).lo;
                 if at < pf.src_len {
-                    errors.push(prog.record_error(file, at, "resolve", format!("E0433: cannot find module `{}` in `{}`", pf.text(written[k].name), pf.text(written[k - 1].name))));
+                    errors.push(prog.record_error(file, at, "resolve", format!("E0433: cannot find module `{}` in `{}`", pf.seg_text(written[k]), pf.seg_text(written[k - 1]))));
                 }
                 break;
             }
@@ -295,7 +295,7 @@ pub fn super_paths(prog: &Program, j: Judged) -> Vec<String> {
             ast::VisKind::Super => depth(scope) == 0,
             ast::VisKind::In(p) => {
                 let p = ast.row(p);
-                let supers = ast.segs(p.segs).iter().take_while(|s| s.kind() == SegKind::Super).count();
+                let supers = ast.segs(p.segs).iter().take_while(|s| ast.seg_kind(**s) == SegKind::Super).count();
                 supers > depth(scope)
             }
             _ => false,
@@ -486,14 +486,14 @@ pub fn bound_assoc_cycles(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
             let ast::Bound::Trait { path, .. } = b else { continue };
             let Some(bt) = tcx.resolve_type_path_def(prog, def.file, def.scope, path) else { continue };
             for seg in ast.segs(path.segs) {
-                let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(seg.args()) else { continue };
+                let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*seg)) else { continue };
                 for a in ast.list(v) {
                     let ast::GenericArgKind::Binding(row) = a.kind() else { continue };
                     let t = ast.row(row).ty;
                     let ast::Ty::Path(p) = ast.ty(t) else { continue };
                     let segs = ast.segs(p.segs);
-                    if segs.len() == 2 && p.no_qself() && prog.files[def.file as usize].text(segs[0].name) == param {
-                        let sym = prog.syms.get(prog.files[def.file as usize].text(segs[1].name)).unwrap_or(u32::MAX);
+                    if segs.len() == 2 && p.no_qself() && prog.files[def.file as usize].seg_text(segs[0]) == param {
+                        let sym = prog.syms.get(prog.files[def.file as usize].seg_text(segs[1])).unwrap_or(u32::MAX);
                         if tcx.trait_assoc(prog, bt, sym).is_some() {
                             out.push(prog.record_error(def.file, pos, "typeck", format!("E0391: cycle detected when computing the bounds for type parameter `{}`", param)));
                         }
@@ -513,8 +513,8 @@ pub fn bound_assoc_cycles(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
             if let ast::Ty::Path(p) = ast.ty(*ty) {
                 let segs = ast.segs(p.segs);
                 if segs.len() == 1 && p.no_qself() {
-                    let name = prog.files[def.file as usize].text(segs[0].name).to_string();
-                    check(&name, ast.list(*bounds), segs[0].name.lo);
+                    let name = prog.files[def.file as usize].seg_text(segs[0]).to_string();
+                    check(&name, ast.list(*bounds), ast.seg_name(segs[0]).lo);
                 }
             }
         }
@@ -565,7 +565,7 @@ pub fn supertrait_cycles(prog: &Program, tcx: &Tcx, td: DefId) -> Vec<String> {
     for b in ast.list(*supers) {
         if let ast::Bound::Trait { path, .. } = b {
             for seg in ast.segs(path.segs) {
-                let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(seg.args()) else { continue };
+                let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*seg)) else { continue };
                 for a in ast.list(v) {
                     let ast::GenericArgKind::Constraint(row) = a.kind() else { continue };
                     let cbs = ast.row(row).bounds;
@@ -587,7 +587,7 @@ pub fn supertrait_cycles(prog: &Program, tcx: &Tcx, td: DefId) -> Vec<String> {
             let Some(bt) = tcx.resolve_type_path_def(prog, def.file, def.scope, path) else { continue };
             let mut names = Vec::new();
             for seg in ast.segs(path.segs) {
-                if let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(seg.args()) {
+                if let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*seg)) {
                     for g in ast.list(v) {
                         if let Some(t) = g.type_or_binding(ast) { self_assoc_names(ast, t, 0, &mut names); }
                     }
@@ -612,9 +612,9 @@ fn self_assoc_names(ast: &ast::Ast, t: ast::TyId, depth: u32, out: &mut Vec<ast:
     match ast.ty(t) {
         ast::Ty::Path(p) => {
             let segs = ast.segs(p.segs);
-            if segs.len() >= 2 && p.no_qself() && segs[0].kind() == ast::SegKind::SelfType { out.push(segs[1].name); }
+            if segs.len() >= 2 && p.no_qself() && ast.seg_kind(segs[0]) == ast::SegKind::SelfType { out.push(ast.seg_name(segs[1])); }
             for s in segs {
-                if let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(s.args()) {
+                if let Some(ast::GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*s)) {
                     for g in ast.list(v) {
                         if let Some(x) = g.type_or_binding(ast) { self_assoc_names(ast, x, depth + 1, out); }
                     }
@@ -1561,7 +1561,7 @@ pub fn assoc_const_elision(prog: &Program, d: DefId) -> Vec<String> {
             Ty::Ref(_, lt, x) => (match &lt.get() { None => refs_too, Some(l) => text(*l) == "'_" }) || anon(ast, text, *x, refs_too, depth + 1),
             Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Array(x, _) | Ty::Paren(x) => anon(ast, text, *x, refs_too, depth + 1),
             Ty::Tuple(l) => ast.list(*l).iter().any(|x| anon(ast, text, *x, refs_too, depth + 1)),
-            Ty::Path(p) => ast.segs(p.segs).iter().any(|s| args(s.args(), depth)),
+            Ty::Path(p) => ast.segs(p.segs).iter().any(|s| args(ast.seg_args(*s), depth)),
             _ => false,
         }
     }
@@ -1570,7 +1570,7 @@ pub fn assoc_const_elision(prog: &Program, d: DefId) -> Vec<String> {
     // a lifetime is in scope: one the impl declares (`impl<'a>`), or an anonymous one its header names
     let declared = iast.list(im.generics.params).iter().any(|p| matches!(p.kind, crate::ast::GenericParamKind::Lifetime(_)));
     let header = declared || anon(iast, &itext, im.self_ty, false, 0)
-        || im.trait_.get().as_ref().is_some_and(|p| iast.segs(p.segs).iter().any(|s| match iast.gargs_kind(s.args()) {
+        || im.trait_.get().as_ref().is_some_and(|p| iast.segs(p.segs).iter().any(|s| match iast.gargs_kind(iast.seg_args(*s)) {
             Some(GenericArgsKind::Angle(v)) => iast.list(v).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(l) if itext(l) == "'_")),
             _ => false,
         }));
@@ -1797,7 +1797,7 @@ pub fn precise_capture_params(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String
                 match b {
                     Bound::Use(a) => out.push((*a, t)),
                     Bound::Trait { path, .. } => for s in ast.segs(path.segs) {
-                        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(s.args()) {
+                        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*s)) {
                             for a in ast.list(v) { if let Some(x) = a.type_or_binding(ast) { walk(ast, x, out, depth + 1); } }
                         }
                     },
@@ -1811,7 +1811,7 @@ pub fn precise_capture_params(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String
             Ty::Ref(_, _, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Array(x, _) | Ty::Paren(x) => walk(ast, *x, out, depth + 1),
             Ty::Tuple(l) => for x in ast.list(*l) { walk(ast, *x, out, depth + 1); },
             Ty::Path(p) => for s in ast.segs(p.segs) {
-                if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(s.args()) {
+                if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*s)) {
                     for a in ast.list(v) { if let Some(x) = a.type_or_binding(ast) { walk(ast, x, out, depth + 1); } }
                 }
             },
@@ -1829,7 +1829,7 @@ pub fn precise_capture_params(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String
         for a in ast.list(list) {
             match a.kind() {
                 GenericArgKind::Lifetime(lt) => listed.push(pf.text(lt)),
-                GenericArgKind::Type(t) => if let Ty::Path(p) = ast.ty(t) { if p.no_qself() && ast.segs(p.segs).len() == 1 { listed.push(pf.text(ast.segs(p.segs)[0].name)); } },
+                GenericArgKind::Type(t) => if let Ty::Path(p) = ast.ty(t) { if p.no_qself() && ast.segs(p.segs).len() == 1 { listed.push(pf.seg_text(ast.segs(p.segs)[0])); } },
                 _ => {}
             }
         }

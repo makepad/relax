@@ -422,7 +422,7 @@ impl DefCollector<'_> {
         let Some(first) = self.ast.segs(p.segs).first() else { return; };
         let type_ns = type_ns || p.segs.len() > 1;
         let pf = &self.prog.files[self.file as usize];
-        let name = pf.text(first.name);
+        let name = pf.seg_text(*first);
         let mut restriction = None;
         let mut forward = false;
         let mut found = false;
@@ -434,9 +434,9 @@ impl DefCollector<'_> {
                 ValueRib::Forward(names) => {
                     if names.iter().any(|n| pf.text(*n) == name) { forward = true; }
                 }
-                ValueRib::Generic(binding, ty) if *ty == type_ns && pf.text(*binding) == name && pf.hyg_visible(binding.lo, first.name.lo) => { found = true; break; }
+                ValueRib::Generic(binding, ty) if *ty == type_ns && pf.text(*binding) == name && pf.hyg_visible(binding.lo, self.ast.seg_name(*first).lo) => { found = true; break; }
                 ValueRib::SelfParam if type_ns && name == "Self" => { found = true; break; }
-                ValueRib::Binding(binding) if !type_ns && pf.text(*binding) == name && pf.hyg_visible(binding.lo, first.name.lo) => return,
+                ValueRib::Binding(binding) if !type_ns && pf.text(*binding) == name && pf.hyg_visible(binding.lo, self.ast.seg_name(*first).lo) => return,
                 ValueRib::Module(scope) => {
                     if let Some(sym) = self.prog.syms.get(name) {
                         if self.prog.lookup_in_module(*scope, sym, type_ns, &mut Vec::new()).is_some() { return; }
@@ -629,7 +629,7 @@ impl DefCollector<'_> {
             self.visit_ty(q.ty, opaque);
             if let Some(path) = q.trait_path.get() { self.visit_path(path, opaque); }
         }
-        for s in self.ast.segs(p.segs) { self.visit_args(s.args(), opaque); }
+        for s in self.ast.segs(p.segs) { self.visit_args(self.ast.seg_args(*s), opaque); }
     }
     fn visit_args(&mut self, args: GenericArgsId, opaque: bool) {
         match self.ast.gargs_kind(args) {
@@ -694,7 +694,7 @@ impl DefCollector<'_> {
             _ => e,
         };
         match self.ast.expr(e).kind {
-            ExprKind::Path(p) => p.no_qself() && !p.global() && p.segs.len() == 1 && self.ast.gargs(self.ast.segs(p.segs)[0].args()).is_none(),
+            ExprKind::Path(p) => p.no_qself() && !p.global() && p.segs.len() == 1 && self.ast.gargs(self.ast.seg_args(self.ast.segs(p.segs)[0])).is_none(),
             _ => false,
         }
     }
@@ -805,7 +805,8 @@ impl DefCollector<'_> {
                 self.visit_expr(f); for e in self.ast.list(args) { self.visit_expr(*e); }
             }
             ExprKind::MethodCall(recv, row) => {
-                let MethodCallRow { turbofish, args, .. } = *self.ast.row(row);
+                let MethodCallRow { seg, args } = *self.ast.row(row);
+                let turbofish = self.ast.seg_args(seg);
                 self.visit_expr(recv); self.visit_args(turbofish, false); for e in self.ast.list(args) { self.visit_expr(*e); }
             }
             ExprKind::Cast(e, t) => { self.visit_expr(e); self.visit_ty(t, false); }
@@ -874,8 +875,8 @@ impl DefCollector<'_> {
         let ExprKind::Path(path) = self.ast.expr(callee).kind else { return; };
         if !path.no_qself() { return; }
         let Some(last) = self.ast.segs(path.segs).last() else { return; };
-        if self.ast.gargs(last.args()).is_some() { return; }
-        let text = self.prog.files[self.file as usize].text(last.name);
+        if self.ast.gargs(self.ast.seg_args(*last)).is_some() { return; }
+        let text = self.prog.files[self.file as usize].seg_text(*last);
         let text = text.strip_prefix("r#").unwrap_or(text).to_string();
         let name = self.prog.syms.intern(&text);
         if let Some(names) = self.call_names.as_mut() { names.push(name); }
@@ -887,10 +888,10 @@ impl DefCollector<'_> {
         if !path.no_qself() { return; }
         let segments = self.ast.segs(path.segs);
         let Some(last) = segments.last() else { return; };
-        if self.ast.gargs(last.args()).is_some() { return; }
+        if self.ast.gargs(self.ast.seg_args(*last)).is_some() { return; }
         {
             let pf = &self.prog.files[self.file as usize];
-            let text = pf.text(last.name);
+            let text = pf.seg_text(*last);
             let text = text.strip_prefix("r#").unwrap_or(text);
             if !self.prog.syms.get(text).is_some_and(|s| self.legacy_names.contains(&s)) { return; }
         }
@@ -902,9 +903,9 @@ impl DefCollector<'_> {
             for rib in self.bindings.iter().rev() {
                 match rib {
                     ValueRib::Binding(binding) => {
-                        if pf.text(*binding) == pf.text(last.name) && pf.hyg_visible(binding.lo, last.name.lo) { return; }
+                        if pf.text(*binding) == pf.seg_text(*last) && pf.hyg_visible(binding.lo, self.ast.seg_name(*last).lo) { return; }
                     }
-                    ValueRib::Generic(binding, false) if pf.text(*binding) == pf.text(last.name) => return,
+                    ValueRib::Generic(binding, false) if pf.text(*binding) == pf.seg_text(*last) => return,
                     ValueRib::Generic(..) | ValueRib::SelfParam | ValueRib::Constant { .. } | ValueRib::Forward(_) => {},
                     ValueRib::Module(scope) => {
                         if let Some(d) = self.prog.lookup_in_module(*scope, segs[0].1, false, &mut Vec::new()) {

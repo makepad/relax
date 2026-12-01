@@ -623,6 +623,16 @@ impl FlatArray<StructPatRow> for Ast {
     }
 }
 
+impl FlatArray<PathSegOverflow> for Ast {
+    const BASE: usize = 55;
+    fn array(a: &Ast) -> &[PathSegOverflow] {
+        &a.path_seg_overflow
+    }
+    fn array_mut(a: &mut Ast) -> &mut Vec<PathSegOverflow> {
+        a.path_seg_overflow.vec_mut()
+    }
+}
+
 impl FlatArray<WherePred> for Ast {
     const BASE: usize = 30;
     fn array(a: &Ast) -> &[WherePred] {
@@ -1008,53 +1018,100 @@ pub struct FnSigId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UseTreeId(pub u32);
 
-/// One path segment in 12 bytes: the name and, in one word, the segment kind (top 3 bits) and
-/// the generic arguments id (low 29 bits, all ones: none). A qualified path's placeholder
-/// segment (SegList::has_qself) keeps its QSelf id in the id bits.
-#[derive(Clone, Copy)]
-pub struct PathSeg {
+const SEG_KIND_SHIFT: u32 = 29;
+const SEG_LEN_SHIFT: u32 = 21;
+const SEG_LEN_MASK: u32 = 0xFF;
+const SEG_ID_BITS: u32 = 21;
+const SEG_ID_NONE: u32 = (1 << SEG_ID_BITS) - 1; // 0x1F_FFFF (2,097,151)
+const SEG_OVERFLOW: u32 = 7;
+
+/// Overflow row for rare `PathSeg`s where `name.hi < name.lo`, `name.hi - name.lo > 255`,
+/// or `args >= 0x1F_FFFF` (and `args != u32::MAX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct PathSegOverflow {
     pub name: Ident,
-    kind_args: u32,
+    pub kind_args: u32,   // top 3 bits = SegKind (0..=4), low 29 bits = args (0x1FFF_FFFF = NONE)
 }
 
-const SEG_ID_BITS: u32 = 29;
-const SEG_ID_NONE: u32 = (1 << SEG_ID_BITS) - 1;
+/// 8-byte path segment:
+/// - Inline (`meta >> 29 != 7`, ordinary case):
+///   `lo` = `name.lo`, `meta` = `(kind: 3b << 29) | (name_len: 8b << 21) | (args_or_none: 21b)`.
+/// - Overflow (`meta >> 29 == 7`):
+///   `lo` = global index in `Ast::path_seg_overflow` (`base[55] + idx`), `meta = SEG_OVERFLOW << 29`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct PathSeg {
+    lo: u32,
+    meta: u32,
+}
 
 impl PathSeg {
     #[inline]
-    pub fn new(kind: SegKind, name: Ident, args: GenericArgsId) -> PathSeg {
-        let id = if args.0 == u32::MAX { SEG_ID_NONE } else { args.0 };
-        assert!(id < SEG_ID_NONE || args.0 == u32::MAX, "path segment: generic args id out of range");
-        PathSeg { name, kind_args: (kind as u32) << SEG_ID_BITS | id }
+    pub fn try_inline(kind: SegKind, name: Ident, args: GenericArgsId) -> Option<PathSeg> {
+        let len = name.hi.checked_sub(name.lo)?;
+        if len > 255 { return None; }
+        let id = if args.0 == u32::MAX {
+            SEG_ID_NONE
+        } else if args.0 < SEG_ID_NONE {
+            args.0
+        } else {
+            return None;
+        };
+        Some(PathSeg {
+            lo: name.lo,
+            meta: ((kind as u32) << SEG_KIND_SHIFT) | (len << SEG_LEN_SHIFT) | id,
+        })
     }
+
     #[inline]
-    pub fn kind(&self) -> SegKind {
-        match self.kind_args >> SEG_ID_BITS {
-            0 => SegKind::Ident,
-            1 => SegKind::SelfValue,
-            2 => SegKind::SelfType,
-            3 => SegKind::Super,
-            _ => SegKind::Crate,
+    pub fn is_overflow(self) -> bool {
+        (self.meta >> SEG_KIND_SHIFT) == SEG_OVERFLOW
+    }
+
+    #[inline]
+    pub(crate) fn overflow_index(self) -> u32 {
+        debug_assert!(self.is_overflow());
+        self.lo
+    }
+
+    #[inline]
+    pub(crate) fn from_overflow(idx: u32) -> PathSeg {
+        PathSeg { lo: idx, meta: SEG_OVERFLOW << SEG_KIND_SHIFT }
+    }
+
+    #[inline]
+    pub fn inline_name(self) -> Option<Ident> {
+        if self.is_overflow() { return None; }
+        let len = (self.meta >> SEG_LEN_SHIFT) & SEG_LEN_MASK;
+        Some(Ident { lo: self.lo, hi: self.lo + len })
+    }
+
+    #[inline]
+    pub fn inline_kind(self) -> Option<SegKind> {
+        match self.meta >> SEG_KIND_SHIFT {
+            0 => Some(SegKind::Ident),
+            1 => Some(SegKind::SelfValue),
+            2 => Some(SegKind::SelfType),
+            3 => Some(SegKind::Super),
+            4 => Some(SegKind::Crate),
+            _ => None,
         }
     }
+
     #[inline]
-    pub fn args(&self) -> GenericArgsId {
-        let id = self.kind_args & SEG_ID_NONE;
-        GenericArgsId(if id == SEG_ID_NONE { u32::MAX } else { id })
-    }
-    #[inline]
-    pub fn set_args(&mut self, args: GenericArgsId) {
-        *self = PathSeg::new(self.kind(), self.name, args);
+    pub fn inline_args(self) -> Option<GenericArgsId> {
+        if self.is_overflow() { return None; }
+        let id = self.meta & SEG_ID_NONE;
+        Some(GenericArgsId(if id == SEG_ID_NONE { u32::MAX } else { id }))
     }
 }
 
-impl std::fmt::Debug for PathSeg {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.debug_struct("PathSeg").field("kind", &self.kind()).field("name", &self.name).field("args", &self.args()).finish()
-    }
-}
-
-const _: () = assert!(std::mem::size_of::<PathSeg>() == 12);
+const _: () = assert!(std::mem::size_of::<PathSeg>() == 8);
+const _: () = assert!(std::mem::size_of::<PathSegOverflow>() == 12);
+const _: () = assert!(std::mem::size_of::<UseTree>() == 20);
+const _: () = assert!(std::mem::size_of::<UseItem>() == 24);
+const _: () = assert!(std::mem::size_of::<MethodCallRow>() == 16);
 
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -1557,9 +1614,9 @@ pub struct ClosureParam {
 
 /// `recv.name::<turbofish>(args)` without the receiver.
 #[derive(Debug, Clone, Copy)]
+#[repr(C)]
 pub struct MethodCallRow {
-    pub name: Ident,
-    pub turbofish: GenericArgsId,
+    pub seg: PathSeg,
     pub args: List<ExprId>,
 }
 
@@ -2041,7 +2098,7 @@ const _: () = assert!(std::mem::size_of::<StructRow>() == 24);
 const _: () = assert!(std::mem::size_of::<ImplItem>() == 44);
 
 /// Number of id ranges a tree has (Ast::base / Ast::ends).
-pub const ARENAS: usize = 55;
+pub const ARENAS: usize = 56;
 
 /// The features whose syntax the parser records in `Ast::gated_syntax`.
 pub const GATED_SYNTAX: &[&str] = &["default_field_values", "async_trait_bounds", "stmt_expr_attributes", "closure_track_caller", "coroutines"];
@@ -2109,7 +2166,7 @@ pub struct Ast {
     pub field_pats: crate::arena::Arena<FieldPat>,
     /// the `<T as Trait>` parts of paths (Ast::qself: the id sits in the placeholder segment before the path's segments)
     pub qselfs: crate::arena::Arena<QSelf>,
-    /// generic arguments of path segments and method calls (PathSeg::args, GenericArgsId)
+    /// generic arguments of path segments and method calls (Ast::seg_args, GenericArgsId)
     pub generic_args: crate::arena::Arena<GenericArgs>,
     /// fn pointer types' signatures (Ty::Fn)
     pub fn_ptrs: crate::arena::Arena<FnPtr>,
@@ -2157,6 +2214,7 @@ pub struct Ast {
     pub block_attrs: crate::arena::Arena<BlockAttrsRow>,
     pub tuple_struct_pats: crate::arena::Arena<TupleStructPatRow>,
     pub struct_pats: crate::arena::Arena<StructPatRow>,
+    pub path_seg_overflow: crate::arena::Arena<PathSegOverflow>,
     /// lint-level attributes (`#[allow(..)]` ..) of expression statements: cfg stripping drops the
     /// statement wrapper, this keeps the attributes for the lint passes (expression -> attributes)
     pub stmt_attrs: crate::arena::Arena<AttrsStmt>,
@@ -2254,6 +2312,93 @@ impl Ast {
             None => self.part_or_panic("mac_args", i).mac_arg(i),
         }
     }
+    #[inline]
+    pub fn mk_path_seg(&mut self, kind: SegKind, name: Ident, args: GenericArgsId) -> PathSeg {
+        if let Some(seg) = PathSeg::try_inline(kind, name, args) {
+            return seg;
+        }
+        self.push_path_seg_overflow(kind, name, args)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_path_seg_overflow(&mut self, kind: SegKind, name: Ident, args: GenericArgsId) -> PathSeg {
+        const FULL_NONE: u32 = (1 << 29) - 1;
+        let id = if args.0 == u32::MAX { FULL_NONE } else { args.0 };
+        assert!(id < FULL_NONE || args.0 == u32::MAX, "path segment: generic args id out of range");
+        let idx = self.base[55] + self.path_seg_overflow.len() as u32;
+        self.path_seg_overflow.push(PathSegOverflow {
+            name,
+            kind_args: ((kind as u32) << 29) | id,
+        });
+        PathSeg::from_overflow(idx)
+    }
+
+    #[inline]
+    pub fn set_path_seg_args(&mut self, seg: &mut PathSeg, args: GenericArgsId) {
+        let kind = self.seg_kind(*seg);
+        let name = self.seg_name(*seg);
+        if let Some(inline) = PathSeg::try_inline(kind, name, args) {
+            *seg = inline;
+            return;
+        }
+        if seg.is_overflow() {
+            let local = seg.overflow_index().wrapping_sub(self.base[55]) as usize;
+            if let Some(slot) = self.path_seg_overflow.vec_mut().get_mut(local) {
+                const FULL_NONE: u32 = (1 << 29) - 1;
+                let id = if args.0 == u32::MAX { FULL_NONE } else { args.0 };
+                assert!(id < FULL_NONE || args.0 == u32::MAX, "path segment: generic args id out of range");
+                slot.kind_args = ((kind as u32) << 29) | id;
+                return;
+            }
+        }
+        *seg = self.push_path_seg_overflow(kind, name, args);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn seg_overflow(&self, idx: u32) -> &PathSegOverflow {
+        match self.path_seg_overflow.get(idx.wrapping_sub(self.base[55]) as usize) {
+            Some(x) => x,
+            None => self.part_or_panic("path_seg_overflow", idx).seg_overflow(idx),
+        }
+    }
+
+    #[inline]
+    pub fn seg_name(&self, seg: PathSeg) -> Ident {
+        match seg.inline_name() {
+            Some(id) => id,
+            None => self.seg_overflow(seg.overflow_index()).name,
+        }
+    }
+
+    #[inline]
+    pub fn seg_kind(&self, seg: PathSeg) -> SegKind {
+        match seg.inline_kind() {
+            Some(k) => k,
+            None => match self.seg_overflow(seg.overflow_index()).kind_args >> 29 {
+                0 => SegKind::Ident,
+                1 => SegKind::SelfValue,
+                2 => SegKind::SelfType,
+                3 => SegKind::Super,
+                _ => SegKind::Crate,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn seg_args(&self, seg: PathSeg) -> GenericArgsId {
+        match seg.inline_args() {
+            Some(a) => a,
+            None => {
+                const FULL_NONE: u32 = (1 << 29) - 1;
+                let id = self.seg_overflow(seg.overflow_index()).kind_args & FULL_NONE;
+                GenericArgsId(if id == FULL_NONE { u32::MAX } else { id })
+            }
+        }
+    }
+
+
     /// A path's segments (in this tree or its lazily parsed part).
     #[inline]
     pub fn segs(&self, l: SegList) -> &[PathSeg] {
@@ -2272,7 +2417,7 @@ impl Ast {
         if p.no_qself() {
             return None;
         }
-        let q = self.segs(SegList::new(p.segs.lo - 1, 1, false))[0].args().0;
+        let q = self.seg_args(self.segs(SegList::new(p.segs.lo - 1, 1, false))[0]).0;
         match self.qselfs.get(q.wrapping_sub(self.base[14]) as usize) {
             Some(q) => Some(q),
             None => self.part_or_panic("qself", q).qself(p),
@@ -2551,6 +2696,7 @@ impl Ast {
             self.base[52] + self.block_attrs.len() as u32,
             self.base[53] + self.tuple_struct_pats.len() as u32,
             self.base[54] + self.struct_pats.len() as u32,
+            self.base[55] + self.path_seg_overflow.len() as u32,
         ]
     }
     /// Where this tree stands while it is built: a look-ahead parse is undone to it (undo_to).
@@ -2571,7 +2717,7 @@ impl Ast {
             field_defs, variants, use_trees, item_lists, where_preds, method_calls, for_exprs, closure_exprs,
             struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items,
             union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods,
-            vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, stmt_attrs, gated_syntax, base: _, part: _,
+            vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, path_seg_overflow, stmt_attrs, gated_syntax, base: _, part: _,
         } = self;
         // (the bases name where this tree's ids start; the lazily parsed part is made after the tree)
         exprs.truncate(n[0]);
@@ -2629,6 +2775,7 @@ impl Ast {
         block_attrs.truncate(n[52]);
         tuple_struct_pats.truncate(n[53]);
         struct_pats.truncate(n[54]);
+        path_seg_overflow.truncate(n[55]);
         root_attrs.truncate(m.root_attrs);
         root_items.truncate(m.root_items);
         stmt_attrs.truncate(m.stmt_attrs);
@@ -2703,6 +2850,7 @@ impl Ast {
         self.block_attrs.shrink_to_fit();
         self.tuple_struct_pats.shrink_to_fit();
         self.struct_pats.shrink_to_fit();
+        self.path_seg_overflow.shrink_to_fit();
     }
     /// Mutable block (cfg stripping of a tree being built).
     pub fn block_mut(&mut self, id: BlockId) -> &mut Block {
@@ -2730,6 +2878,60 @@ mod tests {
         ($ty:ty, $n:expr, $value:expr) => {
             const _: [u8; $n] = unsafe { std::mem::transmute::<$ty, [u8; $n]>($value) };
         };
+    }
+
+    #[test]
+    fn path_seg_inline_and_overflow_bounds() {
+        const SEG: PathSeg = PathSeg { lo: 3, meta: (1 << SEG_LEN_SHIFT) | SEG_ID_NONE };
+        image_bytes!(PathSeg, 8, SEG);
+        image_bytes!(PathSegOverflow, 12, PathSegOverflow { name: Ident { lo: 7, hi: 307 }, kind_args: 1 });
+        image_bytes!(MethodCallRow, 16, MethodCallRow { seg: SEG, args: List::new(1, 2) });
+        assert_eq!(std::mem::size_of::<PathSeg>(), 8);
+        assert_eq!(std::mem::size_of::<PathSegOverflow>(), 12);
+        assert_eq!(std::mem::size_of::<UseTree>(), 20);
+        assert_eq!(std::mem::size_of::<UseItem>(), 24);
+        assert_eq!(std::mem::size_of::<MethodCallRow>(), 16);
+
+        let mut ast = Ast::default();
+        for kind in [SegKind::Ident, SegKind::SelfValue, SegKind::SelfType, SegKind::Super, SegKind::Crate] {
+            for len in [0, 1, 254, 255] {
+                let name = Ident { lo: u32::MAX - len, hi: u32::MAX };
+                for args in [GenericArgsId::NONE, GenericArgsId(0), GenericArgsId(0x1F_FFFE)] {
+                    let seg = ast.mk_path_seg(kind, name, args);
+                    assert!(!seg.is_overflow());
+                    assert_eq!((ast.seg_name(seg), ast.seg_kind(seg), ast.seg_args(seg)), (name, kind, args));
+                }
+            }
+        }
+        assert!(ast.path_seg_overflow.is_empty());
+
+        let long = Ident { lo: 100, hi: 356 };
+        let main = ast.mk_path_seg(SegKind::Super, long, GenericArgsId::NONE);
+        assert!(main.is_overflow());
+        assert_eq!(ast.seg_args(main), GenericArgsId::NONE);
+        let mut part = Ast { base: ast.ends().into(), ..Ast::default() };
+        assert_eq!(part.base[55], 1);
+        let inverted = Ident { lo: 100, hi: 50 };
+        let mut lazy = part.mk_path_seg(SegKind::Crate, inverted, GenericArgsId(2));
+        let mark = part.mark();
+        let short = Ident { lo: 5, hi: 6 };
+        let mut seg = part.mk_path_seg(SegKind::SelfType, short, GenericArgsId::NONE);
+        let first_overflow_id = GenericArgsId(0x1F_FFFF);
+        part.set_path_seg_args(&mut seg, first_overflow_id);
+        assert!(seg.is_overflow());
+        assert_eq!((part.seg_name(seg), part.seg_kind(seg), part.seg_args(seg)), (short, SegKind::SelfType, first_overflow_id));
+        part.set_path_seg_args(&mut seg, GenericArgsId(0x1F_FFFE));
+        assert!(!seg.is_overflow());
+        assert_eq!(part.seg_args(seg), GenericArgsId(0x1F_FFFE));
+        part.undo_to(&mark);
+        assert_eq!(part.path_seg_overflow.len(), 1);
+        let index = lazy.overflow_index();
+        part.set_path_seg_args(&mut lazy, first_overflow_id);
+        assert_eq!(lazy.overflow_index(), index, "updating a long name reuses its overflow row");
+        assert_eq!(part.path_seg_overflow.len(), 1);
+        ast.part.set(Box::new(part)).ok().unwrap();
+        assert_eq!((ast.seg_name(main), ast.seg_kind(main), ast.seg_args(main)), (long, SegKind::Super, GenericArgsId::NONE));
+        assert_eq!((ast.seg_name(lazy), ast.seg_kind(lazy), ast.seg_args(lazy)), (inverted, SegKind::Crate, first_overflow_id));
     }
 
     #[test]

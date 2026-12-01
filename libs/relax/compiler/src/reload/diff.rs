@@ -595,7 +595,7 @@ pub(super) fn derive_owners(pf: &crate::parser::ParsedFile) -> Vec<Option<(usize
         let imp = ast.row(row);
         let trait_ = imp.trait_.get()?;
         let Ty::Path(self_ty) = ast.ty(imp.self_ty) else { return None };
-        let name = pf.text(ast.segs(self_ty.segs).last()?.name);
+        let name = pf.seg_text(*ast.segs(self_ty.segs).last()?);
         let mut pos = it.lo;
         loop {
             let r = regions.partition_point(|r| r.0 <= pos).checked_sub(1)?;
@@ -634,7 +634,7 @@ pub(super) fn derive_owners(pf: &crate::parser::ParsedFile) -> Vec<Option<(usize
                 (i != 0 && tokens.get(i)?.kind == T::Eof).then_some(owner)
             });
             if let Some(owner) = owner {
-                let path = ast.segs(trait_.segs).iter().map(|s| pf.text(s.name)).collect::<Vec<_>>().join("::");
+                let path = ast.segs(trait_.segs).iter().map(|s| pf.seg_text(*s)).collect::<Vec<_>>().join("::");
                 return Some((owner, path));
             }
         }

@@ -782,7 +782,7 @@ impl<'a> Parser<'a> {
 
     fn mac_args(&mut self, path: &Path, toks: TokRange) -> u32 {
         let name = match self.ast.segs(path.segs).last() {
-            Some(s) => self.bytes(s.name.lo, s.name.hi).to_vec(),
+            Some(s) => self.seg_bytes(*s).to_vec(),
             None => return NO_MAC_ARGS,
         };
         if !args_in_place(&name) {
@@ -1075,7 +1075,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let seg = self.ast.segs(path.segs).last().unwrap();
-        let name = String::from_utf8_lossy(self.bytes(seg.name.lo, seg.name.hi)).into_owned();
+        let name = String::from_utf8_lossy(self.seg_bytes(*seg)).into_owned();
         if name == "compile_error" && i + 4 < hi && self.toks.at(i + 4).kind == T::Str {
             let msg = crate::lit::unescape_str(&String::from_utf8_lossy(self.tok_text(self.toks.at(i + 4))));
             return Err(PErr { pos: err_pos, msg });
@@ -1522,12 +1522,17 @@ impl<'a> Parser<'a> {
         m.reaches_builtin(&self.krate, &self.cur_module(), &full)
     }
 
+    pub(super) fn seg_bytes(&self, seg: PathSeg) -> &[u8] {
+        let name = self.ast.seg_name(seg);
+        self.bytes(name.lo, name.hi)
+    }
+
     fn seg_text(&self, sg: &PathSeg) -> String {
-        match sg.kind() {
+        match self.ast.seg_kind(*sg) {
             SegKind::Crate => "crate".to_string(),
             SegKind::Super => "super".to_string(),
             SegKind::SelfValue => "self".to_string(),
-            _ => String::from_utf8_lossy(self.bytes(sg.name.lo, sg.name.hi)).trim_start_matches("r#").to_string(),
+            _ => String::from_utf8_lossy(self.seg_bytes(*sg)).trim_start_matches("r#").to_string(),
         }
     }
 
@@ -1672,7 +1677,7 @@ impl<'a> Parser<'a> {
             [seg] if !path.global() => seg,
             _ => return false,
         };
-        if self.no_prelude == 0 || self.edition < 2018 || (seg.name.lo as usize) >= self.src.len()
+        if self.no_prelude == 0 || self.edition < 2018 || (self.ast.seg_name(*seg).lo as usize) >= self.src.len()
             || !STD_PRELUDE_MACROS.contains(&name) || self.name_imported(name, self.pos) {
             return false;
         }
@@ -1691,10 +1696,10 @@ impl<'a> Parser<'a> {
         let Some(last) = segs.last() else { return false };
         let ok_path = match segs.len() {
             1 => !path.global(),
-            2 => matches!(self.bytes(segs[0].name.lo, segs[0].name.hi), b"std" | b"core" | b"alloc" | b"smallvec"),
+            2 => matches!(self.seg_bytes(segs[0]), b"std" | b"core" | b"alloc" | b"smallvec"),
             _ => false,
         };
-        let name = String::from_utf8_lossy(self.bytes(last.name.lo, last.name.hi)).trim_start_matches("r#").to_string();
+        let name = String::from_utf8_lossy(self.seg_bytes(*last)).trim_start_matches("r#").to_string();
         ok_path && EXPR_MACROS.contains(&name.as_str()) && self.rules_macro(path).map_or(true, |d| d.builtin != 0)
             && !self.name_imported(&name, self.pos)
     }
@@ -1820,9 +1825,9 @@ impl<'a> Parser<'a> {
         if r.is_none() {
             if let Some(want) = crate::preload::relax_trace().and_then(|t| t.split(',').find_map(|x| x.strip_prefix("macnone:"))) {
                 if let Some(seg) = self.ast.segs(path.segs).last() {
-                    let name = String::from_utf8_lossy(self.bytes(seg.name.lo, seg.name.hi)).to_string();
+                    let name = String::from_utf8_lossy(self.seg_bytes(*seg)).to_string();
                     if name.contains(want) {
-                        let segs: Vec<String> = self.ast.segs(path.segs).iter().map(|s| String::from_utf8_lossy(self.bytes(s.name.lo, s.name.hi)).to_string()).collect();
+                        let segs: Vec<String> = self.ast.segs(path.segs).iter().map(|s| String::from_utf8_lossy(self.seg_bytes(*s)).to_string()).collect();
                         let externs = self.macros.as_ref().and_then(|m| m.table.crates.get(&self.krate).map(|c| c.externs.iter().filter(|(k, _)| k.contains("futures")).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>()));
                         eprintln!("macnone {}! path {:?} global {} crate {} lazy_part {} macros {} in_world {} builder {} externs {:?} bang(futures_util) {:?}", name, segs, path.global(), self.krate, self.lazy_part, self.macros.is_some(),
                             crate::macro_reg::in_world(), crate::macro_reg::world_builder(), externs, crate::macro_reg::bang_index_for("futures_util", &name));
@@ -1835,10 +1840,10 @@ impl<'a> Parser<'a> {
 
     fn rules_macro_inner(&self, path: &Path) -> Option<crate::macros::MacroRef> {
         let m = self.macros.as_ref()?;
-        let seg = self.ast.segs(path.segs).last()?;
-        let name = String::from_utf8_lossy(self.bytes(seg.name.lo, seg.name.hi)).trim_start_matches("r#").to_string();
-        if path.segs.len() == 1 && !path.global() && (seg.name.lo as usize) < self.src.len() {
-            if let Some(c) = self.bctx.as_ref() { crate::macros::uses::plain_macro_call(&c.path, seg.name.lo, &name); }
+        let seg = self.ast.seg_name(*self.ast.segs(path.segs).last()?);
+        let name = String::from_utf8_lossy(self.bytes(seg.lo, seg.hi)).trim_start_matches("r#").to_string();
+        if path.segs.len() == 1 && !path.global() && (seg.lo as usize) < self.src.len() {
+            if let Some(c) = self.bctx.as_ref() { crate::macros::uses::plain_macro_call(&c.path, seg.lo, &name); }
         }
         // a skipped body calls only built-ins (body_outline checked each call where it was)
         if self.lazy_part {
@@ -1855,11 +1860,11 @@ impl<'a> Parser<'a> {
             mpath.push(String::new());
         }
         for f in &self.ast.segs(path.segs)[..path.segs.len() - 1] {
-            mpath.push(match f.kind() {
+            mpath.push(match self.ast.seg_kind(*f) {
                 SegKind::Crate => "crate".to_string(),
                 SegKind::Super => "super".to_string(),
                 SegKind::SelfValue => "self".to_string(),
-                _ => String::from_utf8_lossy(self.bytes(f.name.lo, f.name.hi)).trim_start_matches("r#").to_string(),
+                _ => String::from_utf8_lossy(self.seg_bytes(*f)).trim_start_matches("r#").to_string(),
             });
         }
         // `::__relax_crate_x::m!` is `$crate::m!` of crate x
@@ -1881,23 +1886,23 @@ impl<'a> Parser<'a> {
         // rustc legacy scope: a plain-name call sees the innermost macro_rules! of the name whose block or
         // module is still open; the lookup returns the latest definition, which may be one a closed block
         // (or a later definition) shadowed it with
-        if qual.is_none() && !path.global() && r.as_ref().is_some_and(|d| d.krate == self.krate && textual(d) && !self.rules_in_textual_scope(d, seg.name.lo)) {
+        if qual.is_none() && !path.global() && r.as_ref().is_some_and(|d| d.krate == self.krate && textual(d) && !self.rules_in_textual_scope(d, seg.lo)) {
             let all = m.table.defs.get(&name).into_iter().flatten().chain(m.local.iter());
             let seen: Vec<_> = all.filter(|x| x.name == name && x.krate == self.krate && textual(x)).collect();
-            r = seen.iter().rev().find(|x| self.rules_in_textual_scope(x, seg.name.lo)).map(|x| (*x).clone())
+            r = seen.iter().rev().find(|x| self.rules_in_textual_scope(x, seg.lo)).map(|x| (*x).clone())
                 .or_else(|| m.lookup_after_textual(&name, &self.krate, &module));
         }
         // textual scope (`macro_rules!` is visible only after its definition): a plain-name call of a
         // macro this file defines further down is not in scope (check only; the call must be written
         // code, not an expansion)
         let out_of_scope = r.as_ref().is_some_and(|d| {
-            let written = qual.is_none() && d.builtin == 0 && !d.exported && textual(d) && (seg.name.lo as usize) < self.src.len();
+            let written = qual.is_none() && d.builtin == 0 && !d.exported && textual(d) && (seg.lo as usize) < self.src.len();
             // defined further down in this file (textual scope: only after its definition)
             let pos = d.scope_pos.unwrap_or(d.def_pos);
-            let later = written && self.bctx.as_ref().is_some_and(|c| c.path == d.def_file) && seg.name.lo < pos && (pos as usize) < self.src.len();
+            let later = written && self.bctx.as_ref().is_some_and(|c| c.path == d.def_file) && seg.lo < pos && (pos as usize) < self.src.len();
             // its block or module closed (rustc legacy scope) and no other one of the name is in scope
-            let closed = written && !self.rules_in_textual_scope(d, seg.name.lo)
-                && !m.table.defs.get(&name).into_iter().flatten().chain(m.local.iter()).any(|x| x.name == name && textual(x) && self.rules_in_textual_scope(x, seg.name.lo));
+            let closed = written && !self.rules_in_textual_scope(d, seg.lo)
+                && !m.table.defs.get(&name).into_iter().flatten().chain(m.local.iter()).any(|x| x.name == name && textual(x) && self.rules_in_textual_scope(x, seg.lo));
             (later || closed) && !self.name_imported(&name, self.pos)
         });
         if out_of_scope {
@@ -1911,12 +1916,12 @@ impl<'a> Parser<'a> {
             if let (Some(selected), Some(context), Some(modules)) =
                 (r.as_ref(), self.bctx.as_ref(), m.table.crates.get(&self.krate))
             {
-                if selected.name == name && selected.krate == self.krate && textual(selected) && self.rules_in_textual_scope(selected, seg.name.lo) {
+                if selected.name == name && selected.krate == self.krate && textual(selected) && self.rules_in_textual_scope(selected, seg.lo) {
                     let mut best = selected.clone();
                     let mut key = None;
                     for candidate in m.table.defs.get(&name).into_iter().flatten().chain(m.local.iter()).rev() {
                         if candidate.name != name || candidate.krate != self.krate || candidate.def_file == context.path
-                            || !textual(candidate) || !self.rules_in_textual_scope(candidate, seg.name.lo) { continue; }
+                            || !textual(candidate) || !self.rules_in_textual_scope(candidate, seg.lo) { continue; }
                         if let Some(next) = modules.textual_binding_key(candidate, &module) {
                             // Allocate position chains only for an actual foreign
                             // comparison. An unknown selected binding keeps precedence.
@@ -1936,7 +1941,7 @@ impl<'a> Parser<'a> {
                 // (rustc: the binding found in the module is the macro's own, in the crate root; a path
                 // through an import of it finds the import)
                 if d.builtin == 0 && d.exported && d.krate == self.krate && d.name == name && self.names_crate_root(&mpath) {
-                    crate::macros::uses::abs_path_macro_call(&c.path, seg.name.lo, d);
+                    crate::macros::uses::abs_path_macro_call(&c.path, seg.lo, d);
                 }
             }
         }
@@ -1988,8 +1993,8 @@ impl<'a> Parser<'a> {
                 // not import it: rustc says "cannot find macro" there.
                 if !m.import_binds(&self.krate, &module, &mpath, &name) {
                     // RELAX_TRACE=macscope: each call the crate's import of the name does not reach
-                    if (seg.name.lo as usize) < self.src.len() && crate::preload::relax_trace().is_some_and(|t| t.split(',').any(|x| x == "macscope")) {
-                        let line = self.src[..seg.name.lo as usize].iter().filter(|&&b| b == b'\n').count() + 1;
+                    if (seg.lo as usize) < self.src.len() && crate::preload::relax_trace().is_some_and(|t| t.split(',').any(|x| x == "macscope")) {
+                        let line = self.src[..seg.lo as usize].iter().filter(|&&b| b == b'\n').count() + 1;
                         eprintln!("macscope {}:{}: {}! in module {} of crate {}: its import is not in scope here", self.bctx.as_ref().map_or("?", |c| c.path.as_str()), line, name, module, self.krate);
                     }
                     // A path names its module: the import there may be one an expansion of a file
@@ -2001,7 +2006,7 @@ impl<'a> Parser<'a> {
                     // input::ime_config as cfg;`, a module in its own namespace) is still the
                     // prelude's macro here, as rustc resolves it: no miss for it.
                     let prelude = self.no_prelude == 0 && STD_PRELUDE_MACROS.contains(&name.as_str());
-                    if qual.is_none() && !path.global() && !prelude { self.macro_scope_miss.set(seg.name.lo); }
+                    if qual.is_none() && !path.global() && !prelude { self.macro_scope_miss.set(seg.lo); }
                     return None;
                 }
                 let q2 = match q.as_str() {
@@ -2097,7 +2102,7 @@ impl<'a> Parser<'a> {
             let def = self.rules_macro(&path).or_else(|| {
                 if self.macros.is_some() { return None; }
                 let seg = self.ast.segs(path.segs).last()?;
-                crate::builtins::builtin_macro_def(&String::from_utf8_lossy(self.bytes(seg.name.lo, seg.name.hi)))
+                crate::builtins::builtin_macro_def(&String::from_utf8_lossy(self.seg_bytes(*seg)))
             });
             let Some(def) = def else { return Ok(toks); };
             let save_expr = self.include_as_expr;
@@ -3019,6 +3024,7 @@ impl<'a> Parser<'a> {
         self.ast.impl_items.truncate((ends[46] - self.ast.base[46]) as usize);
         self.ast.foreign_mods.truncate((ends[47] - self.ast.base[47]) as usize);
         self.ast.vis_paths.truncate((ends[48] - self.ast.base[48]) as usize);
+        // path_seg_overflow stays with the retained path_segs.
         // let_stmts / attrs_stmts stay: the statement lists (never truncated here) keep the
         // cfg'd-out bodies' statements, which point at them
         self.extra_items.truncate(lens.6);
@@ -3872,7 +3878,7 @@ impl<'a> Parser<'a> {
         let mut more = Vec::new();
         for w in self.ast.list(generics.where_) {
             if let WherePred::Bound { ty, bounds, hrtb } = w {
-                if hrtb.is_empty() && matches!(self.ast.ty(*ty), Ty::Path(p) if p.no_qself() && matches!(self.ast.segs(p.segs), [s] if s.kind() == SegKind::SelfType && s.args().is_none())) {
+                if hrtb.is_empty() && matches!(self.ast.ty(*ty), Ty::Path(p) if p.no_qself() && matches!(self.ast.segs(p.segs), [s] if self.ast.seg_kind(*s) == SegKind::SelfType && self.ast.seg_args(*s).is_none())) {
                     more.extend_from_slice(self.ast.list(*bounds));
                 }
             }
@@ -4016,16 +4022,17 @@ impl<'a> Parser<'a> {
                     return self.err("expected identifier, found reserved identifier `_`");
                 }
                 let seg = self.path_seg_name()?;
+                let kind = self.ast.seg_kind(seg);
                 if self.eat(T::PathSep) {
-                    let rest = self.use_tree_in(Some(seg.kind()), false)?;
+                    let rest = self.use_tree_in(Some(kind), false)?;
                     Ok(UseTree::Path(seg, self.ast.push_use_tree(rest)))
                 } else {
                     let rename = if self.eat(T::KwAs) { Some(self.ident_or_underscore()?) } else { None };
                     // rustc_resolve: importing a path keyword without renaming it
                     if rename.is_none() && self.cfg_out == 0 {
-                        let named = if seg.kind() == SegKind::SelfValue && (in_group || prefix.is_some()) { prefix.unwrap_or(seg.kind()) } else { seg.kind() };
+                        let named = if kind == SegKind::SelfValue && (in_group || prefix.is_some()) { prefix.unwrap_or(kind) } else { kind };
                         if matches!(named, SegKind::SelfValue | SegKind::Super | SegKind::Crate) {
-                            let e = PErr { pos: seg.name.lo, msg: "imports need to be explicitly named".to_string() };
+                            let e = PErr { pos: self.ast.seg_name(seg).lo, msg: "imports need to be explicitly named".to_string() };
                             self.pending_shape.push((TokRange { lo: 0, hi: 0 }, Some(e)));
                         }
                     }
@@ -4049,7 +4056,7 @@ impl<'a> Parser<'a> {
             _ => return self.err("expected path segment"),
         };
         self.pos += 1;
-        Ok(PathSeg::new(kind, Ident { lo: t.lo, hi: t.hi }, GenericArgsId::NONE))
+        Ok(self.ast.mk_path_seg(kind, Ident { lo: t.lo, hi: t.hi }, GenericArgsId::NONE))
     }
 
     // ------------------------------------------------------------ generics
@@ -4282,15 +4289,17 @@ impl<'a> Parser<'a> {
             if expr {
                 if self.kind() == T::PathSep && matches!(self.nth(1), T::Lt | T::Shl | T::LArrow) {
                     self.pos += 1;
-                    seg.set_args(self.generic_args_angle()?);
+                    let args = self.generic_args_angle()?;
+                    self.ast.set_path_seg_args(&mut seg, args);
                 }
             } else {
                 if self.kind() == T::PathSep && matches!(self.nth(1), T::Lt | T::Shl | T::LArrow) {
                     self.pos += 1;
                 }
                 if matches!(self.kind(), T::Lt | T::Shl | T::LArrow) {
-                    seg.set_args(self.generic_args_angle()?);
-                } else if self.kind() == T::OpenParen && seg.kind() == SegKind::Ident {
+                    let args = self.generic_args_angle()?;
+                    self.ast.set_path_seg_args(&mut seg, args);
+                } else if self.kind() == T::OpenParen && self.ast.seg_kind(seg) == SegKind::Ident {
                     // Fn(A, B) -> C sugar
                     self.pos += 1;
                     let mut tys = Vec::new();
@@ -4304,7 +4313,8 @@ impl<'a> Parser<'a> {
                     let ret = if self.eat(T::RArrow) { Some(self.ty()?) } else { None };
                     let tys = self.ast.push_list(tys);
                     let row = self.ast.push_row(ParenArgsRow { inputs: tys, ret: OptTyId::from(ret) });
-                    seg.set_args(self.ast.push_gargs(GenericArgs::paren(row)));
+                    let args = self.ast.push_gargs(GenericArgs::paren(row));
+                    self.ast.set_path_seg_args(&mut seg, args);
                 }
             }
             segs.push(seg);
@@ -4327,7 +4337,8 @@ impl<'a> Parser<'a> {
     /// just before them (Ast::qself).
     pub fn mk_segs_q(&mut self, v: Vec<PathSeg>, global: bool, qself: QSelfId) -> SegList {
         if qself.is_some() {
-            self.ast.path_segs.push(PathSeg::new(SegKind::Ident, Ident::default(), GenericArgsId(qself.0)));
+            let seg = self.ast.mk_path_seg(SegKind::Ident, Ident::default(), GenericArgsId(qself.0));
+            self.ast.path_segs.push(seg);
         }
         let lo = self.ast.base[5] + self.ast.path_segs.len() as u32;
         let len = v.len() as u32;
@@ -5570,7 +5581,8 @@ impl<'a> Parser<'a> {
                 if self.kind() == T::OpenParen {
                     let args = self.call_args()?;
                     let args = self.ast.push_list(args);
-                    let row = self.ast.push_row(MethodCallRow { name, turbofish, args });
+                    let seg = self.ast.mk_path_seg(SegKind::Ident, name, turbofish);
+                    let row = self.ast.push_row(MethodCallRow { seg, args });
                     e = self.mk_expr(ExprKind::MethodCall(e, row), lo);
                 } else {
                     e = self.mk_expr(ExprKind::Field(e, name), lo);
@@ -6069,9 +6081,9 @@ impl<'a> Parser<'a> {
                     }
                     // a macro the crate imports elsewhere, which no import of this module reaches
                     // (rules_macro_inner): rustc's resolve error, not a call left unexpanded
-                    if let Some(seg) = self.ast.segs(path.segs).last().filter(|s| s.name.lo == self.macro_scope_miss.get()) {
-                        let name = String::from_utf8_lossy(self.bytes(seg.name.lo, seg.name.hi)).trim_start_matches("r#").to_string();
-                        return Err(PErr { pos: seg.name.lo, msg: format!("cannot find macro `{name}` in this scope") });
+                    if let Some(seg) = self.ast.segs(path.segs).last().filter(|s| self.ast.seg_name(**s).lo == self.macro_scope_miss.get()) {
+                        let name = String::from_utf8_lossy(self.seg_bytes(*seg)).trim_start_matches("r#").to_string();
+                        return Err(PErr { pos: self.ast.seg_name(*seg).lo, msg: format!("cannot find macro `{name}` in this scope") });
                     }
                     let args = self.mac_args(&path, toks);
                     return Ok({ let m = self.ast.push_row(MacCall { path, delim, toks, args }); self.mk_expr(ExprKind::Mac(m), lo) });
@@ -6115,7 +6127,8 @@ impl<'a> Parser<'a> {
                 fields.push(FieldExpr::new(attrs, name, e, false));
             } else {
                 if !active { self.pending_shape.truncate(pend0); }
-                let segs = self.mk_segs(vec![PathSeg::new(SegKind::Ident, name, GenericArgsId::NONE)], false);
+                let seg = self.ast.mk_path_seg(SegKind::Ident, name, GenericArgsId::NONE);
+                let segs = self.mk_segs(vec![seg], false);
                 let p = Path { segs, lo: t.lo };
                 let e = self.mk_expr(ExprKind::Path(p), t.lo);
                 fields.push(FieldExpr::new(attrs, name, e, true));
@@ -6171,7 +6184,8 @@ impl<'a> Parser<'a> {
             let stmts = match ret {
                 Some(t) => {
                     let pat = self.mk_pat(Pat::Ident { by_ref: false, mutbl: false, name, sub: OptPatId::NONE });
-                    let segs = self.mk_segs(vec![PathSeg::new(SegKind::Ident, name, GenericArgsId::NONE)], false);
+                    let seg = self.ast.mk_path_seg(SegKind::Ident, name, GenericArgsId::NONE);
+                    let segs = self.mk_segs(vec![seg], false);
                     let path = Path { segs, lo: blo };
                     let tail = self.mk_expr(ExprKind::Path(path), blo);
                     let r = self.ast.push_row(LetStmt::new(List::EMPTY, pat, OptTyId::from(Some(t)), OptExprId::from(Some(body)), OptBlockId::NONE, false));
@@ -7635,6 +7649,10 @@ impl ParsedFile {
     pub fn text(&self, id: Ident) -> &str {
         let s = std::str::from_utf8(self.bytes(id.lo, id.hi)).unwrap_or("?");
         s.strip_prefix("r#").unwrap_or(s)
+    }
+    #[inline]
+    pub fn seg_text(&self, seg: PathSeg) -> &str {
+        self.text(self.ast.seg_name(seg))
     }
     /// A lifetime's name: a raw lifetime `'r#a` names `'a` (rustc_ast Ident: the raw flag is not part
     /// of the name; `'r#static` is `'static`).

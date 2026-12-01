@@ -2281,7 +2281,7 @@ impl Program {
                     let f = &self.files[file as usize];
                     let it = f.ast.item(iid);
                     let name = match &it.kind {
-                        ItemKind::Mac(m) => f.ast.segs(f.ast.row(*m).path.segs).last().map(|sg| f.text(sg.name).to_string()).unwrap_or_default(),
+                        ItemKind::Mac(m) => f.ast.segs(f.ast.row(*m).path.segs).last().map(|sg| f.seg_text(*sg).to_string()).unwrap_or_default(),
                         _ => String::new(),
                     };
                     self.errors.push(self.record_uncoded_error(file, it.lo, "macro", format!("cannot find macro `{}` in this scope", name)));
@@ -3558,7 +3558,7 @@ impl Program {
                     let it = f.ast.item(iid);
                     if let ItemKind::Mac(m) = &it.kind {
                         let m = f.ast.row(*m);
-                        let last = f.ast.segs(m.path.segs).last().map(|sg| f.text(sg.name).to_string()).unwrap_or_default();
+                        let last = f.ast.segs(m.path.segs).last().map(|sg| f.seg_text(*sg).to_string()).unwrap_or_default();
                         if last == "global_asm" && !self.session.options.no_asm {
                             self.global_asms.push((file, iid, module));
                         } else if last == "naked_asm" && !self.session.options.no_asm {
@@ -3766,26 +3766,26 @@ impl Program {
     fn flatten_use(&mut self, file: u32, module: u32, global: bool, t: &UseTree, prefix: &mut Vec<(SegKind, Sym)>, is_pub: bool, pos: u32) {
         match t {
             UseTree::Path(seg, rest) => {
-                let s = self.ident(file, seg.name);
-                prefix.push((seg.kind(), s));
+                let s = self.ident(file, self.files[file as usize].ast.seg_name(*seg));
+                prefix.push((self.files[file as usize].ast.seg_kind(*seg), s));
                 let rest = *self.files[file as usize].ast.use_tree(*rest);
                 self.flatten_use(file, module, global, &rest, prefix, is_pub, pos);
                 prefix.pop();
             }
             UseTree::Name(seg, rename) => {
-                let s = self.ident(file, seg.name);
+                let s = self.ident(file, self.files[file as usize].ast.seg_name(*seg));
                 let mut segs = prefix.clone();
                 // `use foo::{self}` imports `foo` itself
                 let bind;
                 let mut self_only = 0;
-                if seg.kind() == SegKind::SelfValue && !segs.is_empty() {
+                if self.files[file as usize].ast.seg_kind(*seg) == SegKind::SelfValue && !segs.is_empty() {
                     self_only = BOUND_SELF_ONLY;
                     bind = match &rename.get() {
                         Some(r) => self.ident(file, *r),
                         None => segs[segs.len() - 1].1,
                     };
                 } else {
-                    segs.push((seg.kind(), s));
+                    segs.push((self.files[file as usize].ast.seg_kind(*seg), s));
                     bind = match &rename.get() {
                         Some(r) => self.ident(file, *r),
                         None => s,
@@ -5971,7 +5971,7 @@ pub fn blocks_in_path(ast: &Ast, p: &Path, out: &mut Vec<BlockId>) {
         if let Some(tp) = &q.trait_path.get() { blocks_in_path(ast, tp, out); }
     }
     for seg in ast.segs(p.segs) {
-        blocks_in_gargs(ast, seg.args(), out);
+        blocks_in_gargs(ast, ast.seg_args(*seg), out);
     }
 }
 
@@ -6159,7 +6159,7 @@ pub fn blocks_in_expr(ast: &Ast, e: ExprId, out: &mut Vec<BlockId>) {
         }
         ExprKind::MethodCall(recv, row) => {
             blocks_in_expr(ast, *recv, out);
-            blocks_in_gargs(ast, ast.row(*row).turbofish, out);
+            blocks_in_gargs(ast, ast.seg_args(ast.row(*row).seg), out);
             for a in ast.list(ast.row(*row).args) {
                 blocks_in_expr(ast, *a, out);
             }
@@ -7123,7 +7123,7 @@ pub fn hint_path(defs: &[Def], syms: &Interner, files: &[std::sync::Arc<ParsedFi
             return "_".to_string();
         }
         match f.ast.ty(t) {
-            Ty::Path(p) => f.ast.segs(p.segs).iter().map(|s| f.text(s.name)).collect::<Vec<_>>().join("::"),
+            Ty::Path(p) => f.ast.segs(p.segs).iter().map(|s| f.seg_text(*s)).collect::<Vec<_>>().join("::"),
             Ty::Ref(m, _, x) => format!("&{}{}", if *m { "mut " } else { "" }, ty_text(f, *x, depth + 1)),
             Ty::Ptr(m, x) => format!("*{} {}", if *m { "mut" } else { "const" }, ty_text(f, *x, depth + 1)),
             Ty::Slice(x) => format!("[{}]", ty_text(f, *x, depth + 1)),
@@ -7143,7 +7143,7 @@ pub fn hint_path(defs: &[Def], syms: &Interner, files: &[std::sync::Arc<ParsedFi
             if let Some(f) = files.get(def.file as usize) {
                 if let Some(ImplItem { self_ty, trait_, .. }) = f.ast.as_impl(&f.ast.item(def.item).kind) {
                     name = match trait_.get() {
-                        Some(t) => format!("<{} as {}>", ty_text(f, *self_ty, 0), f.ast.segs(t.segs).iter().map(|s| f.text(s.name)).collect::<Vec<_>>().join("::")),
+                        Some(t) => format!("<{} as {}>", ty_text(f, *self_ty, 0), f.ast.segs(t.segs).iter().map(|s| f.seg_text(*s)).collect::<Vec<_>>().join("::")),
                         None => format!("<{}>", ty_text(f, *self_ty, 0)),
                     };
                 }
@@ -7183,9 +7183,9 @@ pub fn path_segs(prog: &Program, file: u32, p: &Path) -> PathSegs {
     let mut out = PathSegs { len: segs.len(), inline: [(SegKind::Ident, u32::MAX); 4], spill: Vec::new() };
     if segs.len() > 4 { out.spill.reserve_exact(segs.len()); }
     for (i, s) in segs.iter().enumerate() {
-        let t = f.text(s.name);
+        let t = f.seg_text(*s);
         let t = t.strip_prefix("r#").unwrap_or(t);
-        let v = (s.kind(), prog.syms.get(t).unwrap_or(u32::MAX));
+        let v = (f.ast.seg_kind(*s), prog.syms.get(t).unwrap_or(u32::MAX));
         if segs.len() <= 4 { out.inline[i] = v } else { out.spill.push(v) }
     }
     out

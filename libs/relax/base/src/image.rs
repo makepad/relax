@@ -43,6 +43,7 @@ unsafe impl Pod for crate::ast::MacArgs {}
 unsafe impl Pod for crate::ast::Pat {}
 unsafe impl Pod for crate::ast::PatId {}
 unsafe impl Pod for crate::ast::PathSeg {}
+unsafe impl Pod for crate::ast::PathSegOverflow {}
 unsafe impl Pod for crate::ast::QSelf {}
 unsafe impl Pod for crate::ast::Stmt {}
 unsafe impl Pod for crate::ast::Ty {}
@@ -83,7 +84,7 @@ unsafe impl Pod for crate::ast::BlockAttrsRow {}
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RFI1");
 /// bump when a section's meaning changes (layouts are covered by the codegen identity: relax-base is in it)
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 
 const HEAD: usize = 16;
 const ENTRY: usize = 24;

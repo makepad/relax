@@ -790,7 +790,7 @@ pub fn revision() -> u32 { 0 }
             let generated: Vec<_> = old.ast.items.iter().filter_map(|it| {
                 let crate::ast::ItemKind::Impl(row) = it.kind else { return None };
                 let trait_ = old.ast.row(row).trait_.get()?;
-                Some(old.text(old.ast.segs(trait_.segs).last()?.name))
+                Some(old.seg_text(*old.ast.segs(trait_.segs).last()?))
             }).collect();
             for trait_ in ["Clone", "Debug", "Default", "PartialEq"] {
                 assert_eq!(generated.iter().filter(|&&name| name == trait_).count(), 3, "{trait_} must really expand");

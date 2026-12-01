@@ -25,7 +25,7 @@ impl Program {
         let last = segs.last().unwrap();
         let krate = self.mods[module as usize].krate;
         let edition = self.crates[krate as usize].edition;
-        let name = ident_display(f.text(last.name), edition);
+        let name = ident_display(f.seg_text(*last), edition);
         let scope = if segs.len() == 1 && !path.global() {
             "this scope".to_string()
         } else if segs.len() == 1 && path.global() {
@@ -35,7 +35,7 @@ impl Program {
             } else {
                 "the crate root".to_string()
             }
-        } else if segs.len() == 2 && segs[0].kind() == SegKind::Crate {
+        } else if segs.len() == 2 && f.ast.seg_kind(segs[0]) == SegKind::Crate {
             "the crate root".to_string()
         } else {
             let names = crate::program::path_segs(self, file, path);
@@ -51,11 +51,11 @@ impl Program {
             let mut prefix = if path.global() { "::".to_string() } else { String::new() };
             for (i, seg) in segs[..segs.len() - 1].iter().enumerate() {
                 if i > 0 { prefix.push_str("::"); }
-                prefix.push_str(ident_display(f.text(seg.name), edition));
+                prefix.push_str(ident_display(f.seg_text(*seg), edition));
             }
             format!("{descr}`{prefix}`")
         };
-        (last.name.lo, format!("cannot find {expected} `{name}` in {scope}"))
+        (f.ast.seg_name(*last).lo, format!("cannot find {expected} `{name}` in {scope}"))
     }
 
     /// The message (not the label) from rustc_resolve/src/diagnostics/impls.rs:3027-3400

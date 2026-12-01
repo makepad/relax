@@ -148,11 +148,11 @@ impl<'a> Parser<'a> {
         if !s2 {
             return Ok(None);
         }
-        let (nlo, nhi) = match self.ast.segs(path.segs).last() {
-            Some(s) => (s.name.lo, s.name.hi),
+        let ident = match self.ast.segs(path.segs).last() {
+            Some(s) => self.ast.seg_name(*s),
             None => return Ok(None),
         };
-        let mut name = String::from_utf8_lossy(self.bytes(nlo, nhi)).into_owned();
+        let mut name = String::from_utf8_lossy(self.bytes(ident.lo, ident.hi)).into_owned();
         if path.segs.len() > 1 || path.global() {
             let segs = self.ast.segs(path.segs);
             let mut full = Vec::new();
@@ -166,7 +166,7 @@ impl<'a> Parser<'a> {
         if !is_builtin(name.as_bytes()) { return Ok(None); }
         // rustc_resolve: `#[no_implicit_prelude]` (edition 2018 and later) takes the std prelude's macros away
         if self.no_prelude_hides(path, &name) {
-            return Err(PErr { pos: nlo, msg: format!("cannot find macro `{name}` in this scope") });
+            return Err(PErr { pos: ident.lo, msg: format!("cannot find macro `{name}` in this scope") });
         }
         let save = self.pos;
         self.pos = toks.lo as usize;

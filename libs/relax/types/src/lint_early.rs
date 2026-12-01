@@ -1021,7 +1021,7 @@ impl<'a> W<'a> {
             ExprKind::MethodCall(recv, row) => {
                 let m = *ast.row(row);
                 self.expr(recv);
-                self.generic_args(m.turbofish);
+                self.generic_args(ast.seg_args(m.seg));
                 self.exprs(m.args);
             }
             ExprKind::Block(b, label) => self.labeled(label, |w| w.block(b)),
@@ -1462,7 +1462,7 @@ impl<'a> W<'a> {
                     let Bound::Trait { path, .. } = *b else { continue };
                     let mut fn_with_explicit_ret_ty = false;
                     if let Some(seg) = ast.segs(path.segs).last() {
-                        if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(seg.args()) {
+                        if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(ast.seg_args(*seg)) {
                             let ret = ast.row(row).ret;
                             if let Some(ret) = ret.get() {
                                 self.nb.insert(ret.0, if is_last { Nb::OneBound } else { Nb::None });
@@ -1527,7 +1527,7 @@ impl<'a> W<'a> {
                 }
             }
         }
-        for seg in ast.segs(p.segs) { self.generic_args(seg.args()); }
+        for seg in ast.segs(p.segs) { self.generic_args(ast.seg_args(*seg)); }
         self.hidden_lifetimes(p);
         if lint::enabled() && self.lt.is_none() { absolute_path(self.prog, self.def, &self.stack, self.file, p, 1); }
     }
@@ -1545,9 +1545,9 @@ impl<'a> W<'a> {
                 Some(_) => {}
             }
             // with generic arguments written (`Foo<>`, `Foo<u8>`) the opening `<`, else the name
-            let mut pos = seg.name.lo;
-            if ast.gargs(seg.args()).is_some() {
-                let mut at = seg.name.hi;
+            let mut pos = ast.seg_name(*seg).lo;
+            if ast.gargs(ast.seg_args(*seg)).is_some() {
+                let mut at = ast.seg_name(*seg).hi;
                 let n = self.pf.src_len;
                 while at < n && self.pf.bytes(at, at + 1) != b"<" { at += 1; }
                 if at < n { pos = at; }
@@ -2024,11 +2024,11 @@ impl Collector<'_, '_> {
             // the hidden lifetimes come first in the lowered arguments
             let mut k = 0;
             while let Some(res) = self.names.path(p.segs.lo + i as u32, k) {
-                let pos = self.w.ty_start(owner).unwrap_or(seg.name.lo);
+                let pos = self.w.ty_start(owner).unwrap_or(ast.seg_name(*seg).lo);
                 self.push(Some(res), Syntax::Implicit, Source::Path, pos);
                 k += 1;
             }
-            match ast.gargs_kind(seg.args()) {
+            match ast.gargs_kind(ast.seg_args(*seg)) {
                 Some(GenericArgsKind::Angle(l)) => {
                     for a in ast.list(l) { if let GenericArgKind::Lifetime(lt) = a.kind() { self.written(lt, Source::Path); } }
                     for a in ast.list(l) { if let GenericArgKind::Type(t) = a.kind() { self.ty(t); } }
@@ -2157,7 +2157,7 @@ fn opaque_types(ast: &Ast, t: TyId, out: &mut Vec<TyId>) {
             }
         }
         for seg in ast.segs(p.segs) {
-            match ast.gargs_kind(seg.args()) {
+            match ast.gargs_kind(ast.seg_args(*seg)) {
                 Some(GenericArgsKind::Angle(l)) => {
                     for a in ast.list(l) {
                         match a.kind() {
@@ -2241,10 +2241,10 @@ fn impl_trait_redundant_captures(prog: &Program, tcx: &Tcx, d: DefId) {
             match a.kind() {
                 GenericArgKind::Lifetime(lt) => if let Some(LifetimeRes::Param(id)) = names.named(lt.lo, lt.hi) { lifetimes.push(id) },
                 GenericArgKind::Type(ty) => if let Ty::Path(p) = *ast.ty(ty) {
-                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.text(sg.name).to_string()); }
+                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
                 GenericArgKind::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind {
-                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.text(sg.name).to_string()); }
+                    if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
                 _ => {}
             }
@@ -2328,7 +2328,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
             for (i, seg) in ast.segs(p.segs).iter().enumerate() {
                 let mut k = 0;
                 while let Some(r) = self.nm.path(p.segs.lo + i as u32, k) { self.record(Some(r), xform(ctx, V::Inv)); k += 1; }
-                match ast.gargs_kind(seg.args()) {
+                match ast.gargs_kind(ast.seg_args(*seg)) {
                     Some(GenericArgsKind::Angle(l)) => for a in ast.list(l) {
                         match a.kind() {
                             GenericArgKind::Lifetime(lt) => { let r = self.nm.named(lt.lo, lt.hi); self.record(r, xform(ctx, V::Inv)); }
@@ -2352,7 +2352,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
             // `Adt<..>` of a single segment resolves to its declaration's variances
             let segs = ast.segs(p.segs);
             if let ([seg], false) = (segs, p.has_qself()) {
-                let name = self.prog.syms.intern_late(self.pf.text(seg.name));
+                let name = self.prog.syms.intern_late(self.pf.seg_text(*seg));
                 if let Some(a) = self.prog.lookup_in_scope(self.module, name, true) {
                     let adef = self.prog.def(a);
                     if matches!(adef.kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
@@ -2366,7 +2366,7 @@ fn sig_lifetime_variances(prog: &Program, tcx: &Tcx, d: DefId, nm: &LifetimeReso
                                 let v = idx.lifetimes.get(li).and_then(|&f| variances.get(f as usize)).copied().unwrap_or(V::Inv);
                                 self.record(Some(r), xform(ctx, v)); li += 1; k += 1;
                             }
-                            if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                            if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
                                 for a in ast.list(l) {
                                     match a.kind() {
                                         GenericArgKind::Lifetime(lt) => {
@@ -2509,7 +2509,7 @@ fn impl_trait_overcaptures(prog: &Program, tcx: &Tcx, d: DefId) {
             let ast = self.ast;
             if let Some(q) = ast.qself(&p) { self.ty(q.ty); if let Some(tp) = q.trait_path.get() { self.path(tp); } }
             for seg in ast.segs(p.segs) {
-                match ast.gargs_kind(seg.args()) {
+                match ast.gargs_kind(ast.seg_args(*seg)) {
                     Some(GenericArgsKind::Angle(l)) => for a in ast.list(l) {
                         match a.kind() {
                             GenericArgKind::Type(t) => self.ty(t),
@@ -2592,7 +2592,7 @@ fn ty_regions(ast: &Ast, names: &LifetimeResolution, t: TyId, out: &mut Vec<Life
             for (i, seg) in ast.segs(p.segs).iter().enumerate() {
                 let mut k = 0;
                 while let Some(r) = names.path(p.segs.lo + i as u32, k) { out.push(r); k += 1; }
-                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
                     for a in ast.list(l) {
                         match a.kind() {
                             GenericArgKind::Lifetime(lt) => if let Some(r) = names.named(lt.lo, lt.hi) { out.push(r) },
@@ -2627,8 +2627,8 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
             let segs = ast.segs(p.segs);
             if let ([seg], false) = (segs, p.has_qself()) {
                 let (prog, module, file) = *cx;
-                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
-                    let name = prog.syms.intern_late(prog.files[file as usize].text(seg.name));
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
+                    let name = prog.syms.intern_late(prog.files[file as usize].seg_text(*seg));
                     if let Some(a) = prog.lookup_in_scope(module, name, true) {
                         let adef = prog.def(a);
                         if matches!(adef.kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
@@ -2658,7 +2658,7 @@ fn wf_edges(cx: &(&Program, u32, u32), names: &LifetimeResolution, t: TyId, edge
                 }
             }
             for seg in segs {
-                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(seg.args()) {
+                if let Some(GenericArgsKind::Angle(l)) = ast.gargs_kind(ast.seg_args(*seg)) {
                     for a in ast.list(l) { if let GenericArgKind::Type(t) = a.kind() { wf_edges(cx, names, t, edges); } }
                 }
             }
@@ -3370,8 +3370,8 @@ impl Inference<'_> {
         if p.has_qself() || p.global() { return None; }
         let segs = ast.segs(p.segs);
         let [seg] = segs else { return None };
-        if ast.gargs(seg.args()).is_some() || seg.kind() != SegKind::Ident { return None; }
-        let name = self.pf.text(seg.name).to_string();
+        if ast.gargs(ast.seg_args(*seg)).is_some() || ast.seg_kind(*seg) != SegKind::Ident { return None; }
+        let name = self.pf.seg_text(*seg).to_string();
         if self.types.contains(&name) { return Some(Some(name)); }
         const PRIMS: &[&str] = &["bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64"];
         if PRIMS.contains(&name.as_str()) { return Some(None); }
@@ -3898,9 +3898,9 @@ pub(crate) fn absolute_path(prog: &Program, d: DefId, inner: &[Attr], file: u32,
     let segs = ast.segs(p.segs);
     let Some(second) = segs.first() else { return };
     // the path's first segment is the one after the `::`; the lint needs one more behind it
-    if segs.len() < 1 || second.kind() != SegKind::Ident { return; }
+    if segs.len() < 1 || ast.seg_kind(*second) != SegKind::Ident { return; }
     let krate = prog.def(d).krate;
-    let name = pf.text(second.name);
+    let name = pf.seg_text(*second);
     if root_extern_crates(prog, krate).iter().any(|c| c == name) { return; }
     for _ in 0..times {
         if !lint::external(prog, file, p.lo) {
@@ -3924,8 +3924,8 @@ pub(crate) fn unused_import_braces(prog: &Program, d: DefId, file: u32, item: &I
                 let pf = &prog.files[file as usize];
                 let node = match *one {
                     UseTree::Name(seg, rename) => {
-                        if seg.kind() == SegKind::SelfValue { return; }
-                        pf.text(rename.get().unwrap_or(seg.name)).to_string()
+                        if ast.seg_kind(seg) == SegKind::SelfValue { return; }
+                        pf.text(rename.get().unwrap_or(ast.seg_name(seg))).to_string()
                     }
                     UseTree::Glob => "*".to_string(),
                     _ => return,
@@ -3958,16 +3958,16 @@ pub(crate) fn absolute_use_paths(prog: &Program, d: DefId, file: u32, item: &Ite
     fn collect(ast: &Ast, tree: UseTree, prefix: &mut Vec<(Ident, SegKind)>, out: &mut Vec<(Vec<(Ident, SegKind)>, Option<(Ident, SegKind)>, bool)>) {
         match tree {
             UseTree::Path(seg, rest) => {
-                prefix.push((seg.name, seg.kind()));
+                prefix.push((ast.seg_name(seg), ast.seg_kind(seg)));
                 collect(ast, *ast.use_tree(rest), prefix, out);
                 prefix.pop();
             }
             UseTree::Name(seg, _) => {
-                if seg.kind() == SegKind::SelfValue {
+                if ast.seg_kind(seg) == SegKind::SelfValue {
                     // `foo::{self}` imports `foo`
                     if let Some(&last) = prefix.last() { out.push((prefix[..prefix.len() - 1].to_vec(), Some(last), false)); }
                 } else {
-                    out.push((prefix.clone(), Some((seg.name, seg.kind())), false));
+                    out.push((prefix.clone(), Some((ast.seg_name(seg), ast.seg_kind(seg))), false));
                 }
             }
             UseTree::Glob => out.push((prefix.clone(), None, true)),

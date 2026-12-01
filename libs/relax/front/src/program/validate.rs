@@ -206,7 +206,7 @@ impl Program {
 
     fn check_nested_in_segs(&self, err: &mut impl FnMut(u32, String), ast: &Ast, segs: &[PathSeg], in_impl: bool, fn_ret_ok: bool, arg_pos: bool, pos: u32) {
         for seg in segs {
-            let Some(a) = ast.gargs_kind(seg.args()) else { continue };
+            let Some(a) = ast.gargs_kind(ast.seg_args(*seg)) else { continue };
             match a {
                 GenericArgsKind::Angle(v) => for g in ast.list(v) {
                     match g.kind() {
@@ -247,7 +247,7 @@ impl Program {
             // the first segment that does not resolve
             let k = (1..=segs.len()).find(|&k| self.resolve_mod_path(def.scope, p.global(), &segs[..k], edition < 2018, false).is_none()).unwrap_or(1) - 1;
             let written = ast.segs(p.segs);
-            let names: Vec<_> = written.iter().map(|s| self.files[def.file as usize].text(s.name)).collect();
+            let names: Vec<_> = written.iter().map(|s| self.files[def.file as usize].seg_text(*s)).collect();
             // try_resolve_visibility, rustc_resolve/src/build_reduced_graph.rs:252-272:
             // Rust 2015 prepends a root segment to an unqualified visibility path.
             let global = p.global() || (edition < 2018 && first.0 == SegKind::Ident);
@@ -257,7 +257,7 @@ impl Program {
                 self.resolve_mod_path(def.scope, p.global(), &segs[..k], edition < 2018, false)
             };
             let message = self.path_resolution_message(def.scope, global, &names, k, parent);
-            err(written[k].name.lo, format!("E0433: {message}"));
+            err(ast.seg_name(written[k]).lo, format!("E0433: {message}"));
             return;
         };
         let td = self.def(target);
@@ -288,7 +288,7 @@ impl Program {
         let ItemKind::Mac(m) = it.kind else { return };
         let ast = &f.ast;
         let Some(sg) = ast.segs(ast.row(m).path.segs).last() else { return };
-        let name = f.text(sg.name).trim_start_matches("r#");
+        let name = f.seg_text(*sg).trim_start_matches("r#");
         if self.macros.defs.contains_key(name) || crate::builtins::macro_def(name).is_some() {
             return;
         }
@@ -315,7 +315,7 @@ impl Program {
     fn ty_has_self(&self, ast: &Ast, t: TyId, depth: u32) -> bool {
         if depth > 32 { return false; }
         let segs = |segs: SegList, depth: u32| -> bool {
-            ast.segs(segs).iter().any(|s| match ast.gargs_kind(s.args()) {
+            ast.segs(segs).iter().any(|s| match ast.gargs_kind(ast.seg_args(*s)) {
                 Some(GenericArgsKind::Angle(v)) => ast.list(v).iter().any(|a| match a.kind() {
                     GenericArgKind::Type(x) => self.ty_has_self(ast, x, depth + 1),
                     GenericArgKind::Binding(r) => self.ty_has_self(ast, ast.row(r).ty, depth + 1),
@@ -332,7 +332,7 @@ impl Program {
         match ast.ty(t) {
             Ty::Path(p) => {
                 if let Some(q) = ast.qself(p) { if self.ty_has_self(ast, q.ty, depth + 1) { return true; } }
-                ast.segs(p.segs).first().is_some_and(|s| s.kind() == SegKind::SelfType) || segs(p.segs, depth)
+                ast.segs(p.segs).first().is_some_and(|s| ast.seg_kind(*s) == SegKind::SelfType) || segs(p.segs, depth)
             }
             Ty::Ref(_, _, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Array(x, _) | Ty::Paren(x) => self.ty_has_self(ast, *x, depth + 1),
             Ty::Tuple(l) => ast.list(*l).iter().any(|x| self.ty_has_self(ast, *x, depth + 1)),
@@ -344,7 +344,7 @@ impl Program {
 
     fn bounds_have_self(&self, ast: &Ast, bs: List<Bound>, depth: u32) -> bool {
         ast.list(bs).iter().any(|b| match b {
-            Bound::Trait { path, .. } => ast.segs(path.segs).iter().any(|s| match ast.gargs_kind(s.args()) {
+            Bound::Trait { path, .. } => ast.segs(path.segs).iter().any(|s| match ast.gargs_kind(ast.seg_args(*s)) {
                 Some(GenericArgsKind::Angle(v)) => ast.list(v).iter().any(|a| a.type_or_binding(ast).is_some_and(|x| self.ty_has_self(ast, x, depth + 1))),
                 Some(GenericArgsKind::Paren(r)) => {
                     let row = ast.row(r);

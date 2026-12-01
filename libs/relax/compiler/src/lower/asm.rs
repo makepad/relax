@@ -456,7 +456,7 @@ impl<'a> Lcx<'a> {
             let [Stmt::Expr(_, e)] = stmts else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
             let ExprKind::Mac(m) = &ast.expr(*e).kind else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
             let m = ast.row(*m);
-            let name = ast.segs(m.path.segs).last().map(|s| self.ident_text(s.name)).unwrap_or("");
+            let name = ast.segs(m.path.segs).last().map(|s| self.ident_text(ast.seg_name(*s))).unwrap_or("");
             if name != "naked_asm" || m.args == NO_MAC_ARGS {
                 return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string());
             }

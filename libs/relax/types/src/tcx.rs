@@ -1502,7 +1502,8 @@ impl Tcx {
                     return None;
                 }
                 // (an impl header's trait ref takes no associated item constraints)
-                if let Some(last) = prog.files[im.file as usize].ast.segs(tp.segs).last() { self.prohibit_constraints(cx, prog, im.file, last.args()); }
+                let ast = &prog.files[im.file as usize].ast;
+                if let Some(last) = ast.segs(tp.segs).last() { self.prohibit_constraints(cx, prog, im.file, ast.seg_args(*last)); }
                 let explicit = self.lower_generic_args(cx, prog, im.file, im.module, &env, tp);
                 Some((td, self.fill_trait_defaults(cx, prog, td, st, explicit, trait_regions)))
             })
@@ -2084,7 +2085,7 @@ impl Tcx {
                 // `I: IntoIterator<Item = D>`: the binding's type is lowered for its
                 // diagnostics; the projection clause itself is native (clauses_of)
                 let bast = &prog.files[bfile as usize].ast;
-                if let Some(GenericArgsKind::Angle(v)) = bast.segs(path.segs).last().and_then(|l| bast.gargs_kind(l.args())) {
+                if let Some(GenericArgsKind::Angle(v)) = bast.segs(path.segs).last().and_then(|l| bast.gargs_kind(bast.seg_args(*l))) {
                     for g in bast.list(v) {
                         if let GenericArgKind::Binding(row) = g.kind() {
                             let crate::ast::GenericBindingRow { name: n, ty, .. } = *bast.row(row);
@@ -2134,7 +2135,7 @@ impl Tcx {
                 wenv.regions = base_env.regions.with_binder(Some(resolve_bound_vars::BinderId::Where(where_id)));
                 let env = &wenv;
                 let simple = match f.ast.ty(*ty) {
-                    ast::Ty::Path(p) => p.no_qself() && p.segs.len() == 1 && f.ast.segs(p.segs)[0].args().is_none(),
+                    ast::Ty::Path(p) => p.no_qself() && p.segs.len() == 1 && f.ast.seg_args(f.ast.segs(p.segs)[0]).is_none(),
                     _ => false,
                 };
                 if simple {
@@ -2296,8 +2297,8 @@ impl Tcx {
         for w in ast.list(generics.where_) {
             if let ast::WherePred::Bound { ty, bounds, .. } = w {
                 if let ast::Ty::Path(p) = ast.ty(*ty) {
-                    if p.segs.len() == 1 && prog.files[file as usize].ast.segs(p.segs)[0].args().is_none() {
-                        let name = prog.syms.get(f.text(prog.files[file as usize].ast.segs(p.segs)[0].name)).unwrap_or(u32::MAX - 1);
+                    if p.segs.len() == 1 && f.ast.seg_args(f.ast.segs(p.segs)[0]).is_none() {
+                        let name = prog.syms.get(f.seg_text(f.ast.segs(p.segs)[0])).unwrap_or(u32::MAX - 1);
                         if let Some(i) = env.names.iter().rposition(|n| *n == name) {
                             if i as u32 >= n_parent {
                                 for b in ast.list(*bounds) {
@@ -2319,10 +2320,10 @@ impl Tcx {
         for (i, b) in pending {
             if let ast::Bound::Trait { path, hrtb, .. } = b {
                 if let Some(last) = prog.files[file as usize].ast.segs(path.segs).last() {
-                    let n = f.text(last.name);
+                    let n = f.seg_text(*last);
                     let is_async = matches!(n, "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce");
                     if n == "Fn" || n == "FnMut" || n == "FnOnce" || is_async {
-                        if let Some(a) = ast.gargs(last.args()) {
+                        if let Some(a) = ast.gargs(ast.seg_args(*last)) {
                             if let GenericArgsKind::Paren(row) = a.kind() {
                                 let crate::ast::ParenArgsRow { inputs: ps, ret: r } = *f.ast.row(row);
                                 let fp = ast::FnPtr { hrtb: *hrtb, unsafe_: false, abi: ast::OptAbi::NONE, params: ps, ret: r, variadic: false };
@@ -2535,7 +2536,7 @@ impl Tcx {
                         let cast = &prog.files[cfile as usize].ast;
                         if let ast::Ty::Path(cp) = cast.ty(cty) {
                             if cp.no_qself() && cp.segs.len() == 1 {
-                                let tn = prog.files[cfile as usize].text(cast.segs(cp.segs)[0].name);
+                                let tn = prog.files[cfile as usize].seg_text(cast.segs(cp.segs)[0]);
                                 if crate::program::PRIMS.iter().any(|(pn, _)| *pn == tn) && tn != "usize" {
                                     let lo = ast.expr(*n).lo;
                                     let pn = env.names.get(i as usize).map_or(String::new(), |s| prog.syms.str(*s).to_string());
@@ -2585,7 +2586,7 @@ impl Tcx {
             ast::Ty::Mac(m) => {
                 let m = prog.files[file as usize].ast.row(*m);
                 let lo = m.path.lo;
-                let name = prog.files[file as usize].ast.segs(m.path.segs).last().map(|sg| prog.files[file as usize].text(sg.name).to_string()).unwrap_or_default();
+                let name = prog.files[file as usize].ast.segs(m.path.segs).last().map(|sg| prog.files[file as usize].seg_text(*sg).to_string()).unwrap_or_default();
                 self.err(cx, prog, file, lo, format!("type macro `{}!` is not expanded here", name));
                 self.tys.error
             }
@@ -2617,7 +2618,7 @@ impl Tcx {
         };
         if let ast::ExprKind::Path(p) = pf.ast.expr(unwrapped).kind {
             if p.no_qself() && !p.global() && p.segs.len() == 1 {
-                let name = prog.syms.get(pf.text(pf.ast.segs(p.segs)[0].name));
+                let name = prog.syms.get(pf.seg_text(pf.ast.segs(p.segs)[0]));
                 for &(index, _, _) in &env.consts {
                     if env.names.get(index as usize).copied() == name {
                         return self.tys.intern_const(ConstKind::Param(ParamConst { index }));
@@ -2703,7 +2704,7 @@ impl Tcx {
                 _ => continue,
             };
             let last = f.ast.segs(path.segs).last();
-            if let Some(GenericArgsKind::Paren(row)) = last.and_then(|l| f.ast.gargs_kind(l.args())) {
+            if let Some(GenericArgsKind::Paren(row)) = last.and_then(|l| f.ast.gargs_kind(f.ast.seg_args(*l))) {
                 let crate::ast::ParenArgsRow { inputs: ps, ret: r } = *f.ast.row(row);
                 let pts: Vec<TyId> = f.ast.list(ps).iter().map(|x| self.lower_ty(cx, prog, file, module, env, *x)).collect();
                 // the output is lowered for its diagnostics and nested opaques; the
@@ -2714,7 +2715,7 @@ impl Tcx {
             } else {
                 let explicit = self.lower_generic_args(cx, prog, file, module, env, path);
                 let targs = self.fill_trait_defaults(cx, prog, td, me, explicit, RegionArgsId::EMPTY);
-                if let Some(GenericArgsKind::Angle(v)) = last.and_then(|l| f.ast.gargs_kind(l.args())) {
+                if let Some(GenericArgsKind::Angle(v)) = last.and_then(|l| f.ast.gargs_kind(f.ast.seg_args(*l))) {
                     for g in f.ast.list(v) {
                         if let GenericArgKind::Binding(row) = g.kind() {
                             let crate::ast::GenericBindingRow { name: n, ty, .. } = *f.ast.row(row);
@@ -2865,17 +2866,17 @@ impl Tcx {
             }
             self.report_indeterminate_object_default(cx, prog, file, outer_env, region, source_ty, lo);
             let last = f.ast.segs(path.segs).last().unwrap();
-            if !matches!(f.ast.gargs_kind(last.args()), Some(GenericArgsKind::Paren(..))) {
-                let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, td, f.ast.gargs(last.args()), &f.ast, self.own_generic_counts(prog, td, None), arg_count::ArgPosition::Type, false, false) };
+            if !matches!(f.ast.gargs_kind(f.ast.seg_args(*last)), Some(GenericArgsKind::Paren(..))) {
+                let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, td, f.ast.gargs(f.ast.seg_args(*last)), &f.ast, self.own_generic_counts(prog, td, None), arg_count::ArgPosition::Type, false, false) };
                 if !errs.is_empty() {
-                    for e in errs { self.err(cx, prog, file, last.name.lo, e); }
+                    for e in errs { self.err(cx, prog, file, f.ast.seg_name(*last).lo, e); }
                     return self.tys.error;
                 }
             }
             let mut args = Vec::new();
             let mut binds = Vec::new();
             let mut predicate_bound = env.regions.bound_count();
-            match f.ast.gargs_kind(last.args()) {
+            match f.ast.gargs_kind(f.ast.seg_args(*last)) {
                 Some(GenericArgsKind::Paren(row)) => {
                     let crate::ast::ParenArgsRow { inputs: ps, ret: r } = *f.ast.row(row);
                     let sig = ast::FnPtr { hrtb, unsafe_: false, abi: ast::OptAbi::NONE, params: ps, ret: r, variadic: false };
@@ -3022,7 +3023,7 @@ impl Tcx {
             } else { self.lower_ty(cx, prog, file, module, env, q.ty) };
             if let Some(tp) = &q.trait_path.get() {
                 if let Some(td) = self.resolve_type_path_def(prog, file, module, tp) {
-                    let name = prog.syms.get(f.text(prog.files[file as usize].ast.segs(p.segs)[p.segs.len() - 1].name)).unwrap_or(u32::MAX);
+                    let name = prog.syms.get(f.seg_text(f.ast.segs(p.segs)[p.segs.len() - 1])).unwrap_or(u32::MAX);
                     if let Some(ad) = self.trait_assoc(prog, td, name) {
                         if prog.def(ad).kind == DefKind::AssocTy && !self.check_assoc_ty_args(cx, prog, file, ad, p, source_ty.is_none()) { return self.tys.error; }
                         let tr = self.lower_region_args(cx.infcx, prog, file, module, env, tp);
@@ -3044,7 +3045,7 @@ impl Tcx {
             // `<T>::Name`: the same lookup as `T::Name`
             if q.trait_path.is_none() {
                 let ast = &prog.files[file as usize].ast;
-                let name = prog.syms.get(f.text(ast.segs(p.segs)[p.segs.len() - 1].name)).unwrap_or(u32::MAX);
+                let name = prog.syms.get(f.seg_text(ast.segs(p.segs)[p.segs.len() - 1])).unwrap_or(u32::MAX);
                 if let TyKind::Param(pi) = self.tys.kind(self_t).clone() {
                     let in_trait_self = pi == 0 && env.trait_def.is_some() && env.names.first().is_some_and(|n| prog.syms.str(*n) == "Self");
                     let found = if in_trait_self {
@@ -3077,9 +3078,10 @@ impl Tcx {
             return self.tys.error;
         }
         // `Self::Name`: inside an impl the impl's own associated type, inside a trait a projection
-        if p.segs.len() == 2 && prog.files[file as usize].ast.segs(p.segs)[0].kind() == SegKind::SelfType {
+        let segs = f.ast.segs(p.segs);
+        if segs.len() == 2 && f.ast.seg_kind(segs[0]) == SegKind::SelfType {
 
-            let name = prog.syms.get(f.text(prog.files[file as usize].ast.segs(p.segs)[1].name)).unwrap_or(u32::MAX);
+            let name = prog.syms.get(f.seg_text(segs[1])).unwrap_or(u32::MAX);
             if let Some(imp) = env.impl_def {
                 if self.impl_trait.contains_key(&imp) && env.self_ty.is_some() {
                     let args = self.generic_indices_of(prog, imp).identity_args(&self.tys);
@@ -3122,27 +3124,27 @@ impl Tcx {
             }
         }
         // `T::Name` on a generic param: the associated type of one of its bounds
-        if p.no_qself() && p.segs.len() == 2 && prog.files[file as usize].ast.segs(p.segs)[0].kind() == SegKind::Ident && prog.files[file as usize].ast.segs(p.segs)[0].args().is_none() {
-            let pn = prog.syms.get(f.text(prog.files[file as usize].ast.segs(p.segs)[0].name)).unwrap_or(u32::MAX - 1);
+        if p.no_qself() && segs.len() == 2 && f.ast.seg_kind(segs[0]) == SegKind::Ident && f.ast.seg_args(segs[0]).is_none() {
+            let pn = prog.syms.get(f.seg_text(segs[0])).unwrap_or(u32::MAX - 1);
             if let Some(pi) = env.names.iter().rposition(|n| *n == pn) {
-                let name = prog.syms.get(f.text(prog.files[file as usize].ast.segs(p.segs)[1].name)).unwrap_or(u32::MAX);
+                let name = prog.syms.get(f.seg_text(segs[1])).unwrap_or(u32::MAX);
                 if let Some(t) = self.param_assoc(cx, prog, module, env, pi as u32, name) {
                     return self.lower_generic_args_of_assoc_item(cx, prog, file, module, env, p, t, source_ty);
                 }
-                self.err(cx, prog, file, p.lo, format!("E0220: associated type `{}` not found for `{}`", f.text(prog.files[file as usize].ast.segs(p.segs)[1].name), f.text(prog.files[file as usize].ast.segs(p.segs)[0].name)));
+                self.err(cx, prog, file, p.lo, format!("E0220: associated type `{}` not found for `{}`", f.seg_text(segs[1]), f.seg_text(segs[0])));
                 return self.tys.error;
             }
         }
         if p.no_qself() && p.segs.len() == 1 {
             let seg = &prog.files[file as usize].ast.segs(p.segs)[0];
-            if seg.kind() == SegKind::SelfType {
+            if f.ast.seg_kind(*seg) == SegKind::SelfType {
                 if source_ty.is_some() && self.prohibit_args_on(cx, prog, file, seg, "self type", "Self") { return self.tys.error; }
                 if env.self_ty.is_none() && self.validates(prog, file) {
                     self.err(cx, prog, file, p.lo, "E0411: cannot find type `Self` in this scope".to_string());
                 }
                 return env.self_ty.unwrap_or(self.tys.error);
             }
-            let name = f.text(seg.name);
+            let name = f.seg_text(*seg);
             if let Some(s) = prog.syms.get(name) {
                 // an item of the owner's body blocks shadows its type parameters (late.rs ribs)
                 let shadowed = env.owner.is_some_and(|o| prog.lookup_in_body_blocks(module, o, s, true).is_some());
@@ -3160,7 +3162,7 @@ impl Tcx {
             if p.segs.len() != 1 || p.has_qself() || p.global() {
                 return None;
             }
-            let s = prog.syms.get(prog.files[file as usize].text(prog.files[file as usize].ast.segs(p.segs)[0].name))?;
+            let s = prog.syms.get(prog.files[file as usize].seg_text(prog.files[file as usize].ast.segs(p.segs)[0]))?;
             prog.relaxed_import(module, s, true, file, p.lo)
         };
         let mark = crate::program::missing_mark();
@@ -3172,7 +3174,7 @@ impl Tcx {
                 // a single name that exists elsewhere in the program: where to import it from
                 let help = if p.segs.len() == 1 && p.no_qself() {
                     let f = &prog.files[file as usize];
-                    match prog.syms.get(f.text(prog.files[file as usize].ast.segs(p.segs)[0].name)) {
+                    match prog.syms.get(f.seg_text(f.ast.segs(p.segs)[0])) {
                         Some(s) => crate::typeck::import_help(prog, module, s, true),
                         None => String::new(),
                     }
@@ -3185,7 +3187,7 @@ impl Tcx {
             }
         };
         if self.validates(prog, file) && p.segs.len() == 1 && p.no_qself() && !p.global() {
-            if let Some(s) = prog.syms.get(prog.files[file as usize].text(prog.files[file as usize].ast.segs(p.segs)[0].name)) {
+            if let Some(s) = prog.syms.get(prog.files[file as usize].seg_text(prog.files[file as usize].ast.segs(p.segs)[0])) {
                 if let Some(e) = prog.name_ambiguity(module, s, true, false) {
                     if let Some(m) = crate::lint::privacy_diag(prog, file, p.lo, &e) { self.err(cx, prog, file, p.lo, m); }
                 }
@@ -3203,12 +3205,12 @@ impl Tcx {
         let def = prog.def(d);
         if source_ty.is_some() && matches!(def.kind, DefKind::Prim(_)) && p.segs.len() == 1 && p.no_qself() {
             let seg = &prog.files[file as usize].ast.segs(p.segs)[0];
-            if self.prohibit_args_on(cx, prog, file, seg, "builtin type", f.text(seg.name)) { return self.tys.error; }
+            if self.prohibit_args_on(cx, prog, file, seg, "builtin type", f.seg_text(*seg)) { return self.tys.error; }
         }
         // a module named like a primitive (`use std::str;`, globs re-exporting std's modules)
         // does not hide the primitive type
         if def.kind == DefKind::Mod && p.segs.len() == 1 && p.no_qself() {
-            let name = f.text(prog.files[file as usize].ast.segs(p.segs)[0].name);
+            let name = f.seg_text(f.ast.segs(p.segs)[0]);
             for (pn, pr) in crate::program::PRIMS {
                 if pn == name {
                     return self.tys.prim(pr);
@@ -3220,24 +3222,24 @@ impl Tcx {
         if source_ty.is_some() && matches!(def.kind, DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TypeAlias) {
             if let Some(seg) = prog.files[file as usize].ast.segs(p.segs).last() {
                 let ast = &prog.files[file as usize].ast;
-                let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, d, ast.gargs(seg.args()), ast, self.own_generic_counts(prog, d, None), arg_count::ArgPosition::Type, false, false) };
+                let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, d, ast.gargs(ast.seg_args(*seg)), ast, self.own_generic_counts(prog, d, None), arg_count::ArgPosition::Type, false, false) };
                 if !errs.is_empty() {
-                    for e in errs { self.err(cx, prog, file, seg.name.lo, e); }
+                    for e in errs { self.err(cx, prog, file, ast.seg_name(*seg).lo, e); }
                     return self.tys.error;
                 }
-                if self.prohibit_constraints(cx, prog, file, seg.args()) { return self.tys.error; }
+                if self.prohibit_constraints(cx, prog, file, ast.seg_args(*seg)) { return self.tys.error; }
                 // lower_generic_args: an argument given to another crate's `#[unstable]` parameter
                 // needs its feature (rustc 1.100's `vec::IntoIter<T, A>`: E0658 for allocator_ext)
                 let krate = prog.mods[module as usize].krate;
                 if def.krate != krate && self.validates(prog, file) {
-                    let given = match ast.gargs_kind(seg.args()) {
+                    let given = match ast.gargs_kind(ast.seg_args(*seg)) {
                         Some(ast::GenericArgsKind::Angle(v)) => ast.list(v).iter().filter(|a| matches!(a.kind(), ast::GenericArgKind::Type(_) | ast::GenericArgKind::Const(_))).count(),
                         _ => 0,
                     };
                     if given > 0 {
                         let feats = prog.crates[krate as usize].features(prog);
                         for (i, u) in crate::feature_gate::unstable_generic_params(prog, d) {
-                            if i < given && !u.enabled(feats) { self.err(cx, prog, file, seg.name.lo, u.message()); }
+                            if i < given && !u.enabled(feats) { self.err(cx, prog, file, ast.seg_name(*seg).lo, u.message()); }
                         }
                     }
                 }
@@ -3603,7 +3605,7 @@ impl Tcx {
         let mut out = Vec::new();
         let ast = &prog.files[file as usize].ast;
         if let Some(last) = ast.segs(p.segs).last() {
-            if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(last.args()) {
+            if let Some(GenericArgsKind::Paren(row)) = ast.gargs_kind(ast.seg_args(*last)) {
                 let ps = ast.row(row).inputs;
                 let mut args = Vec::new();
                 for t in ast.list(ps) { args.push(self.lower_ty(cx, prog, file, module, env, *t)); }
@@ -3612,14 +3614,14 @@ impl Tcx {
             // check_generic_arg_count of a trait path (bounds, trait refs, `<T as Trait>::x`)
             if let Some((d, _)) = &declaration {
                 if prog.def(*d).kind == DefKind::Trait {
-                    let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, *d, ast.gargs(last.args()), ast, self.own_generic_counts(prog, *d, None), arg_count::ArgPosition::Type, false, false) };
+                    let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, *d, ast.gargs(ast.seg_args(*last)), ast, self.own_generic_counts(prog, *d, None), arg_count::ArgPosition::Type, false, false) };
                     if !errs.is_empty() {
-                        for e in errs { self.err(cx, prog, file, last.name.lo, e); }
+                        for e in errs { self.err(cx, prog, file, ast.seg_name(*last).lo, e); }
                         return vec![self.tys.error; self.trait_generic_count(prog, *d)];
                     }
                 }
             }
-            if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(last.args()) {
+            if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*last)) {
                 // generics.rs generic_arg_mismatch_err: a type, placeholder or constant written before a lifetime
                 // argument is provided where the lifetime parameter (they come first) was expected
                 if self.validates(prog, file) {
@@ -3718,8 +3720,8 @@ impl Tcx {
     pub fn type_or_const_arg(&self, cx: &crate::tcx::EvalCx<'_>, prog: &Program, file: u32, module: u32, env: &GenEnv, t: ast::TyId) -> TyId {
         let ast = &prog.files[file as usize].ast;
         if let ast::Ty::Path(p) = ast.ty(t) {
-            if p.no_qself() && p.segs.len() == 1 && prog.files[file as usize].ast.segs(p.segs)[0].args().is_none() {
-                let name = prog.syms.get(prog.files[file as usize].text(prog.files[file as usize].ast.segs(p.segs)[0].name)).unwrap_or(u32::MAX);
+            if p.no_qself() && p.segs.len() == 1 && ast.seg_args(ast.segs(p.segs)[0]).is_none() {
+                let name = prog.syms.get(prog.files[file as usize].seg_text(ast.segs(p.segs)[0])).unwrap_or(u32::MAX);
                 // late.rs: a name that is a type in scope is a type argument, whatever const parameter shares it
                 let type_item = prog.lookup_in_scope(module, name, true).is_some()
                     && !env.names.iter().enumerate().any(|(i, n)| *n == name && !env.consts.iter().any(|c| c.0 as usize == i));
@@ -3757,11 +3759,13 @@ impl Tcx {
     /// The trait a bound's path names. Reports what rustc_resolve does for a path in trait
     /// position: E0405 for a name that is nothing, E0404 for one that is not a trait.
     pub fn resolve_trait_path(&self, cx: &crate::tcx::EvalCx<'_>, prog: &Program, file: u32, module: u32, env: &GenEnv, p: &ast::Path) -> Option<DefId> {
+        let f = &prog.files[file as usize];
         let single = p.segs.len() == 1 && p.no_qself() && !p.global();
         // a generic parameter shadows the trait of that name in the type namespace
         if single {
-            let name = prog.files[file as usize].text(prog.files[file as usize].ast.segs(p.segs)[0].name);
-            if prog.syms.get(name).is_some_and(|s| env.names.contains(&s)) && prog.files[file as usize].ast.segs(p.segs)[0].kind() == SegKind::Ident {
+            let first = f.ast.segs(p.segs)[0];
+            let name = f.seg_text(first);
+            if prog.syms.get(name).is_some_and(|s| env.names.contains(&s)) && f.ast.seg_kind(first) == SegKind::Ident {
                 self.err(cx, prog, file, p.lo, format!("E0404: expected trait, found type parameter `{}`", name));
                 return None;
             }
@@ -3771,20 +3775,20 @@ impl Tcx {
                 self.err(cx, prog, file, p.lo, format!("E0405: cannot find trait `{}` in this scope", path_str(prog, file, p)));
             } else if p.segs.len() > 1 && p.no_qself() && !p.global() {
                 // the module exists, the name is not in it
-                let ast = &prog.files[file as usize].ast;
+                let ast = &f.ast;
                 let segs = crate::program::path_segs(prog, file, p);
                 if prog.resolve_mod_path(module, false, &segs[..segs.len() - 1], false, false).is_some() {
-                    let last = prog.files[file as usize].text(ast.segs(p.segs)[p.segs.len() - 1].name);
-                    let parent = prog.files[file as usize].text(ast.segs(p.segs)[p.segs.len() - 2].name);
+                    let last = f.seg_text(ast.segs(p.segs)[p.segs.len() - 1]);
+                    let parent = f.seg_text(ast.segs(p.segs)[p.segs.len() - 2]);
                     self.err(cx, prog, file, p.lo, format!("E0405: cannot find trait `{}` in `{}`", last, parent));
-                } else if ast.segs(p.segs)[0].kind() == SegKind::Ident {
+                } else if ast.seg_kind(ast.segs(p.segs)[0]) == SegKind::Ident {
                     // the path starts with a name that is nothing in scope: no module, no crate
-                    let first = prog.files[file as usize].text(ast.segs(p.segs)[0].name);
+                    let first = f.seg_text(ast.segs(p.segs)[0]);
                     let known = prog.syms.get(first).is_some_and(|s| env.names.contains(&s) || prog.lookup_in_scope(module, s, true).is_some() || prog.lookup_in_scope(module, s, false).is_some() || prog.crates[prog.mods[module as usize].krate as usize].deps.iter().any(|d| d.0 == s));
                     if !known {
-                        let names: Vec<_> = ast.segs(p.segs).iter().map(|s| prog.files[file as usize].text(s.name)).collect();
+                        let names: Vec<_> = ast.segs(p.segs).iter().map(|s| f.seg_text(*s)).collect();
                         let message = prog.path_resolution_message(module, false, &names, 0, None);
-                        self.err(cx, prog, file, ast.segs(p.segs)[0].name.lo, format!("E0433: {message}"));
+                        self.err(cx, prog, file, ast.seg_name(ast.segs(p.segs)[0]).lo, format!("E0433: {message}"));
                     }
                 }
             }
@@ -3805,15 +3809,15 @@ impl Tcx {
     pub(crate) fn prohibit_args_on(&self, cx: &crate::tcx::EvalCx<'_>, prog: &Program, file: u32, seg: &ast::PathSeg, what: &str, name: &str) -> bool {
         if !self.validates(prog, file) { return false; }
         let ast = &prog.files[file as usize].ast;
-        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(seg.args()) {
+        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*seg)) {
             let args = ast.list(v);
             if let Some(a) = args.iter().find(|a| matches!(a.kind(), GenericArgKind::Lifetime(_) | GenericArgKind::Type(_) | GenericArgKind::Const(_))) {
                 let kind = match a.kind() { GenericArgKind::Lifetime(_) => "lifetime", GenericArgKind::Const(_) => "const", _ => "type" };
-                self.err(cx, prog, file, seg.name.lo, format!("E0109: {} arguments are not allowed on {} `{}`", kind, what, name));
+                self.err(cx, prog, file, ast.seg_name(*seg).lo, format!("E0109: {} arguments are not allowed on {} `{}`", kind, what, name));
                 return true;
             }
         }
-        self.prohibit_constraints(cx, prog, file, seg.args())
+        self.prohibit_constraints(cx, prog, file, ast.seg_args(*seg))
     }
 
     /// prohibit_generic_args on the segments of a path that name modules (`Mod::<i32>::Item`):
@@ -3824,12 +3828,12 @@ impl Tcx {
         // rustc_ast_lowering lower_qpath: parenthesized sugar belongs to the last segment of a trait path
         if self.validates(prog, file) {
             let segs = ast.segs(p.segs);
-            if let Some(seg) = segs[..segs.len() - 1].iter().find(|s| matches!(ast.gargs_kind(s.args()), Some(GenericArgsKind::Paren(..)))) {
-                self.err(cx, prog, file, seg.name.lo, "E0214: parenthesized type parameters may only be used with a `Fn` trait".to_string());
+            if let Some(seg) = segs[..segs.len() - 1].iter().find(|s| matches!(ast.gargs_kind(ast.seg_args(**s)), Some(GenericArgsKind::Paren(..)))) {
+                self.err(cx, prog, file, ast.seg_name(*seg).lo, "E0214: parenthesized type parameters may only be used with a `Fn` trait".to_string());
                 return true;
             }
         }
-        let written = |seg: &ast::PathSeg| matches!(ast.gargs_kind(seg.args()), Some(GenericArgsKind::Angle(v)) if ast.list(v).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(_) | GenericArgKind::Type(_) | GenericArgKind::Const(_))));
+        let written = |seg: &ast::PathSeg| matches!(ast.gargs_kind(ast.seg_args(*seg)), Some(GenericArgsKind::Angle(v)) if ast.list(v).iter().any(|a| matches!(a.kind(), GenericArgKind::Lifetime(_) | GenericArgKind::Type(_) | GenericArgKind::Const(_))));
         let segs = ast.segs(p.segs);
         if !segs[..segs.len() - 1].iter().any(written) || !self.validates(prog, file) { return false; }
         let resolved = crate::program::path_segs(prog, file, p);
@@ -3933,7 +3937,7 @@ fn maybe_unsized_params(prog: &Program, file: u32, g: &ast::Generics) -> Vec<boo
         if let ast::WherePred::Bound { ty, bounds, .. } = w {
             if let ast::Ty::Path(pth) = f.ast.ty(*ty) {
                 if pth.segs.len() == 1 && f.ast.list(*bounds).iter().any(|b| matches!(b, ast::Bound::Trait { maybe: true, .. })) {
-                    let n = f.text(prog.files[file as usize].ast.segs(pth.segs)[0].name);
+                    let n = f.seg_text(f.ast.segs(pth.segs)[0]);
                     if let Some(i) = names.iter().position(|x| x == n) {
                         out[i] = true;
                     }
@@ -4011,8 +4015,8 @@ pub fn push_generics(prog: &Program, file: u32, g: &ast::Generics, env: &mut Gen
     for w in f.ast.list(g.where_) {
         if let ast::WherePred::Bound { ty, bounds, .. } = w {
             if let ast::Ty::Path(p) = f.ast.ty(*ty) {
-                if p.no_qself() && p.segs.len() == 1 && prog.files[file as usize].ast.segs(p.segs)[0].args().is_none() {
-                    let name = prog.syms.get(f.text(prog.files[file as usize].ast.segs(p.segs)[0].name)).unwrap_or(u32::MAX - 1);
+                if p.no_qself() && p.segs.len() == 1 && f.ast.seg_args(f.ast.segs(p.segs)[0]).is_none() {
+                    let name = prog.syms.get(f.seg_text(f.ast.segs(p.segs)[0])).unwrap_or(u32::MAX - 1);
                     if let Some(i) = env.names.iter().rposition(|n| *n == name) {
                         for b in f.ast.list(*bounds) {
                             if let ast::Bound::Trait { path, maybe, .. } = b {
@@ -4034,7 +4038,7 @@ pub fn path_str(prog: &Program, file: u32, p: &ast::Path) -> String {
         if i > 0 {
             s.push_str("::");
         }
-        s.push_str(f.text(seg.name));
+        s.push_str(f.seg_text(*seg));
     }
     s
 }
@@ -4146,9 +4150,9 @@ impl Tcx {
     fn check_assoc_ty_args(&self, cx: &EvalCx<'_>, prog: &Program, file: u32, item: DefId, p: &ast::Path, infer_args: bool) -> bool {
         let ast = &prog.files[file as usize].ast;
         let Some(seg) = ast.segs(p.segs).last() else { return true };
-        let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, item, ast.gargs(seg.args()), ast, self.own_generic_counts(prog, item, None), arg_count::ArgPosition::AssocType, infer_args, false) };
-        for e in &errs { self.err(cx, prog, file, seg.name.lo, e.clone()); }
-        errs.is_empty() && !self.prohibit_constraints(cx, prog, file, seg.args())
+        let errs = if !self.validates(prog, file) { Vec::new() } else { self.check_generic_arg_count(prog, item, ast.gargs(ast.seg_args(*seg)), ast, self.own_generic_counts(prog, item, None), arg_count::ArgPosition::AssocType, infer_args, false) };
+        for e in &errs { self.err(cx, prog, file, ast.seg_name(*seg).lo, e.clone()); }
+        errs.is_empty() && !self.prohibit_constraints(cx, prog, file, ast.seg_args(*seg))
     }
 
     fn lower_generic_args_of_assoc_item(&self, cx: &EvalCx<'_>, prog: &Program, file: u32, module: u32, env: &GenEnv, path: &ast::Path, parent: TyId, source_ty: Option<ast::TyId>) -> TyId {
@@ -4225,10 +4229,10 @@ impl Tcx {
                     let ast::Bound::Trait { path, .. } = b else { continue };
                     let Some(last) = ast.segs(path.segs).last() else { continue };
                     // `trait Sub: Fn(A) -> R` binds `FnOnce::Output`
-                    if let Some(GenericArgsKind::Paren(..)) = ast.gargs_kind(last.args()) {
+                    if let Some(GenericArgsKind::Paren(..)) = ast.gargs_kind(ast.seg_args(*last)) {
                         if let Some(sym) = prog.syms.get("Output") { bound_names.push(sym); }
                     }
-                    if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(last.args()) {
+                    if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*last)) {
                         for g in ast.list(v) {
                             if let GenericArgKind::Binding(row) = g.kind() {
                                 let crate::ast::GenericBindingRow { name: n, ty: bt, .. } = *ast.row(row);
@@ -4308,7 +4312,7 @@ impl Tcx {
         sub.extend(targs.iter().copied());
         let mut out = Vec::new();
         for path in paths {
-            if let Some(GenericArgsKind::Paren(row)) = ast.segs(path.segs).last().and_then(|l| ast.gargs_kind(l.args())) {
+            if let Some(GenericArgsKind::Paren(row)) = ast.segs(path.segs).last().and_then(|l| ast.gargs_kind(ast.seg_args(*l))) {
                 let ret = ast.row(row).ret;
                 if let Some(d) = self.resolve_type_path_def(prog, pd.file, pd.scope, &path) {
                     if let Some(output) = self.callable_output(d) {
@@ -4322,7 +4326,7 @@ impl Tcx {
                 }
                 continue;
             }
-            let binds: Vec<(ast::Ident, AstTy)> = match ast.segs(path.segs).last().and_then(|l| ast.gargs_kind(l.args())) {
+            let binds: Vec<(ast::Ident, AstTy)> = match ast.segs(path.segs).last().and_then(|l| ast.gargs_kind(ast.seg_args(*l))) {
                 Some(GenericArgsKind::Angle(v)) => ast.list(v).iter().filter_map(|g| match g.kind() {
                     GenericArgKind::Binding(row) => {
                         let crate::ast::GenericBindingRow { name: n, ty: t, .. } = *ast.row(row);
@@ -4485,7 +4489,7 @@ impl Tcx {
             let explicit = self.lower_generic_args(cx, prog, d.file, module, &env, &path);
             let explicit: Vec<TyId> = explicit.iter().map(|x| self.tys.subst(*x, args)).collect();
             let ba = self.fill_trait_defaults(cx, prog, bd, proj, explicit, RegionArgsId::EMPTY);
-            if let Some(GenericArgsKind::Angle(v)) = ast.segs(path.segs).last().and_then(|l| ast.gargs_kind(l.args())) {
+            if let Some(GenericArgsKind::Angle(v)) = ast.segs(path.segs).last().and_then(|l| ast.gargs_kind(ast.seg_args(*l))) {
                 for g in ast.list(v) {
                     if let GenericArgKind::Binding(row) = g.kind() {
                         let crate::ast::GenericBindingRow { name: n, ty, .. } = *ast.row(row);
@@ -4684,7 +4688,7 @@ pub(crate) fn fn_impl_trait_params(ast: &ast::Ast, sig: &ast::FnSig) -> Vec<ast:
 /// The `impl Trait`s in a path's generic arguments and associated-type bindings.
 fn collect_path_impl_traits(ast: &ast::Ast, p: &ast::Path, out: &mut Vec<ast::TyId>) {
     for seg in ast.segs(p.segs) {
-        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(seg.args()) {
+        if let Some(GenericArgsKind::Angle(v)) = ast.gargs_kind(ast.seg_args(*seg)) {
             for g in ast.list(v) {
                 if let Some(x) = g.type_or_binding(ast) {
                     collect_argument_impl_traits(ast, x, out);
@@ -4729,7 +4733,7 @@ fn ty_mentions_self(ast: &ast::Ast, t: ast::TyId) -> bool {
     match ast.ty(t) {
         ast::Ty::Path(p) => {
             if let Some(q) = ast.qself(p) { if ty_mentions_self(ast, q.ty) { return true; } }
-            ast.segs(p.segs).first().is_some_and(|s| s.kind() == SegKind::SelfType)
+            ast.segs(p.segs).first().is_some_and(|s| ast.seg_kind(*s) == SegKind::SelfType)
         }
         ast::Ty::Ref(_, _, i) | ast::Ty::Ptr(_, i) | ast::Ty::Slice(i) | ast::Ty::Array(i, _) | ast::Ty::Paren(i) => ty_mentions_self(ast, *i),
         ast::Ty::Tuple(l) => ast.list(*l).iter().any(|&i| ty_mentions_self(ast, i)),

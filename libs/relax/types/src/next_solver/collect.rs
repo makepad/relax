@@ -152,7 +152,7 @@ impl Tcx {
                 let mut subject = ty;
                 while let ast::Ty::Paren(inner) = ast.ty(subject) { subject = *inner; }
                 let ast::Ty::Path(path) = ast.ty(subject) else { continue; };
-                if path.has_qself() || path.segs.len() != 1 || ast.segs(path.segs)[0].kind() != ast::SegKind::SelfType { continue; }
+                if path.has_qself() || path.segs.len() != 1 || ast.seg_kind(ast.segs(path.segs)[0]) != ast::SegKind::SelfType { continue; }
                 let mut binder = env.clone();
                 binder.regions = env.regions.with_binder(Some(BinderId::Where(generics.where_.lo + where_index as u32)));
                 self.lower_bounds(&cx, def_id, &binder, self_ty, bounds, false, filter, &mut out);
@@ -221,8 +221,8 @@ impl Tcx {
             let ast::Ty::Path(path) = ast.ty(subject) else { continue; };
             if path.has_qself() || path.global() || path.segs.len() != 1 { continue; }
             let segment = ast.segs(path.segs)[0];
-            if !segment.args().is_none() { continue; }
-            let name = prog.syms.get(prog.files[def.file as usize].text(segment.name));
+            if !ast.seg_args(segment).is_none() { continue; }
+            let name = prog.syms.get(prog.files[def.file as usize].seg_text(segment));
             if name != env.names.get(param as usize).copied() { continue; }
             let mut binder = env.clone();
             binder.regions = env.regions.with_binder(Some(BinderId::Where(generics.where_.lo + index as u32)));
@@ -385,7 +385,7 @@ impl Tcx {
                         self.err(cx, prog, def.file, path.lo, format!("{}bound modifier `?` can only be applied to `Sized`", relax_front::diagnostics::UNCODED_PREFIX));
                     }
                     let ast = &prog.files[def.file as usize].ast;
-                    if let Some(GenericArgsKind::Angle(v)) = ast.segs(path.segs).last().and_then(|s| ast.gargs_kind(s.args())) {
+                    if let Some(GenericArgsKind::Angle(v)) = ast.segs(path.segs).last().and_then(|s| ast.gargs_kind(ast.seg_args(*s))) {
                         for a in ast.list(v) {
                             if let Some(n) = a.assoc_name(ast) {
                                 let sym = prog.syms.get(prog.files[def.file as usize].text(n)).unwrap_or(u32::MAX);
@@ -413,7 +413,7 @@ impl Tcx {
         env.regions = env.regions.with_binder(Some(BinderId::Trait(path.segs.lo)));
         let ast = &prog.files[def.file as usize].ast;
         let mut callable_output = None;
-        let written = if let Some(GenericArgsKind::Paren(row)) = ast.segs(path.segs).last().and_then(|s| ast.gargs_kind(s.args())) {
+        let written = if let Some(GenericArgsKind::Paren(row)) = ast.segs(path.segs).last().and_then(|s| ast.gargs_kind(ast.seg_args(*s))) {
             let crate::ast::ParenArgsRow { inputs: ps, ret: output } = *ast.row(row);
             let (ps, output) = self.lower_fn_trait_bound_args(cx, prog, def.file, def.scope, &mut env, ps, output.get());
             callable_output = Some(output);
@@ -430,7 +430,7 @@ impl Tcx {
         // hir_ty_lowering/mod.rs:1104: this filter only needs trait clauses.
         if matches!(filter, PredicateFilter::SelfTraitThatDefines(_)) { return; }
         let ast = &prog.files[def.file as usize].ast;
-        let Some(written) = ast.segs(path.segs).last().and_then(|s| ast.gargs(s.args())) else { return; };
+        let Some(written) = ast.segs(path.segs).last().and_then(|s| ast.gargs(ast.seg_args(*s))) else { return; };
         match written.kind() {
             GenericArgsKind::Paren(..) => {
                 if let Some(ad) = self.callable_output(td) {
@@ -526,8 +526,8 @@ fn param_where_bounds(prog: &Program, file: u32, generics: &ast::Generics, name:
         let ast::Ty::Path(path) = ast.ty(subject) else { continue; };
         if path.has_qself() || path.global() || path.segs.len() != 1 { continue; }
         let segment = ast.segs(path.segs)[0];
-        if !segment.args().is_none() || segment.kind() == ast::SegKind::SelfType { continue; }
-        if prog.syms.get(prog.files[file as usize].text(segment.name)) == name { out.push(bounds); }
+        if !ast.seg_args(segment).is_none() || ast.seg_kind(segment) == ast::SegKind::SelfType { continue; }
+        if prog.syms.get(prog.files[file as usize].seg_text(segment)) == name { out.push(bounds); }
     }
     out
 }

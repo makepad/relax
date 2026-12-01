@@ -223,7 +223,7 @@ impl<'a> Cx<'a> {
                 self.warn(pos, "call");
             }
             ExprKind::MethodCall(_, row) => {
-                let pos = self.ast.row(row).name.lo;
+                let pos = self.ast.seg_name(self.ast.row(row).seg).lo;
                 self.warn(pos, "call");
             }
             _ => self.warn(ex.lo, "expression"),

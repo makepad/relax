@@ -444,7 +444,7 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
     fn walk_macro(&mut self, e: ExprId, m: MacCall) {
         if m.args == NO_MAC_ARGS { return; }
         let pf = &self.cx.prog.files[self.body.file as usize];
-        let name = self.ast().segs(m.path.segs).last().map(|s| pf.text(s.name)).unwrap_or("");
+        let name = self.ast().segs(m.path.segs).last().map(|s| pf.seg_text(*s)).unwrap_or("");
         let ma = *self.ast().mac_arg(m.args);
         let xs = self.ast().list(ma.exprs).to_vec();
         match name {

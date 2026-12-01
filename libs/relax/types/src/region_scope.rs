@@ -522,7 +522,7 @@ impl Resolve<'_> {
     fn mac(&mut self, e: ExprId, m: MacCall) {
         let ast = &self.file.ast;
         if m.args == NO_MAC_ARGS { return; }
-        let name = ast.segs(m.path.segs).last().map(|s| self.file.text(s.name)).unwrap_or("");
+        let name = ast.segs(m.path.segs).last().map(|s| self.file.seg_text(*s)).unwrap_or("");
         let args = ast.mac_arg(m.args);
         let xs = ast.list(args.exprs);
         if matches!(name, "debug_assert" | "debug_assert_eq" | "debug_assert_ne") {

@@ -533,7 +533,7 @@ fn path_label(file: &crate::parser::ParsedFile, p: &crate::ast::Path) -> String 
         if k > 0 || p.segs.global() {
             s.push_str("::");
         }
-        s.push_str(file.text(seg.name));
+        s.push_str(file.seg_text(*seg));
     }
     s
 }

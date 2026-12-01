@@ -377,7 +377,7 @@ impl<'a> L2<'a> {
         if !self.owns_allocation(ty) { return; }
         let Some(m) = self.body.methods.get(&e.0) else { return };
         if !has_def_attr(self.prog, m.def, "rustc_as_ptr") { return; }
-        let name = self.ast.row(row).name;
+        let name = self.ast.seg_name(self.ast.row(row).seg);
         let tys = crate::typeck::ty_to_string(false, self.prog, self.tcx, ty);
         self.emit(&DANGLING_POINTERS_FROM_TEMPORARIES, name.lo, &format!("this creates a dangling pointer because temporary `{}` is dropped at end of statement", tys));
     }
@@ -603,7 +603,7 @@ impl<'a> L2<'a> {
         let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
         let ed = self.edition();
         if ed >= 2024 { return; }
-        let name = self.prog.files[self.body.file as usize].text(self.ast.row(row).name);
+        let name = self.prog.files[self.body.file as usize].seg_text(self.ast.row(row).seg);
         if !matches!(name, "try_into" | "poll" | "into_future" | "into_iter") { return; }
         let Some(self_ty) = self.expr_ty(recv) else { return };
         let (lint, edition) = match name {
@@ -647,7 +647,7 @@ impl<'a> L2<'a> {
         }
         let pos = self.ast.expr(recv).lo;
         // an inherent pick lints at the receiver, a trait pick at the whole call (whose span is not the macro-expanded receiver's)
-        let check = if inherent_like { pos } else { self.ast.row(row).name.lo };
+        let check = if inherent_like { pos } else { self.ast.seg_name(self.ast.row(row).seg).lo };
         if lint::external(self.prog, self.body.file, check) { return; }
         lint::emit_in(self.prog, self.body.def, &self.stack, lint, self.body.file, pos, &format!("trait method `{}` will become ambiguous in Rust {}", name, edition));
     }
@@ -721,7 +721,7 @@ impl<'a> L2<'a> {
             (&BOXED_SLICE_INTO_ITER, "Box<[T]>", "2024", idx == 0)
         } else { return };
         let _ = ufcs;
-        let pos = self.ast.row(row).name.lo;
+        let pos = self.ast.seg_name(self.ast.row(row).seg).lo;
         self.emit(lint, pos, &format!("this method call resolves to `<&{target} as IntoIterator>::into_iter` (due to backwards compatibility), but will resolve to `<{target} as IntoIterator>::into_iter` in Rust {edition}"));
     }
 }
@@ -1212,18 +1212,18 @@ impl<'a> L2<'a> {
         let module = if self.module == u32::MAX { self.tcx.item_module(self.prog, self.body.def) } else { self.module };
         let Some(Res::Def(target)) = self.body.res.get(&e.0).copied() else { return };
         // segments after the first one with generic arguments are not considered
-        let end = segs.iter().position(|s| ast.gargs(s.args()).is_some()).map_or(segs.len(), |i| i + 1);
+        let end = segs.iter().position(|s| ast.gargs(ast.seg_args(*s)).is_some()).map_or(segs.len(), |i| i + 1);
         for i in (1..end).rev() {
             let last = i + 1 == segs.len();
             let seg = &segs[i];
-            if seg.kind() != SegKind::Ident { continue; }
+            if ast.seg_kind(*seg) != SegKind::Ident { continue; }
             let res = if last {
                 target
             } else {
-                let prefix: Vec<(SegKind, crate::program::Sym)> = segs[..=i].iter().map(|s| (s.kind(), self.prog.syms.intern_late(pf.text(s.name)))).collect();
+                let prefix: Vec<(SegKind, crate::program::Sym)> = segs[..=i].iter().map(|s| (ast.seg_kind(*s), self.prog.syms.intern_late(pf.seg_text(*s)))).collect();
                 match self.prog.resolve_mod_path(module, false, &prefix, false, false) { Some(d) => d, None => continue }
             };
-            let name = self.prog.syms.intern_late(pf.text(seg.name));
+            let name = self.prog.syms.intern_late(pf.seg_text(*seg));
             if self.prog.lookup_in_scope(module, name, !last) == Some(res) {
                 self.emit(&UNUSED_QUALIFICATIONS, p.lo, "unnecessary qualification");
                 return;
@@ -1493,7 +1493,7 @@ pub fn check_eq_impls(prog: &Program, tcx: &Tcx, own: &[bool]) {
 use crate::lint_late::Dp;
 
 fn use_leaves(ast: &Ast, prog: &Program, file: u32, t: &UseTree, prefix: &mut Vec<(crate::ast::SegKind, crate::program::Sym)>, out: &mut Vec<Vec<(crate::ast::SegKind, crate::program::Sym)>>) {
-    let sym = |seg: &PathSeg| prog.syms.get(prog.files[file as usize].text(seg.name)).map(|s| (seg.kind(), s));
+    let sym = |seg: &PathSeg| prog.syms.get(prog.files[file as usize].seg_text(*seg)).map(|s| (ast.seg_kind(*seg), s));
     match *t {
         UseTree::Name(seg, _) => {
             if let Some(s) = sym(&seg) { prefix.push(s); out.push(prefix.clone()); prefix.pop(); }
@@ -1512,7 +1512,7 @@ fn use_leaves(ast: &Ast, prog: &Program, file: u32, t: &UseTree, prefix: &mut Ve
 
 fn first_use_pos(ast: &Ast, t: &UseTree) -> Option<u32> {
     match *t {
-        UseTree::Name(seg, _) | UseTree::Path(seg, _) => Some(seg.name.lo),
+        UseTree::Name(seg, _) | UseTree::Path(seg, _) => Some(ast.seg_name(seg).lo),
         UseTree::Group(l) => ast.list(l).first().and_then(|c| first_use_pos(ast, c)),
         UseTree::Glob => None,
     }

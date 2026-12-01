@@ -337,7 +337,7 @@ impl<'a> Visitor<'a> for Late<'a> {
                     if let Some(Res::Def(c)) = self.body.pat_res.get(&p.0) {
                         if self.prog.def(*c).kind == DefKind::Const {
                             let seg = self.ast.segs(path.segs)[0];
-                            self.site().upper("constant in pattern", seg.name);
+                            self.site().upper("constant in pattern", self.ast.seg_name(seg));
                         }
                     }
                 }

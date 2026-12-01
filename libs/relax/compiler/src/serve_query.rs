@@ -246,7 +246,7 @@ pub fn position(s: &mut Session,path: &str,params: &Json,only: bool) -> Result<S
         for i in 0..body.expr_ty.len() {
             let id = body.expr_at(i); let e = pf.ast.expr(id);
             match e.kind {
-                ExprKind::MethodCall(_, row) if hit(p,body.file,pf.ast.row(row).name.lo,query_path,at) => {
+                ExprKind::MethodCall(_, row) if hit(p,body.file,pf.ast.seg_name(pf.ast.row(row).seg).lo,query_path,at) => {
                     if let Some(m) = body.methods.get(&id.0) { return Ok(answer(hover_args(s,m.def,s.unit.tcx.tys.list(m.args)),definition(p,m.def),only)); }
                 }
                 ExprKind::Field(recv,n) if hit(p,body.file,n.lo,query_path,at) => {
@@ -280,7 +280,7 @@ pub fn position(s: &mut Session,path: &str,params: &Json,only: bool) -> Result<S
                         }
                     }
                 }
-                ExprKind::Path(path) if pf.ast.segs(path.segs).last().is_some_and(|seg|hit(p,body.file,seg.name.lo,query_path,at)) => {
+                ExprKind::Path(path) if pf.ast.segs(path.segs).last().is_some_and(|seg|hit(p,body.file,pf.ast.seg_name(*seg).lo,query_path,at)) => {
                     if let Some(r) = body.res.get(&id.0) {
                         match r { crate::typeck::Res::Local(l) => return Ok(local(*l)), crate::typeck::Res::Def(d) => return Ok(answer(hover(s,*d),definition(p,*d),only)), _ => {} }
                     }

@@ -110,7 +110,7 @@ impl Parser<'_> {
             }
             if self.mac_ahead() {
                 let path = self.path(true)?;
-                let name = self.ast.segs(path.segs).last().map(|s| String::from_utf8_lossy(self.bytes(s.name.lo, s.name.hi)).into_owned()).unwrap_or_default();
+                let name = self.ast.segs(path.segs).last().map(|s| String::from_utf8_lossy(self.seg_bytes(*s)).into_owned()).unwrap_or_default();
                 let def = self.rules_macro(&path);
                 self.expect(T::Not)?;
                 let (_, range) = self.delim_tt()?;
@@ -266,7 +266,7 @@ impl Parser<'_> {
                 continue;
             }
             let path = self.path(true)?;
-            let name = self.ast.segs(path.segs).last().map(|s| String::from_utf8_lossy(self.bytes(s.name.lo, s.name.hi)).into_owned()).unwrap_or_default();
+            let name = self.ast.segs(path.segs).last().map(|s| String::from_utf8_lossy(self.seg_bytes(*s)).into_owned()).unwrap_or_default();
             let def = self.rules_macro(&path);
             self.expect(T::Not)?;
             let (_, range) = self.delim_tt()?;

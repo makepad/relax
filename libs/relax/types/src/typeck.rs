@@ -2630,7 +2630,7 @@ impl<'a> Fcx<'a> {
                     || self.env.owner.and_then(|o| outer_impl(prog, o)).is_some();
             }
             if k == SegKind::SelfValue || k == SegKind::Ident {
-                let lo = self.ast().segs(path.segs)[0].name.lo;
+                let lo = self.ast().seg_name(self.ast().segs(path.segs)[0]).lo;
                 if self.lookup_local(s, lo).is_some() {
                     return false;
                 }
@@ -2784,14 +2784,14 @@ impl<'a> Fcx<'a> {
         let segs = ast.segs(path.segs);
         if segs.len() == 1 {
             if let Some(tp) = q.trait_path.get() {
-                return format!("{}::{}", crate::tcx::path_str(self.prog, self.file, &tp), self.text(segs[0].name));
+                return format!("{}::{}", crate::tcx::path_str(self.prog, self.file, &tp), self.text(ast.seg_name(segs[0])));
             }
             if let crate::ast::Ty::Path(qp) = ast.ty(q.ty) {
-                if qp.no_qself() && ast.segs(qp.segs).iter().all(|s| s.args().is_none()) {
-                    return format!("{}::{}", crate::tcx::path_str(self.prog, self.file, qp), self.text(segs[0].name));
+                if qp.no_qself() && ast.segs(qp.segs).iter().all(|s| ast.seg_args(*s).is_none()) {
+                    return format!("{}::{}", crate::tcx::path_str(self.prog, self.file, qp), self.text(ast.seg_name(segs[0])));
                 }
             }
-            return format!("<{}>::{}", self.ast_ty_str(q.ty), self.text(segs[0].name));
+            return format!("<{}>::{}", self.ast_ty_str(q.ty), self.text(ast.seg_name(segs[0])));
         }
         let qself_s = self.ast_ty_str(q.ty);
         let mut prefix = match q.trait_path.get() {
@@ -2800,9 +2800,9 @@ impl<'a> Fcx<'a> {
         };
         for seg in &segs[..segs.len() - 1] {
             prefix.push_str("::");
-            prefix.push_str(self.text(seg.name));
+            prefix.push_str(self.text(ast.seg_name(*seg)));
         }
-        format!("<{prefix}>::{}", self.text(segs[segs.len() - 1].name))
+        format!("<{prefix}>::{}", self.text(ast.seg_name(segs[segs.len() - 1])))
     }
 
     fn ast_ty_str(&self, ty: crate::ast::TyId) -> String {
@@ -2831,7 +2831,7 @@ impl<'a> Fcx<'a> {
         }
         let expected = if tuple { "tuple struct or tuple variant" } else { "unit struct, unit variant or constant" };
         let segs = self.ast().segs(path.segs);
-        let (at, message) = if path.no_qself() && segs.len() == 1 && segs[0].kind() == SegKind::SelfType {
+        let (at, message) = if path.no_qself() && segs.len() == 1 && self.ast().seg_kind(segs[0]) == SegKind::SelfType {
             if tuple {
                 if kind == DefKind::Struct && shape == Some(0) {
                     (path.lo, "E0164: expected tuple struct or tuple variant, found unit struct `Self`".to_string())
@@ -3471,7 +3471,7 @@ impl<'a> Fcx<'a> {
         let resolved = self.tcx.resolve_type_path_def(self.prog, self.file, self.module, path);
         let alias = resolved.is_some_and(|d| self.prog.def(d).kind == DefKind::TypeAlias);
         if !alias {
-            if n < 2 || (s0.kind() != SegKind::SelfType && !self.env.names.contains(&self.sym(s0.name))) {
+            if n < 2 || (self.ast().seg_kind(s0) != SegKind::SelfType && !self.env.names.contains(&self.sym(self.ast().seg_name(s0)))) {
                 return None;
             }
             if resolved.is_some_and(|d| matches!(self.prog.def(d).kind, DefKind::Struct | DefKind::Union | DefKind::Variant)) {
@@ -3500,7 +3500,7 @@ impl<'a> Fcx<'a> {
     /// The lifetime arguments written on segment `i` of `path`.
     fn seg_lifetimes(&mut self, path: &Path, i: usize) -> Vec<crate::types::RegionId> {
         let mut out = Vec::new();
-        let Some(GenericArgsKind::Angle(v)) = self.ast().segs(path.segs).get(i).and_then(|s| self.ast().gargs_kind(s.args())) else { return out };
+        let Some(GenericArgsKind::Angle(v)) = self.ast().segs(path.segs).get(i).and_then(|s| self.ast().gargs_kind(self.ast().seg_args(*s))) else { return out };
         for a in self.ast().list(v) {
             if let GenericArgKind::Lifetime(lt) = a.kind() {
                 out.push(self.env.regions.resolve(Some(&self.infcx), &self.tcx.tys, self.prog, self.file, Some(lt)));
@@ -3566,7 +3566,7 @@ impl<'a> Fcx<'a> {
             return t;
         }
         // `Self { .. }` is the impl's self type itself (not a fresh instance of the same ADT)
-        if path.segs.len() == 1 && !path.has_qself() && self.ast().segs(path.segs)[0].kind() == SegKind::SelfType {
+        if path.segs.len() == 1 && !path.has_qself() && self.ast().seg_kind(self.ast().segs(path.segs)[0]) == SegKind::SelfType {
             if let Some(st) = self.env.self_ty {
                 let st = self.shallow(st);
                 if matches!(self.tcx.tys.kind(st), TyKind::Adt(d, _, _) if matches!(self.prog.def(*d).kind, DefKind::Struct | DefKind::Union)) { return st; }
@@ -4201,7 +4201,7 @@ impl<'a> Fcx<'a> {
         let expected = if !is_callee { "value" }
             else if path.global() && segs.len() == 1 { "external crate" }
             else {
-                let name = self.text(self.ast().segs(path.segs).last().unwrap().name);
+                let name = self.text(self.ast().seg_name(*self.ast().segs(path.segs).last().unwrap()));
                 if name.strip_prefix("r#").unwrap_or(name).chars().next().is_some_and(|c| c.is_uppercase()) {
                     "function, tuple struct or tuple variant"
                 } else { "function" }
@@ -4283,10 +4283,10 @@ impl<'a> Fcx<'a> {
                 None if assoc_ty => {
                     let last = self.ast().segs(path.segs).last().unwrap();
                     self.err(
-                        last.name.lo,
+                        self.ast().seg_name(*last).lo,
                         format!(
                             "E0575: cannot find method or associated constant `{}` in trait `{}`",
-                            self.text(last.name),
+                            self.text(self.ast().seg_name(*last)),
                             prog.name(td),
                         ),
                     );
@@ -4300,7 +4300,7 @@ impl<'a> Fcx<'a> {
             let env = self.env.clone();
             let explicit = self.tcx.lower_generic_args(&self.cx.with_infcx(&self.infcx), prog, self.file, self.module, &env, tp);
             // `<T as Trait<_>>`: an inferred trait argument is an inference variable
-            let written: Vec<crate::ast::TyId> = match self.ast().segs(tp.segs).last().and_then(|s| self.ast().gargs_kind(s.args())) {
+            let written: Vec<crate::ast::TyId> = match self.ast().segs(tp.segs).last().and_then(|s| self.ast().gargs_kind(self.ast().seg_args(*s))) {
                 Some(GenericArgsKind::Angle(v)) => self.ast().list(v).iter().filter_map(|g| match g.kind() {
                     GenericArgKind::Type(t) => Some(t),
                     _ => None,
@@ -4336,11 +4336,11 @@ impl<'a> Fcx<'a> {
             let (k, s) = segs[0];
             if k == SegKind::SelfValue || k == SegKind::Ident {
                 if !is_pat {
-                    if let Some(li) = self.lookup_local(s, self.ast().segs(path.segs)[0].name.lo) {
+                    if let Some(li) = self.lookup_local(s, self.ast().seg_name(self.ast().segs(path.segs)[0]).lo) {
                         // prohibit_generic_args: a local variable takes no arguments (E0109)
                         let seg = &self.ast().segs(path.segs)[0];
                         let cx = self.cx.with_infcx(&self.infcx);
-                        if self.tcx.prohibit_args_on(&cx, prog, self.file, seg, "local variable", self.text(seg.name)) { return (Res::Err, error, Resolved); }
+                        if self.tcx.prohibit_args_on(&cx, prog, self.file, seg, "local variable", self.text(self.ast().seg_name(*seg))) { return (Res::Err, error, Resolved); }
                         if self.inline_const_floor.last().is_some_and(|&f| li < f) && self.tcx.validates(prog, self.file) {
                             self.err(path.lo, "E0435: attempt to use a non-constant value in a constant".to_string());
                             return (Res::Err, error, Resolved);
@@ -4569,7 +4569,7 @@ impl<'a> Fcx<'a> {
             None => {
                 // report_path_resolution_error, rustc_resolve/src/diagnostics/impls.rs:3027-3400:
                 // identify the failed segment and its preceding scope, not the entire prefix.
-                let help = if n == 2 && !path.global() { import_help(prog, self.module, self.sym(self.ast().segs(path.segs)[0].name), true) } else { String::new() };
+                let help = if n == 2 && !path.global() { import_help(prog, self.module, self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0])), true) } else { String::new() };
                 let mut failed = n - 1;
                 let mut parent = None;
                 for k in 0..n - 1 {
@@ -4579,9 +4579,9 @@ impl<'a> Fcx<'a> {
                     }
                 }
                 let written = self.ast().segs(path.segs);
-                let names: Vec<_> = written.iter().map(|s| self.text(s.name)).collect();
+                let names: Vec<_> = written.iter().map(|s| self.text(self.ast().seg_name(*s))).collect();
                 let message = prog.path_resolution_message(self.module, path.global(), &names, failed, parent);
-                self.err(written[failed].name.lo, format!("E0433: {message}{help}"));
+                self.err(self.ast().seg_name(written[failed]).lo, format!("E0433: {message}{help}"));
                 return (Res::Err, error, Resolved);
             }
         };
@@ -4614,10 +4614,10 @@ impl<'a> Fcx<'a> {
         // rustc_hir_analysis hir_ty_lowering lower_assoc_path / probe_single_bound_for_assoc_item
         let prefix_is_param = n == 2
             && path.no_qself()
-            && match self.ast().segs(path.segs)[0].kind() {
+            && match self.ast().seg_kind(self.ast().segs(path.segs)[0]) {
                 SegKind::SelfType => self.env.trait_def.is_some() || matches!(self.tcx.tys.kind(self_ty), TyKind::Param(_)),
                 _ => {
-                    let s0 = self.sym(self.ast().segs(path.segs)[0].name);
+                    let s0 = self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0]));
                     self.env.names.iter().take(self.b.args.len()).any(|nm| *nm == s0)
                 }
             };
@@ -5295,8 +5295,8 @@ impl<'a> Fcx<'a> {
 
     fn seg_args(&mut self, path: &Path, i: usize, def: DefId, offset: usize) -> Option<Vec<TyId>> {
         let seg = self.ast().segs(path.segs).get(i)?;
-        let a = self.ast().gargs(seg.args())?;
-        let (args_id, lo) = (seg.args(), seg.name.lo);
+        let a = self.ast().gargs(self.ast().seg_args(*seg))?;
+        let (args_id, lo) = (self.ast().seg_args(*seg), self.ast().seg_name(*seg).lo);
         if !self.check_seg_arg_count(args_id, def, lo, false) { return None; }
         let mut out = Vec::new();
         if let GenericArgsKind::Angle(v) = a.kind() {
@@ -5397,13 +5397,13 @@ impl<'a> Fcx<'a> {
     /// Type named by the first `n` segments of a path (for `Type::item`).
     fn type_of_prefix(&mut self, path: &Path, n: usize) -> Option<TyId> {
         let prog = self.prog;
-        if n == 1 && self.ast().segs(path.segs)[0].kind() == SegKind::SelfType {
+        if n == 1 && self.ast().seg_kind(self.ast().segs(path.segs)[0]) == SegKind::SelfType {
             let st = self.env.self_ty?;
             return Some(st);
         }
         // generic param `T::item`
         if n == 1 && !path.global() {
-            let s = self.sym(self.ast().segs(path.segs)[0].name);
+            let s = self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0]));
             for (i, nm) in self.env.names.iter().enumerate() {
                 if *nm == s && i < self.b.args.len() && !self.env.consts.iter().any(|c| c.0 as usize == i) {
                     return Some(self.b.args[i]);
@@ -5413,7 +5413,7 @@ impl<'a> Fcx<'a> {
         let sub = Path { segs: path.segs.prefix(n).without_qself(), lo: path.lo };
         // `Self::Bits::EMPTY` / `T::Assoc::f`: the prefix is an associated-type projection,
         // lowered as a type path and normalized for this instance
-        if n >= 2 && (self.ast().segs(path.segs)[0].kind() == SegKind::SelfType || self.env.names.contains(&self.sym(self.ast().segs(path.segs)[0].name))) {
+        if n >= 2 && (self.ast().seg_kind(self.ast().segs(path.segs)[0]) == SegKind::SelfType || self.env.names.contains(&self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0])))) {
             let env = self.env.clone();
             // (an expression path may elide a generic associated type's lifetimes: rustc
             // reports E0107 only in types)
@@ -5434,7 +5434,7 @@ impl<'a> Fcx<'a> {
         // a primitive type's name that resolves to a module (or nothing): the primitive type
         // (rustc_resolve late.rs resolve_qpath fallback)
         if n == 1 && !path.global() && d.map_or(true, |d| prog.def(d).kind == DefKind::Mod) {
-            let s = self.sym(self.ast().segs(path.segs)[0].name);
+            let s = self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0]));
             if let Some((_, p)) = crate::program::PRIMS.iter().find(|(nm, _)| prog.syms.get(nm) == Some(s)) {
                 return Some(self.tcx.tys.prim(*p));
             }
@@ -5442,7 +5442,7 @@ impl<'a> Fcx<'a> {
         // relaxed imports: `HashMap::new()` with `HashMap` unique in the program
         let d = match d {
             Some(d) => d,
-            None if n == 1 && !path.global() => prog.relaxed_import(self.module, self.sym(self.ast().segs(path.segs)[0].name), true, self.file, path.lo)?,
+            None if n == 1 && !path.global() => prog.relaxed_import(self.module, self.sym(self.ast().seg_name(self.ast().segs(path.segs)[0])), true, self.file, path.lo)?,
             None => return None,
         };
         let args = self.seg_args(path, n - 1, d, 0);
@@ -6792,9 +6792,10 @@ impl<'a> Fcx<'a> {
             }
             ExprKind::Call(f, args) => self.check_call(e, *f, self.ast().list(*args), expected, lo),
             ExprKind::MethodCall(recv, row) => {
-                let crate::ast::MethodCallRow { name, turbofish, args } = self.ast().row(*row);
+                let ast = self.ast();
+                let crate::ast::MethodCallRow { seg, args } = *ast.row(*row);
                 self.method_expected = expected;
-                self.check_method(e, *recv, *name, *turbofish, self.ast().list(*args), lo)
+                self.check_method(e, *recv, ast.seg_name(seg), ast.seg_args(seg), ast.list(args), lo)
             }
             ExprKind::Struct(row) => {
                 let row = self.ast().row(*row);
@@ -8993,15 +8994,15 @@ impl<'a> Fcx<'a> {
             self.err(lo, format!("macro `{}!` is not supported", name));
             return;
         }
-        let names: Vec<_> = written.iter().map(|s| self.text(s.name)).collect();
+        let names: Vec<_> = written.iter().map(|s| self.text(self.ast().seg_name(*s))).collect();
         let message = prog.path_resolution_message(self.module, path.global(), &names, failed, parent);
-        self.err(written[failed].name.lo, format!("E0433: {message}"));
+        self.err(self.ast().seg_name(written[failed]).lo, format!("E0433: {message}"));
     }
 
     fn check_mac(&mut self, e: ExprId, m: &MacCall, expected: Option<TyId>, lo: u32) -> TyId {
         let ast = self.ast();
         let name = match ast.segs(m.path.segs).last() {
-            Some(s) => self.text(s.name),
+            Some(s) => self.text(self.ast().seg_name(*s)),
             None => "",
         };
         let unit = self.tcx.tys.unit;

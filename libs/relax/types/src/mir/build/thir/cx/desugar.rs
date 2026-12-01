@@ -578,7 +578,7 @@ impl Cx<'_> {
     pub(super) fn mac_expr(&mut self, e: ast::ExprId, m: ast::MacCall, expr_ty: TyId) -> BuildResult<Expr> {
         let (ast, file) = (self.ast(), self.file());
         let span = self.espan(e);
-        let name = ast.segs(m.path.segs).last().map(|s| file.text(s.name)).unwrap_or("");
+        let name = ast.segs(m.path.segs).last().map(|s| file.seg_text(*s)).unwrap_or("");
         if name == "cfg" {
             // rustc_builtin_macros cfg.rs expand_cfg: the literal the crate's cfg gives. Const
             // evaluation runs this body (array lengths, `const _: () = assert!(cfg!(..))`); MIR

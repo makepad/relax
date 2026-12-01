@@ -1181,7 +1181,7 @@ pub(crate) fn option_entry_rows(prog: &Program, tcx: &Tcx, krate: u32, covered: 
                     };
                     if let Some(p) = path {
                         if let Some(seg) = ast.segs(p.segs).last() {
-                            if let Some(crate::ast::GenericArgsKind::Angle(args)) = ast.gargs_kind(seg.args()) {
+                            if let Some(crate::ast::GenericArgsKind::Angle(args)) = ast.gargs_kind(ast.seg_args(*seg)) {
                                 for a in ast.list(args) {
                                     match a.kind() {
                                         crate::ast::GenericArgKind::Type(t) => spellings.push(Some(t)),
@@ -1251,9 +1251,9 @@ fn option_entry_path(path: &str) -> String {
 
 /// The actual payload text of a resolved Option path. Aliases fall back to Relax's name.
 fn option_payload_spelling(file: &crate::parser::ParsedFile, path: &crate::ast::Path) -> Option<String> {
-    let seg = file.ast.segs(path.segs).last()?;
-    let (toks, base) = file.part_at(seg.name.lo).map_or((&file.toks, 0), |p| (&p.toks, p.tok_base));
-    let start = toks.iter().position(|t| t.lo == seg.name.lo)?;
+    let name = file.ast.seg_name(*file.ast.segs(path.segs).last()?);
+    let (toks, base) = file.part_at(name.lo).map_or((&file.toks, 0), |p| (&p.toks, p.tok_base));
+    let start = toks.iter().position(|t| t.lo == name.lo)?;
     let open = base + start as u32 + 1;
     if file.tok_text(open) != "<" { return None; }
     let lo = file.tok(open).hi;

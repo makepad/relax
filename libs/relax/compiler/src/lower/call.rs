@@ -972,7 +972,7 @@ impl<'a> Lcx<'a> {
     /// The position of a method call's name (`f` in `a.f(x)`).
     pub(super) fn method_name_pos(&self, e: ExprId) -> u32 {
         match &self.ast().expr(e).kind {
-            ExprKind::MethodCall(_, row) => self.ast().row(*row).name.lo,
+            ExprKind::MethodCall(_, row) => self.ast().seg_name(self.ast().row(*row).seg).lo,
             _ => self.pos,
         }
     }

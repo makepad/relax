@@ -274,7 +274,7 @@ impl<'p, 'a> Walker<'p, 'a> {
 
     fn mac(&mut self, m: &MacCall) {
         let last = match self.p.ast.segs(m.path.segs).last() {
-            Some(s) => self.text(s.name),
+            Some(s) => self.text(self.p.ast.seg_name(*s)),
             None => "",
         };
         if contains(BUILTIN_MACROS, last) {
@@ -339,7 +339,7 @@ impl<'p, 'a> Walker<'p, 'a> {
         }
         let pp = self.p;
         for s in pp.ast.segs(p.segs) {
-            if let Some(a) = pp.ast.gargs_kind(s.args()) {
+            if let Some(a) = pp.ast.gargs_kind(pp.ast.seg_args(*s)) {
                 match a {
                     GenericArgsKind::Angle(v) => {
                         for g in pp.ast.list(v) {
@@ -570,7 +570,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                         self.cen.c[C_BLANKET] += 1;
                     }
                     if let Some(last) = self.p.ast.segs(tp.segs).last() {
-                        let tn = self.text(last.name);
+                        let tn = self.text(self.p.ast.seg_name(*last));
                         if contains(OP_TRAITS, tn) {
                             if let Ty::Ref(..) = p.ast.ty(*self_ty) {
                                 self.cen.c[C_REF_OP_IMPL] += 1;
@@ -609,10 +609,13 @@ impl<'p, 'a> Walker<'p, 'a> {
             match self.p.ast.ty(t) {
                 Ty::Ref(_, _, inner) => t = *inner,
                 Ty::Path(path) => {
-                    if path.has_qself() || path.segs.len() != 1 || self.p.ast.segs(path.segs)[0].args().is_some() {
+                    let [seg] = self.p.ast.segs(path.segs) else { return false };
+                    let args = self.p.ast.seg_args(*seg);
+                    let name = self.p.ast.seg_name(*seg);
+                    if path.has_qself() || args.is_some() {
                         // Box<T>
-                        if path.segs.len() == 1 && self.text(self.p.ast.segs(path.segs)[0].name) == "Box" {
-                            if let Some(a) = self.p.ast.gargs_kind(self.p.ast.segs(path.segs)[0].args()) {
+                        if self.text(name) == "Box" {
+                            if let Some(a) = self.p.ast.gargs_kind(args) {
                                 if let GenericArgsKind::Angle(v) = a {
                                     if v.len() == 1 {
                                         if let GenericArgKind::Type(inner) = self.p.ast.list(v)[0].kind() {
@@ -625,7 +628,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                         }
                         return false;
                     }
-                    let n = self.text(self.p.ast.segs(path.segs)[0].name);
+                    let n = self.text(name);
                     for gp in self.p.ast.list(g.params) {
                         if let GenericParamKind::Type(..) = gp.kind {
                             if self.text(gp.name) == n {
@@ -751,8 +754,8 @@ impl<'p, 'a> Walker<'p, 'a> {
                 if let ExprKind::Path(path) = &p.ast.expr(*f).kind {
                     let n = path.segs.len();
                     if n >= 2 {
-                        let a = self.text(p.ast.segs(path.segs)[n - 2].name);
-                        let b = self.text(p.ast.segs(path.segs)[n - 1].name);
+                        let a = self.text(p.ast.seg_name(p.ast.segs(path.segs)[n - 2]));
+                        let b = self.text(p.ast.seg_name(p.ast.segs(path.segs)[n - 1]));
                         if (a == "Default" && b == "default") || (a == "From" && b == "from") {
                             self.cen.c[C_INFER] += 1;
                             if self.in_annotated_let {
@@ -767,8 +770,9 @@ impl<'p, 'a> Walker<'p, 'a> {
                 }
             }
             ExprKind::MethodCall(recv, row) => {
-                let MethodCallRow { name, turbofish, args } = p.ast.row(*row);
-                let n = self.text(*name);
+                let MethodCallRow { seg, args } = p.ast.row(*row);
+                let n = self.text(p.ast.seg_name(*seg));
+                let turbofish = p.ast.seg_args(*seg);
                 if turbofish.is_none() && contains(INFER_METHODS, n) && args.is_empty() {
                     self.cen.c[C_INFER] += 1;
                     if self.in_annotated_let {

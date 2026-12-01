@@ -6540,7 +6540,7 @@ fn report_origin(u: &jit::Unit, key: &FnKey) -> (&'static str, String, String) {
                         let pf = &u.prog.files[p.file as usize];
                         if let Some(path) = pf.ast.as_impl(&pf.ast.item(p.item).kind).and_then(|im| im.trait_.get()) {
                             if let Some(seg) = pf.ast.segs(path.segs).last() {
-                                tr.push_str(pf.text(seg.name));
+                                tr.push_str(pf.seg_text(*seg));
                             }
                         }
                     }

@@ -194,7 +194,7 @@ impl<'a> FileView<'a> {
         let ast = self.ast();
         self.exprs().any(|(_, e)| {
             range.0 <= e.lo && e.hi <= range.1
-                && matches!(e.kind, ExprKind::Path(p) if { let s = ast.segs(p.segs); s.len() == 1 && self.pf().text(s[0].name) == name })
+                && matches!(e.kind, ExprKind::Path(p) if { let s = ast.segs(p.segs); s.len() == 1 && self.pf().seg_text(s[0]) == name })
         })
     }
 }
@@ -409,7 +409,7 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
     let args = ast.list(row.args);
     if args.len() != 1 || !v.simple_place(recv) || !v.simple_key(args[0]) { return Err("the map or the key is not a plain place"); }
     let method = if lookup.mutable { "get_mut" } else { "get" };
-    if v.pf().text(row.name) != method { return Err("the lookup is written through another method"); }
+    if v.pf().seg_text(row.seg) != method { return Err("the lookup is written through another method"); }
     let (r, k) = (v.text(ast.expr(recv).lo, ast.expr(recv).hi), v.text(ast.expr(args[0]).lo, ast.expr(args[0]).hi));
     let contains = format!("{r}.contains_key({k})");
     let again = |name: &str, mutbl: bool| format!("let {}{name} = {r}.{method}({k}).unwrap();", if mutbl { "mut " } else { "" });
@@ -418,7 +418,7 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
         let crate::ast::Pat::TupleStruct(r) = *ast.pat(pat) else { return None };
         let row = ast.row(r);
         let segs = ast.segs(row.path.segs);
-        if v.pf().text(segs.last()?.name) != "Some" { return None; }
+        if v.pf().seg_text(*segs.last()?) != "Some" { return None; }
         let [p] = ast.list(row.fields) else { return None };
         match *ast.pat(*p) {
             crate::ast::Pat::Ident { by_ref: false, mutbl, name, sub } if sub.is_none() => Some((v.pf().text(name).to_string(), mutbl)),
@@ -430,7 +430,7 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
     let is_none = |pat: crate::ast::PatId| match *ast.pat(pat) {
         crate::ast::Pat::Wild => true,
         crate::ast::Pat::Ident { by_ref: false, mutbl: false, name, sub } if sub.is_none() => v.pf().text(name) == "None",
-        crate::ast::Pat::Path(path) => ast.segs(path.segs).last().is_some_and(|s| v.pf().text(s.name) == "None"),
+        crate::ast::Pat::Path(path) => ast.segs(path.segs).last().is_some_and(|s| v.pf().seg_text(*s) == "None"),
         _ => false,
     };
     for (id, e) in v.exprs() {
@@ -521,7 +521,7 @@ impl FileView<'_> {
             (_, ExprKind::Paren(y)) => self.same_place(a, y),
             (ExprKind::Path(p), ExprKind::Path(q)) => {
                 let (sp, sq) = (ast.segs(p.segs), ast.segs(q.segs));
-                sp.len() == sq.len() && sp.iter().zip(sq).all(|(x, y)| self.pf().text(x.name) == self.pf().text(y.name))
+                sp.len() == sq.len() && sp.iter().zip(sq).all(|(x, y)| self.pf().seg_text(*x) == self.pf().seg_text(*y))
             }
             (ExprKind::Field(x, n), ExprKind::Field(y, m)) => self.pf().text(n) == self.pf().text(m) && self.same_place(x, y),
             (ExprKind::TupleField(x, i), ExprKind::TupleField(y, j)) => i == j && self.same_place(x, y),

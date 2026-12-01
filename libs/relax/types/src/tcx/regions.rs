@@ -88,11 +88,11 @@ impl Tcx {
         if let Some(qself) = ast.qself(path) {
             let trait_path = qself.trait_path.get()?;
             let td = self.resolve_type_path_def(prog, file, module, &trait_path)?;
-            let name = prog.syms.get(prog.files[file as usize].text(first.name))?;
+            let name = prog.syms.get(prog.files[file as usize].seg_text(*first))?;
             return self.trait_assoc(prog, td, name);
         }
-        if !path.global() && first.kind() == SegKind::Ident {
-            let name = prog.syms.get(prog.files[file as usize].text(first.name));
+        if !path.global() && ast.seg_kind(*first) == SegKind::Ident {
+            let name = prog.syms.get(prog.files[file as usize].seg_text(*first));
             if name.is_some_and(|name| self.lifetime_path_is_parameter(prog, owner, name)) { return None; }
         }
         self.resolve_type_path_def(prog, file, module, path)
@@ -151,7 +151,7 @@ impl Tcx {
         let ast = &prog.files[file as usize].ast;
         let mut out = Vec::new();
         if !env.regions.enabled { return out; }
-        if let Some(GenericArgsKind::Angle(v)) = ast.segs(p.segs).last().and_then(|s| ast.gargs_kind(s.args())) {
+        if let Some(GenericArgsKind::Angle(v)) = ast.segs(p.segs).last().and_then(|s| ast.gargs_kind(ast.seg_args(*s))) {
             for a in ast.list(v) {
                 if let GenericArgKind::Lifetime(lt) = a.kind() { out.push(env.regions.resolve(infcx, &self.tys, prog, file, Some(lt))); }
             }
@@ -216,7 +216,7 @@ impl Tcx {
             let mut all = f.ast.list(*supers).to_vec();
             for w in f.ast.list(generics.where_) {
                 if let ast::WherePred::Bound { hrtb, ty, bounds } = w {
-                    if hrtb.is_empty() && matches!(f.ast.ty(*ty), ast::Ty::Path(p) if p.no_qself() && p.segs.len() == 1 && f.ast.segs(p.segs)[0].kind() == SegKind::SelfType) {
+                    if hrtb.is_empty() && matches!(f.ast.ty(*ty), ast::Ty::Path(p) if p.no_qself() && p.segs.len() == 1 && f.ast.seg_kind(f.ast.segs(p.segs)[0]) == SegKind::SelfType) {
                         all.extend_from_slice(f.ast.list(*bounds));
                     }
                 }

@@ -52,7 +52,7 @@ fn returns_impl_trait(ast: &Ast, t: Option<crate::ast::TyId>) -> bool {
             Ty::Ref(_, _, x) | Ty::Ptr(_, x) | Ty::Slice(x) | Ty::Paren(x) => walk(ast, *x, depth + 1),
             Ty::Array(x, _) => walk(ast, *x, depth + 1),
             Ty::Tuple(v) => ast.list(*v).iter().any(|x| walk(ast, *x, depth + 1)),
-            Ty::Path(p) => ast.segs(p.segs).iter().any(|s| match ast.gargs_kind(s.args()) {
+            Ty::Path(p) => ast.segs(p.segs).iter().any(|s| match ast.gargs_kind(ast.seg_args(*s)) {
                 Some(crate::ast::GenericArgsKind::Angle(a)) => ast.list(a).iter().any(|g| matches!(g.kind(), crate::ast::GenericArgKind::Type(x) if walk(ast, x, depth + 1))),
                 _ => false,
             }),
