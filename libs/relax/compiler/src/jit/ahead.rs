@@ -87,6 +87,10 @@ pub(super) struct AheadO3 {
     /// application's other reachable fns (a loop or AHEAD_O3_BIG_INSTS), [2] its small ones
     pub(super) queues: [std::collections::VecDeque<u32>; 3],
     pub(super) seen: std::collections::HashSet<u32>,
+    /// slots offered only through cached optimised (O2/O3/stand-in) callers whose relocs reflect
+    /// inlined bodies: pre-link if cached on disk, skip fresh compilation unless a non-optimised
+    /// caller also reaches them (prevents multi-hop inlining cascade across warm launches)
+    pub(super) cached_only: std::collections::HashSet<u32>,
     /// slots currently popped and being built by run-ahead O3 threads
     pub(super) working: std::collections::HashSet<u32>,
     /// slots whose first code its threads are building
@@ -352,6 +356,40 @@ impl Unit {
         krate == crate::layout::root_crate() || crate::borrowck::event::app_crate(&self.prog, krate)
     }
 
+    /// Whether `calls(id)` comes from optimised (O2/O3/stand-in O3) code of a slot that was
+    /// linked from the disk cache / startup image rather than freshly compiled/edited O1/baseline
+    /// RIR. Optimised bodies have already inlined their direct callees and therefore expose deeper
+    /// cold slow-path callees (`core::`/dep fallbacks) that were not part of the uninlined call
+    /// graph; scanning them pre-links already-cached callees without triggering a multi-hop
+    /// recompilation cascade across warm launches (including when a prelinked slot is upgraded
+    /// to O2/O3 in the background during this run and gets `RIR_TIER_UP` in `f.rir_refs`).
+    pub(super) fn ahead_o3_inlined_cached(&self, id: u32) -> bool {
+        let Some(c) = self.cache.as_ref() else { return false };
+        if !c.warm_code_boot {
+            return false;
+        }
+        let f = &self.fns[id as usize];
+        if f.patch_gen != 0 {
+            return false;
+        }
+        // When this cache already holds a completed `--ahead` pass for this program, every
+        // unedited slot linked from the cache/startup image already had its `--ahead` graph
+        // built and persisted: pre-link its cached callees without recompiling deeper
+        // inlining-exposed cold paths across warm launches. Edited/new slots miss `c.is_linked`
+        // and expand normally, and stale stand-ins whose inlined callees changed fail
+        // `cert_valid` during `AheadStep::Cached` and recompile cleanly.
+        if c.warm_ahead_boot && c.is_linked(id) {
+            return true;
+        }
+        if !f.rir_refs.is_empty() {
+            return c.is_linked(id) && (f.rir_from == RIR_TIER_UP || f.o3.load(Ordering::Relaxed) || f.cached_o2.load(Ordering::Relaxed));
+        }
+        if f.compiled {
+            return f.o3.load(Ordering::Relaxed) || f.cached_o2.load(Ordering::Relaxed);
+        }
+        f.spec.as_ref().and_then(|s| s.deferred.as_deref()).is_some_and(|d| d.o2 || d.tier1.is_some())
+    }
+
     /// Looks at the next AHEAD_O3_SCAN slots (a publish): the callees one and two calls from code
     /// that ran, and the application's fns anything built so far calls.
     pub(super) fn ahead_o3_scan(&self, a: &mut AheadO3) -> bool {
@@ -380,16 +418,21 @@ impl Unit {
         for s in a.scan as u32..end as u32 {
             let f = &self.fns[s as usize];
             let ran = f.compiled || f.ran_before.load(Ordering::Relaxed);
-            // (code linked ahead: what it calls ran in the run that stored it, std too)
-            let linked = f.spec.as_ref().is_some_and(|s| s.deferred.is_some());
+            // (code linked ahead: what it calls ran in the run that stored it, std too;
+            // cached `--ahead` stand-in O3 entries were compiled speculatively without running,
+            // so expand only their app callees to match cold `--ahead`'s candidate graph)
+            let linked = f.spec.as_ref().is_some_and(|s| s.deferred.is_some())
+                && !self.cache.as_ref().is_some_and(|c| c.standin_o3_linked.contains(&s));
+            let s_inlined = self.ahead_o3_inlined_cached(s);
             for &c in calls(s).iter() {
                 if ran {
-                    self.ahead_o3_offer(a, c, 0);
+                    self.ahead_o3_offer(a, c, 0, s_inlined);
+                    let c_inlined = s_inlined || ((c as usize) < self.fns.len() && self.ahead_o3_inlined_cached(c));
                     for &d in calls(c).iter() {
-                        self.ahead_o3_offer(a, d, 0);
+                        self.ahead_o3_offer(a, d, 0, c_inlined);
                     }
                 } else if linked || self.ahead_o3_app(c) {
-                    self.ahead_o3_offer(a, c, 1);
+                    self.ahead_o3_offer(a, c, 1, s_inlined);
                 }
             }
         }
@@ -398,8 +441,10 @@ impl Unit {
     }
 
     /// Queues `id` once, unless it has code or never gets any this way. One a speculative worker
-    /// linked at O3 from the disk cache is counted: the cache has it.
-    pub(super) fn ahead_o3_offer(&self, a: &mut AheadO3, id: u32, queue: usize) {
+    /// linked at O3 from the disk cache is counted: the cache has it. When `cached_only` is true,
+    /// `id` is linked if already cached on disk and skipped otherwise, unless a non-optimised
+    /// caller also offers it.
+    pub(super) fn ahead_o3_offer(&self, a: &mut AheadO3, id: u32, queue: usize, cached_only: bool) {
         if id as usize >= self.fns.len() {
             return;
         }
@@ -414,7 +459,13 @@ impl Unit {
             return;
         }
         if !a.seen.insert(id) {
+            if !cached_only && a.cached_only.remove(&id) && f.spec.is_none() && !a.standins.contains_key(&id) {
+                a.queues[queue].push_back(id);
+            }
             return;
+        }
+        if cached_only {
+            a.cached_only.insert(id);
         }
         a.queues[queue].push_back(id);
         AHEAD_O3_STATS[AO_QUEUED].fetch_add(1, Ordering::Relaxed);
@@ -452,7 +503,10 @@ pub(super) unsafe fn ahead_o3_step(up: *mut Unit, id: u32, queue: usize) -> Ahea
         return AheadStep::Skip;
     }
     if f.spec.is_none() {
-        return if (&mut *up).has_stored_entry(id) { AheadStep::Cached } else { AheadStep::Compile };
+        if (&mut *up).has_stored_entry(id) {
+            return AheadStep::Cached;
+        }
+        return if with_ahead_o3(up, |a| a.cached_only.contains(&id)) { AheadStep::Skip } else { AheadStep::Compile };
     }
     // (code a speculative worker linked from the cache has no stand-in: the cache's is the run's)
     if f.spec.as_ref().is_some_and(|s| !s.record) {
@@ -492,8 +546,9 @@ pub(super) unsafe fn ahead_o3_item(up: *mut Unit, id: u32, queue: usize) {
             let built = spec_build(up, id);
             with_ahead_o3(up, |a| a.first_code.remove(&id));
             // code built here (also where a stored entry no longer links): its stand-in is the
-            // queue's next item. Code from the cache needs none: it is what the run runs.
-            if built && owner::publish(|| !(&*up).fns[id as usize].compiled && (&*up).fns[id as usize].spec.as_ref().is_some_and(|s| s.record)) {
+            // queue's next item. Code from the cache needs none: it is what the run runs (and
+            // skips the owner publish when `spec_build` did not run its back end).
+            if built && SPEC_BACK_RAN.with(|b| b.get()) && owner::publish(|| !(&*up).fns[id as usize].compiled && (&*up).fns[id as usize].spec.as_ref().is_some_and(|s| s.record)) {
                 with_ahead_o3(up, |a| a.queues[queue].push_front(id));
             }
         }
@@ -526,7 +581,7 @@ impl Drop for StandinBuild {
 /// (publish) Keeps a finished stand-in of slot `id` for its first call: the code is placed and
 /// indexed as an earlier body of the slot is (unwinding and stack traces find it), its guards and
 /// the copies it inlined are noted as installed code's are, and the slot is left as it is.
-pub(super) unsafe fn ahead_o3_keep(up: *mut Unit, id: u32, code: &[u8], map: Vec<(u32, u64)>, relocs: &[relax_backend::rir::RelocAt], inlined: &[u32], digest: std::sync::Arc<crate::gate::CodeDigest>) -> bool {
+pub(super) unsafe fn ahead_o3_keep(up: *mut Unit, id: u32, code: &[u8], map: &[(u32, u64)], relocs: &[relax_backend::rir::RelocAt], inlined: &[u32], digest: std::sync::Arc<crate::gate::CodeDigest>) -> bool {
     let u = &mut *up;
     if relax_codegen::interp::blob::is_blob(code) {
         return false;
@@ -559,7 +614,7 @@ pub(super) unsafe fn ahead_o3_keep(up: *mut Unit, id: u32, code: &[u8], map: Vec
     }
     let f = &mut u.fns[id as usize];
     let (version, patch_gen) = (f.version, f.patch_gen);
-    crate::zone_alloc::slots_with(|| f.history.get_or_insert_with(Default::default).retired.push((at, code.len() as u32, PcMap::new(&map), patch_gen)));
+    crate::zone_alloc::slots_with(|| f.history.get_or_insert_with(Default::default).retired.push((at, code.len() as u32, PcMap::new(map), patch_gen)));
     if let Some(g) = group {
         crate::invalid::note_install(u, g, id, at, code.len() as u32, version);
     }
@@ -825,6 +880,14 @@ pub(super) unsafe fn ahead_o3_thread(up: *mut Unit) {
                 }
             });
             if !requeued {
+                if AHEAD_O3_STATS[AO_COMPILED].load(Ordering::Relaxed) > 0 {
+                    owner::publish(|| {
+                        let u = &mut *up;
+                        if let Some(c) = u.cache.as_mut() {
+                            c.record_ahead_persisted(crate::layout::root_crate());
+                        }
+                    });
+                }
                 ahead_o3_report(up);
                 ahead_o3_on_idle(up);
                 AHEAD_O3_NEXT_SCAN.store(wall_ns() + W0_IDLE.as_nanos() as u64, Ordering::SeqCst);

@@ -238,9 +238,9 @@ fn settle_sweep_drops_uncalled_ahead_standin_rir_while_pinning_queued_callees() 
     isolated_test!(settle_sweep_drops_uncalled_ahead_standin_rir_while_pinning_queued_callees);
     let path = std::env::temp_dir().join(format!("relax-ahead-sweep-{}.rs", std::process::id()));
     std::fs::write(&path, r#"
-pub fn standin_done(x: i64) -> i64 { let _c = |y: i64| y + 1; x + 1 }
-pub fn inline_only(x: i64) -> i64 { let _c = |y: i64| y + 2; x + 2 }
-pub fn queued_callee(x: i64) -> i64 { x * 3 }
+#[inline(never)] pub fn inline_only(x: i64) -> i64 { let _c = |y: i64| y + 2; x + 2 }
+pub fn standin_done(x: i64) -> i64 { let _c = |y: i64| y + 1; inline_only(x) + 1 }
+#[inline(never)] pub fn queued_callee(x: i64) -> i64 { x * 3 }
 pub fn queued_caller(x: i64) -> i64 { queued_callee(x) + 4 }
 "#).unwrap();
     let mut session = crate::Session::default();
@@ -272,10 +272,8 @@ pub fn queued_caller(x: i64) -> i64 { queued_callee(x) + 4 }
             assert!(!u.fns[id as usize].compiled, "none of these slots were called/installed");
             assert!(u.fns[id as usize].rir.is_some());
         }
-        // Record callee edge on queued_caller and synthetic call/ref metadata on standin_done.
-        u.fns[queued_caller as usize].rir_refs = crate::zone_alloc::slots_with(|| vec![queued_callee].into_boxed_slice());
-        u.fns[standin_done as usize].calls = crate::zone_alloc::slots_with(|| vec![inline_only].into_boxed_slice());
-        u.fns[standin_done as usize].rir_refs = crate::zone_alloc::slots_with(|| vec![inline_only].into_boxed_slice());
+        assert!(u.fns[queued_caller as usize].rir_refs.contains(&queued_callee));
+        assert!(u.fns[standin_done as usize].rir_refs.contains(&inline_only));
         (
             standin_done,
             inline_only,
@@ -418,5 +416,359 @@ pub fn beta(x: i32) -> i32 { alpha(x) * 2 }
     // Once capture finishes, retire_app_check retires the cached typeck queries immediately.
     let retired = crate::run::retire_app_check(up, false).expect("early app-check retire should succeed");
     assert!(retired.0 >= 2, "expected checked body queries to be retired, got {retired:?}");
+    drop(u);
+}
+
+const STANDIN_CACHE_SRC: &str = r#"
+pub fn inner(x: u64) -> u64 { x.rotate_left(7) ^ 0x9e37 }
+#[inline(never)] pub fn heavy(n: u64) -> u64 { let mut t = 0u64; let mut i = 0; while i < n { t = t.wrapping_mul(31).wrapping_add(inner(i)); i += 1; } t }
+#[inline(never)] pub fn root(n: u64) -> u64 { if n == 0 { 1 } else { heavy(n) } }
+pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
+"#;
+
+fn standin_cache_want(n: u64, add: u64) -> u64 {
+    (0..n).fold(0u64, |t, i| t.wrapping_mul(31).wrapping_add((i.rotate_left(7) ^ 0x9e37).wrapping_add(add)))
+}
+
+struct StandinCacheFixture {
+    u: Box<Unit>,
+}
+
+impl StandinCacheFixture {
+    fn open(dir: &std::path::Path, src: &str) -> Self {
+        crate::borrowck::lazy::disable_gandalf();
+        if std::env::var_os("RELAX_STD").is_none() {
+            std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
+        }
+        std::env::set_var("RELAX_CACHE_DIR", dir.join("cache"));
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let path = src_dir.join("lib.rs");
+        std::fs::write(&path, src).unwrap();
+        let mut session = crate::Session::default();
+        session.options.tyck_ahead = false;
+        let (prog, core, krate) = crate::load_with_std(&std::sync::Arc::new(session), path.to_str().unwrap(), "standin_cache_fixture", false).unwrap();
+        crate::layout::set_root_crate(krate);
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+        let mut u = Unit::new(prog, tcx, core);
+        let up = &mut *u as *mut Unit;
+        unsafe { UNIT = up };
+        crate::owner::call(crate::owner::Class::Program, || unsafe { test_open_cache(up) });
+        Self { u }
+    }
+
+    fn up(&self) -> *mut Unit {
+        &*self.u as *const Unit as *mut Unit
+    }
+
+    fn slot(&mut self, name: &str) -> u32 {
+        let up = self.up();
+        let full = format!("standin_cache_fixture::{name}");
+        crate::owner::call(crate::owner::Class::Program, || unsafe {
+            let u = &mut *up;
+            let d = (0..u.prog.defs.len() as u32)
+                .map(DefId)
+                .find(|&d| matches!(u.prog.def(d).kind, DefKind::Fn) && u.prog.def_path(d) == full)
+                .unwrap_or_else(|| panic!("no fn {full}"));
+            u.fn_id(FnKey::Inst(d, Vec::new()))
+        })
+    }
+
+    fn call(&mut self, name: &str, mut io: [u64; 3]) -> [u64; 3] {
+        let id = self.slot(name);
+        let up = self.up();
+        let entry = crate::owner::call(crate::owner::Class::Program, || unsafe { (*up).entry(id) });
+        unsafe { call_jit(up, entry, &mut io as *mut [u64; 3] as u64) }.unwrap_or_else(|p| panic!("{}", p.message));
+        io
+    }
+}
+
+fn run_standin_cache_phases(test_path: &str, phase_env: &str, dir_env: &str, phases: &[&str]) -> Option<(String, std::path::PathBuf)> {
+    if let Ok(phase) = std::env::var(phase_env) {
+        let dir = std::path::PathBuf::from(std::env::var_os(dir_env).unwrap());
+        return Some((phase, dir));
+    }
+    let dir = std::env::temp_dir().join(format!("relax-standin-cache-{}-{}", test_path.rsplit("::").next().unwrap_or("test"), std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for phase in phases {
+        let output = crate::test_child::output(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_path, "--nocapture", "--test-threads=1"])
+                .env(phase_env, phase)
+                .env(dir_env, &dir)
+                .env("RELAX_SPEC", "0"),
+        );
+        assert!(
+            output.status.success(),
+            "{phase}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    None
+}
+
+#[test]
+fn ahead_o3_standin_persists_to_cache_and_upgrades_on_hot_call() {
+    let Some((phase, dir)) = run_standin_cache_phases(
+        "jit::ahead_o3_tests::ahead_o3_standin_persists_to_cache_and_upgrades_on_hot_call",
+        "RELAX_STANDIN_PERSIST_PHASE",
+        "RELAX_STANDIN_PERSIST_DIR",
+        &["cold", "warm_link", "warm_hot", "warm_full"],
+    ) else { return };
+
+    let mut x = StandinCacheFixture::open(&dir, STANDIN_CACHE_SRC);
+    let up = x.up();
+    assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
+    let heavy = x.slot("heavy");
+
+    match phase.as_str() {
+        "cold" => {
+            // Cold `--ahead` compiles uncalled `heavy` as a stand-in and persists it to disk.
+            unsafe { ahead_o3_drain(up) };
+            let stats = ahead_o3_stats();
+            assert!(stats[AO_COMPILED] >= 1 && stats[AO_CACHED] == 0, "cold should compile stand-in: {stats:?}");
+            assert!(unsafe { ahead_o3_standin(up, heavy) }.is_some(), "cold stand-in ready in RAM");
+            assert!(!x.u.fns[heavy as usize].compiled, "heavy was never called in cold run");
+            crate::owner::call(crate::owner::Class::Program, || unsafe {
+                if let Some(c) = (*up).cache.as_mut() {
+                    c.record_ahead_persisted(crate::layout::root_crate());
+                }
+            });
+            let written = crate::owner::call(crate::owner::Class::Program, || unsafe { test_write_cache(up) });
+            assert!(written > 0, "stand-in build must be written to disk cache");
+        }
+        "warm_link" => {
+            // Warm launch sees stored entry (for `--ahead`) and `warm_ahead_boot == true`, while
+            // `has_run_entry` / `ran_before` still report false so speculative stand-ins never
+            // masquerade as previously executed code.
+            let (stored, ran, warm_ahead) = crate::owner::call(crate::owner::Class::Program, || unsafe {
+                ((*up).has_stored_entry(heavy), (*up).has_run_entry(heavy), (*up).cache.as_ref().is_some_and(|c| c.warm_ahead_boot))
+            });
+            assert!(stored, "persisted stand-in must be visible to has_stored_entry");
+            assert!(!ran, "provisional stand-in must not count as ran_before / has_run_entry");
+            assert!(warm_ahead, "completed cold `--ahead` pass must latch warm_ahead_boot on warm open");
+            unsafe { ahead_o3_drain(up) };
+            let stats = ahead_o3_stats();
+            assert!(stats[AO_CACHED] >= 1 && stats[AO_COMPILED] == 0, "warm `--ahead` must hit cache with zero recompilation: {stats:?}");
+            assert!(unsafe { ahead_o3_standin(up, heavy) }.is_none(), "linked ahead without building a fresh stand-in");
+            let f = &x.u.fns[heavy as usize];
+            assert!(!f.compiled && !f.o3.load(Ordering::Relaxed) && f.rir.is_none(), "not installed, not full O3, never lowered");
+            assert!(
+                f.spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_none() && d.o2 && d.provisional.is_none())),
+                "linked stand-in waits as LinkedAhead with o2=true, tier1=None, provisional=None"
+            );
+            let linked_as_standin = crate::owner::call(crate::owner::Class::Program, || unsafe {
+                (*up).cache.as_ref().is_some_and(|c| c.standin_o3_linked.contains(&heavy))
+            });
+            assert!(linked_as_standin, "cache records heavy in standin_o3_linked");
+        }
+        "warm_hot" => {
+            // Executing a cached stand-in hot keeps its call counter armed (`T_COUNTING`),
+            // promotes it to full PGO O3, and replaces the provisional cache entry with full O3.
+            unsafe { ahead_o3_drain(up) };
+            let stats = ahead_o3_stats();
+            assert!(stats[AO_CACHED] >= 1 && stats[AO_COMPILED] == 0, "warm_hot links cached stand-in: {stats:?}");
+            assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+            let (tier_state, verdict_opt, is_o3) = crate::owner::call(crate::owner::Class::Program, || unsafe {
+                let u = &*up;
+                let st = (*tier_rec(&u.slots, heavy).add(3)).load(Ordering::Relaxed);
+                let v = u.cache.as_ref().and_then(|c| c.tier_verdict(heavy));
+                (st, v, u.fns[heavy as usize].o3.load(Ordering::Relaxed))
+            });
+            assert!(!is_o3, "provisional stand-in is not yet full PGO O3");
+            assert!(verdict_opt.is_none(), "unparked stand-in returns None verdict so count_stub stays armed");
+            assert_eq!(tier_state, T_COUNTING, "cached stand-in must remain T_COUNTING for PGO promotion");
+            assert!(unsafe { counted_build(up, heavy, false) }, "heavy gets counted build");
+            assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+            assert!(unsafe { compile_tier1(up, heavy) }, "heavy promotes to full PGO O3");
+            assert!(x.u.fns[heavy as usize].o3.load(Ordering::Relaxed), "heavy now runs full PGO O3");
+            assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+            let written = crate::owner::call(crate::owner::Class::Program, || unsafe { test_write_cache(up) });
+            assert!(written > 0, "full PGO O3 replacement must write to disk");
+        }
+        "warm_full" => {
+            // Next warm launch sees full PGO O3 (`has_run_entry == true`, `tier1.is_some()`).
+            let ran = crate::owner::call(crate::owner::Class::Program, || unsafe { (*up).has_run_entry(heavy) });
+            assert!(ran, "upgraded full PGO O3 entry must report has_run_entry == true");
+            unsafe { ahead_o3_drain(up) };
+            let stats = ahead_o3_stats();
+            assert!(stats[AO_CACHED] >= 1 && stats[AO_COMPILED] == 0, "warm_full links full O3 without compiling: {stats:?}");
+            let f = &x.u.fns[heavy as usize];
+            assert!(
+                f.spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())),
+                "upgraded disk entry must link as full PGO O3 (tier1.is_some())"
+            );
+            let linked_as_standin = crate::owner::call(crate::owner::Class::Program, || unsafe {
+                (*up).cache.as_ref().is_some_and(|c| c.standin_o3_linked.contains(&heavy))
+            });
+            assert!(!linked_as_standin, "full PGO O3 entry must not be tagged as standin_o3_linked");
+            assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+            assert!(x.u.fns[heavy as usize].o3.load(Ordering::Relaxed), "first call installs full PGO O3");
+        }
+        other => panic!("unexpected phase {other}"),
+    }
+    std::mem::forget(x.u);
+}
+
+#[test]
+fn ahead_o3_standin_never_downgrades_full_pgo_o3_entry() {
+    let Some((phase, dir)) = run_standin_cache_phases(
+        "jit::ahead_o3_tests::ahead_o3_standin_never_downgrades_full_pgo_o3_entry",
+        "RELAX_STANDIN_PROTECT_PHASE",
+        "RELAX_STANDIN_PROTECT_DIR",
+        &["cold_full", "warm_protect", "verify_full"],
+    ) else { return };
+
+    let mut x = StandinCacheFixture::open(&dir, STANDIN_CACHE_SRC);
+    let up = x.up();
+    let heavy = x.slot("heavy");
+
+    match phase.as_str() {
+        "cold_full" => {
+            assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+            assert!(unsafe { counted_build(up, heavy, false) });
+            assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+            assert!(unsafe { compile_tier1(up, heavy) });
+            assert!(x.u.fns[heavy as usize].o3.load(Ordering::Relaxed));
+            assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { test_write_cache(up) }) > 0);
+        }
+        "warm_protect" => {
+            // Even if a provisional stand-in record is explicitly deferred for a slot that already
+            // has a full PGO O3 entry on disk, `record_entry` must keep the full O3 entry intact.
+            let (rank_before, rank_after, written) = crate::owner::call(crate::owner::Class::Program, || unsafe {
+                let u = &mut *up;
+                let mut c = u.cache.take().unwrap();
+                let before = c.slot_entry_rank(u, heavy);
+                let digest = crate::gate::of_func(&synthetic_rir("heavy_dummy", 1));
+                let p = c.defer_record_o3_standin(u, heavy, &[0x90; 16], &[], &[], &[], &[], digest);
+                u.cache = Some(c);
+                if let Some(p) = p {
+                    u.defer_cache_record(p);
+                }
+                let written = test_write_cache(up);
+                let mut c = u.cache.take().unwrap();
+                let after = c.slot_entry_rank(u, heavy);
+                u.cache = Some(c);
+                (before, after, written)
+            });
+            assert_eq!(rank_before, Some(Some(7)), "cold_full wrote full PGO O3 (rank 7)");
+            assert_eq!(rank_after, Some(Some(7)), "provisional stand-in must not downgrade full PGO O3");
+            assert_eq!(written, 0, "no cache overwrite should occur over an existing full PGO O3 entry");
+        }
+        "verify_full" => {
+            assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
+            let ran = crate::owner::call(crate::owner::Class::Program, || unsafe { (*up).has_run_entry(heavy) });
+            assert!(ran, "full PGO O3 entry survived intact");
+            unsafe { ahead_o3_drain(up) };
+            let f = &x.u.fns[heavy as usize];
+            assert!(
+                f.spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())),
+                "entry still links as full PGO O3"
+            );
+            assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 0));
+        }
+        other => panic!("unexpected phase {other}"),
+    }
+    std::mem::forget(x.u);
+}
+
+#[test]
+fn ahead_o3_cached_standin_invalidates_on_callee_edit() {
+    let Some((phase, dir)) = run_standin_cache_phases(
+        "jit::ahead_o3_tests::ahead_o3_cached_standin_invalidates_on_callee_edit",
+        "RELAX_STANDIN_INVALIDATE_PHASE",
+        "RELAX_STANDIN_INVALIDATE_DIR",
+        &["cold", "warm_edited"],
+    ) else { return };
+
+    let src = if phase == "warm_edited" {
+        STANDIN_CACHE_SRC.replace("x.rotate_left(7) ^ 0x9e37", "(x.rotate_left(7) ^ 0x9e37).wrapping_add(5)")
+    } else {
+        STANDIN_CACHE_SRC.to_string()
+    };
+    let mut x = StandinCacheFixture::open(&dir, &src);
+    let up = x.up();
+    assert_eq!(x.call("go_into", [0, 0, 0])[1], 1);
+    let heavy = x.slot("heavy");
+
+    if phase == "cold" {
+        unsafe { ahead_o3_drain(up) };
+        assert!(unsafe { ahead_o3_standin(up, heavy) }.is_some());
+        assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { test_write_cache(up) }) > 0);
+    } else {
+        // `inner` changed on disk: `heavy`'s cached stand-in certificate must reject the stale entry,
+        // recompile a fresh stand-in with the edited `inner`, and produce the edited result.
+        unsafe { ahead_o3_drain(up) };
+        let stats = ahead_o3_stats();
+        assert!(stats[AO_COMPILED] >= 1, "edited inlined callee must invalidate stand-in and recompile: {stats:?}");
+        assert!(unsafe { ahead_o3_standin(up, heavy) }.is_some(), "fresh stand-in built for edited callee");
+        assert_eq!(x.call("go_into", [500, 0, 0])[1], standin_cache_want(500, 5), "first call runs updated code");
+    }
+    std::mem::forget(x.u);
+}
+
+#[test]
+fn ahead_o3_cached_only_prevents_inlined_hop_creep_and_promotes_direct_callers() {
+    isolated_test!(ahead_o3_cached_only_prevents_inlined_hop_creep_and_promotes_direct_callers);
+    let path = std::env::temp_dir().join(format!("relax-ahead-cached-only-{}.rs", std::process::id()));
+    std::fs::write(&path, r#"
+pub fn cold_slow_path(x: i64) -> i64 { x.wrapping_mul(17) + 3 }
+pub fn other_fn(x: i64) -> i64 { x + 1 }
+"#).unwrap();
+    let mut session = crate::Session::default();
+    session.options.ctfe = crate::options::Ctfe::Off;
+    let session = std::sync::Arc::new(session);
+    let mut prog = crate::program::Program::new(&session);
+    prog.load_crate("ahead_cached_only", path.to_str().unwrap(), 2021, crate::cfg::CfgSet::host(&session, &[]), vec![]).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let find = |name: &str| {
+        (0..prog.defs.len() as u32).map(DefId).find(|&d| prog.name(d) == name).unwrap()
+    };
+    let d_slow = find("cold_slow_path");
+    let d_other = find("other_fn");
+    let mut tcx = crate::tcx::Tcx::new();
+    tcx.collect(&prog);
+    assert!(tcx.errors.is_empty(), "{:?}", tcx.errors);
+    let mut u = Unit::new(prog, tcx, 0);
+    let up = &mut *u as *mut Unit;
+
+    let (slow, other) = crate::owner::call(crate::owner::Class::Program, || {
+        (u.fn_id(FnKey::Inst(d_slow, Vec::new())), u.fn_id(FnKey::Inst(d_other, Vec::new())))
+    });
+
+    // Offering an uncached slot as cached_only (from a cached O2/O3 caller's relocs) must Skip.
+    crate::owner::call(crate::owner::Class::Program, || unsafe {
+        with_ahead_o3(up, |a| (&*up).ahead_o3_offer(a, slow, 0, true));
+        assert_eq!(ahead_o3_pop(up), Some((slow, 0)));
+        assert_eq!(ahead_o3_step(up, slow, 0), AheadStep::Skip, "uncached cached_only slot must skip compilation");
+
+        // If a non-optimised / freshly-lowered caller later offers the same slot normally,
+        // `ahead_o3_offer` promotes it out of `cached_only` and queues it for real compilation.
+        with_ahead_o3(up, |a| (&*up).ahead_o3_offer(a, slow, 0, false));
+        assert_eq!(ahead_o3_pop(up), Some((slow, 0)));
+        assert_eq!(ahead_o3_step(up, slow, 0), AheadStep::Compile, "promoted slot must compile normally");
+
+        // Verify `ahead_o3_inlined_cached` stays false on a cold boot and distinguishes cached
+        // O2/O3 (and RIR_TIER_UP upgrades of linked slots) on a warm boot.
+        let cdir = std::env::temp_dir().join(format!("relax-ahead-cached-only-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cdir);
+        std::fs::create_dir_all(&cdir).unwrap();
+        std::env::set_var("RELAX_CACHE_DIR", &cdir);
+        test_open_cache(up);
+        assert!(!(&*up).ahead_o3_inlined_cached(other));
+        (&mut *up).fns[other as usize].compiled = true;
+        (&*up).fns[other as usize].cached_o2.store(true, Ordering::Relaxed);
+        assert!(!(&*up).ahead_o3_inlined_cached(other), "cold boot (warm_code_boot=false) never skips");
+        (&mut *up).cache.as_mut().unwrap().warm_code_boot = true;
+        assert!((&*up).ahead_o3_inlined_cached(other), "warm boot cached O2 without rir_refs is inlined-cached");
+        (&*up).fns[other as usize].cached_o2.store(false, Ordering::Relaxed);
+        assert!(!(&*up).ahead_o3_inlined_cached(other), "warm boot compiled O1/baseline is not inlined-cached");
+        let _ = std::fs::remove_dir_all(&cdir);
+    });
     drop(u);
 }

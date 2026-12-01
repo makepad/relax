@@ -208,6 +208,10 @@ pub(crate) fn compressible_kind(kind: u32) -> bool {
 }
 const TIER_PARKED_SALT: u128 = 0x7469_6572_2d76_6572_6469_6374_2d70_6b64;
 const TIER_QUEUED_SALT: u128 = 0x7469_6572_2d71_7565_7565_642d_7261_7465;
+/// Root-crate marker (`KIND_TIER`, empty payload) recorded once a `--ahead` run finishes draining
+/// its stand-in O3 queue to idle, so subsequent warm `--ahead` launches know the cache already
+/// holds a complete stand-in pass.
+const TIER_AHEAD_SALT: u128 = 0x6168_6561_642d_6f33_2d73_7461_6e64_696e;
 /// stores a front image was mapped from: kept for the rest of the process (the arrays point
 /// into their mappings)
 static FRONT_STORES: relax_session::sync::Mutex<Vec<std::sync::Arc<Store>>> = relax_session::sync::Mutex::new(Vec::new());
@@ -899,6 +903,10 @@ pub(crate) struct PendingRecord {
     epoch: u64,
     /// O3 code: its inlined slots and nounwind inputs (`record_o3`)
     o3: Option<(Vec<u32>, Vec<(u32, bool)>)>,
+    /// provisional `--ahead` stand-in O3 build (encoded as `TIER_O3 | TIER_PROVISIONAL`, never
+    /// overwrites an existing entry, keeps its call counter armed on warm link so hot calls
+    /// still promote to full PGO O3)
+    standin: bool,
     /// what the code was built from (gate.rs), taken at the install
     digest: Option<std::sync::Arc<crate::gate::CodeDigest>>,
     /// the code's place among the slot's entries: a first record, O2 code, verified O1 code
@@ -989,6 +997,12 @@ pub struct Cache {
     /// the opened store files
     stores: Vec<std::sync::Arc<Store>>,
     has_stored_code: bool,
+    /// whether this cache opened at startup with existing code entries from an earlier session
+    /// (stays false across mid-run spills during a cold run; preserved across settle rebuilds)
+    pub(crate) warm_code_boot: bool,
+    /// whether this cache opened at startup with a completed `--ahead` stand-in pass marker for
+    /// this program (`record_ahead_persisted`)
+    pub(crate) warm_ahead_boot: bool,
     /// per crate: its store file's path, and whether that file's contents are stale (a late
     /// input changed: the next write replaces it whole)
     crate_path: Vec<PathBuf>,
@@ -1196,6 +1210,11 @@ pub struct Cache {
     pub last_base: bool,
     /// slots linked from TIER_BASE entries and not installed yet (jit.rs install_compiled)
     pub base_linked: HashSet<u32>,
+    /// the entry just decoded is provisional `--ahead` stand-in O3 (`TIER_O3 | TIER_PROVISIONAL`):
+    /// lookup moves it to `standin_o3_linked`
+    pub last_standin_o3: bool,
+    /// slots linked from provisional `--ahead` stand-in O3 entries this run
+    pub standin_o3_linked: HashSet<u32>,
     /// the previous run's startup manifest (slot key encodings in install order)
     pub manifest: Vec<Vec<u8>>,
     /// how many of `manifest`'s slots were installed before the first present
@@ -1588,6 +1607,8 @@ impl Cache {
             dir: dir.clone(),
             stores: Vec::new(),
             has_stored_code: false,
+            warm_code_boot: false,
+            warm_ahead_boot: false,
             crate_path: Vec::new(),
             stale: Vec::new(),
             depth: Vec::new(),
@@ -1723,6 +1744,8 @@ impl Cache {
             last_provisional: None,
             last_base: false,
             base_linked: HashSet::new(),
+            last_standin_o3: false,
+            standin_o3_linked: HashSet::new(),
             fnkey_bytes: HashMap::new(),
             pending_verdicts: HashMap::new(),
             slot_by_bytes: Default::default(),
@@ -2004,6 +2027,11 @@ impl Cache {
             c.add_store(st);
             c.stats.code_stores += 1;
         }
+        c.warm_code_boot = c.has_stored_code;
+        let root_c = crate::layout::root_crate();
+        let root_c = if (root_c as usize) < c.fps.len() { root_c } else { c.fps.len().saturating_sub(1) as u32 };
+        c.warm_ahead_boot = c.warm_code_boot
+            && c.ahead_persisted_key(root_c).is_some_and(|k| matches!(c.get(k), Some((KIND_TIER, _))));
         c.stats.index_entries = (c.index.len() + c.mapped_index.as_ref().map_or(0, |m| m.len())) as u64;
         let t_packs = t0.elapsed();
         // Load-time front writes make a cold cache nonempty, but need no code definition maps.
@@ -2135,13 +2163,27 @@ impl Cache {
     }
     fn has_index(&self, key: &u128) -> bool { self.index_at(*key).is_some() }
 
-    /// Whether slot `id` has a stored code entry (any tier): it ran in an earlier session.
+    /// Whether slot `id` has a stored code entry (any tier, including provisional stand-in O3).
     pub(crate) fn has_stored_entry(&mut self, u: &Unit, id: u32) -> bool {
         if !self.has_code_entries() { return false; }
         self.slot_key(u, id).is_some_and(|key| {
             let Some((p, e)) = self.index_at(key) else { return false };
             self.stores[p as usize].index.get(e as usize).is_some_and(|ix|
                 ix.key == key && ix.logical_kind() == KIND_CODE && ix.len != 0)
+        })
+    }
+
+    /// Whether slot `id` has a stored code entry from an earlier session that actually ran
+    /// (excludes provisional `--ahead` stand-in O3 entries, which were compiled speculatively
+    /// without executing).
+    pub(crate) fn has_run_entry(&mut self, u: &Unit, id: u32) -> bool {
+        if !self.has_code_entries() { return false; }
+        self.slot_key(u, id).is_some_and(|key| {
+            let Some((p, e)) = self.index_at(key) else { return false };
+            let store = &self.stores[p as usize];
+            store.index.get(e as usize).is_some_and(|ix|
+                ix.key == key && ix.logical_kind() == KIND_CODE && ix.len != 0)
+                && stored_tier(store, e as usize, key) != Some(TIER_O3 | TIER_PROVISIONAL)
         })
     }
 
@@ -4493,6 +4535,7 @@ impl Cache {
             pending: rir.map_or_else(Vec::new, |r| r.pending.clone()),
             epoch: crate::jit::patch_epoch(),
             o3: None,
+            standin: false,
             digest: rir.map(|r| crate::gate::of_func(r)),
             kind,
             pc,
@@ -4520,6 +4563,38 @@ impl Cache {
             pending: Vec::new(),
             epoch: crate::jit::patch_epoch(),
             o3: Some((inlined.to_vec(), nounwind.to_vec())),
+            standin: false,
+            digest: Some(digest),
+            kind: RecKind::First,
+            pc: None,
+        })
+    }
+
+    /// Captures a verified `--ahead` stand-in O3 build for deferred encoding as
+    /// `TIER_O3 | TIER_PROVISIONAL`: warm launches link it directly without recompiling while
+    /// preserving call-counter arming for hot PGO O3 promotion, and never overwriting an
+    /// existing non-rejected entry.
+    pub(crate) fn defer_record_o3_standin(&self, u: &Unit, id: u32, code: &[u8], relocs: &[RelocAt], pc_map: &[(u32, u64)], inlined: &[u32], nounwind: &[(u32, bool)], digest: std::sync::Arc<crate::gate::CodeDigest>) -> Option<PendingRecord> {
+        let f = &u.fns[id as usize];
+        if matches!(f.key, FnKey::Ctfe(_) | FnKey::Plain(_)) { return None; }
+        if self.mode == Mode::ReadOnly || f.patch_gen != 0 || u.prog.is_edit_version(f.file) || self.linked.contains(&id) {
+            return None;
+        }
+        let extra: Vec<u32> = inlined.iter().copied().chain(nounwind.iter().filter(|x| x.1).map(|x| x.0)).collect();
+        Some(PendingRecord {
+            id,
+            code: code.to_vec(),
+            relocs: relocs.to_vec(),
+            pc_map: pc_map.to_vec(),
+            nounwind: nounwind.to_vec(),
+            baseline: false,
+            unverified: false,
+            deps: record_deps(u, id, &extra),
+            inlined: record_inlined(u, id, inlined),
+            pending: Vec::new(),
+            epoch: crate::jit::patch_epoch(),
+            o3: Some((inlined.to_vec(), nounwind.to_vec())),
+            standin: true,
             digest: Some(digest),
             kind: RecKind::First,
             pc: None,
@@ -4531,12 +4606,12 @@ impl Cache {
         if !pending_current(u, p) {
             // a source changed (or the slot was patched) since the install: its key would name
             // the new text for old code. A lost entry is harmless; a stale one is not.
-            if p.o3.is_some() { warm_count::add(warm_count::O3_STALE, 1); }
+            if p.o3.is_some() && !p.standin { warm_count::add(warm_count::O3_STALE, 1); }
             return;
         }
-        // O2 and verified O1 code never go below the slot's O3 code (record_o2, record_o1_verified),
-        // installed since or linked from the cache
-        if p.kind != RecKind::First && u.fns[p.id as usize].o3.load(std::sync::atomic::Ordering::Relaxed) {
+        // O2, verified O1, and provisional stand-in O3 code never go below the slot's full O3 code
+        // (record_o2, record_o1_verified), installed since or linked from the cache
+        if (p.kind != RecKind::First || p.standin) && u.fns[p.id as usize].o3.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let previous = std::mem::replace(&mut self.recording_pending, true);
@@ -4598,10 +4673,41 @@ impl Cache {
         }
     }
 
+    fn ahead_persisted_key(&self, root: u32) -> Option<u128> {
+        let ident = *self.crate_ident.get(root as usize)?;
+        let fp = *self.fps.get(root as usize)?;
+        let mut h = Sip128::new();
+        h.str("ahead-o3-persisted");
+        h.u128(self.cfg);
+        h.u128(ident);
+        h.u128(fp);
+        Some(h.finish128() ^ TIER_AHEAD_SALT)
+    }
+
+    /// Marks the root crate's store as holding a completed `--ahead` stand-in O3 pass, once
+    /// run-ahead O3 has drained to idle.
+    pub(crate) fn record_ahead_persisted(&mut self, root: u32) {
+        if self.mode == Mode::ReadOnly { return; }
+        let root = if (root as usize) < self.fps.len() { root } else { self.fps.len().saturating_sub(1) as u32 };
+        let Some(key) = self.ahead_persisted_key(root) else { return };
+        if self.has_index(&key) || !self.pending_keys.insert(key) { return; }
+        self.push_pending(root, NewEntry { key, kind: KIND_TIER, payload: Vec::new() });
+    }
+
+    /// Whether slot `id` was linked from the disk cache or startup image in this run.
+    pub(crate) fn is_linked(&self, id: u32) -> bool {
+        self.linked.contains(&id)
+    }
+
     /// The tier verdict stored for the entry slot `id` was linked from this run; None: its code
-    /// was not linked from the cache.
+    /// was not linked from the cache (or is a provisional `--ahead` stand-in O3 entry without a
+    /// stored parked/queued verdict, which keeps its call counter armed to allow PGO promotion).
     pub(crate) fn tier_verdict(&self, id: u32) -> Option<TierVerdict> {
-        self.linked_key.get(&id).map(|&k| self.tier_verdict_key(k))
+        let v = self.tier_verdict_key(*self.linked_key.get(&id)?);
+        if matches!(v, TierVerdict::None) && self.standin_o3_linked.contains(&id) {
+            return None;
+        }
+        Some(v)
     }
 
     /// The rank (tier_rank: RANK_O1 and above is complete code at O1 or above) of slot `id`'s
@@ -4617,13 +4723,16 @@ impl Cache {
     fn record_entry(&mut self, u: &Unit, id: u32, code: &[u8], relocs: &[RelocAt], pc_map: &[(u32, u64)], o3: Option<(&[u32], &[(u32, bool)])>, kind: RecKind, pending: Option<&PendingRecord>) {
         let _mem = crate::memstat::tag(crate::memstat::Tag::CacheStore);
         let o2 = kind == RecKind::O2;
-        // O3 and O2 code replace the slot's entry, verified O1 code a baseline one; O1 code is
-        // recorded once
-        let replace = o3.is_some() || kind != RecKind::First;
+        let standin = pending.is_some_and(|p| p.standin);
+        let full_o3 = o3.is_some() && !standin;
+        // full O3 and O2 code replace the slot's entry, verified O1 code a baseline one;
+        // O1 code and provisional `--ahead` stand-in O3 code are recorded once (never overwriting
+        // an existing non-rejected entry)
+        let replace = full_o3 || kind != RecKind::First;
         let f = &u.fns[id as usize];
         if self.mode == Mode::ReadOnly || f.patch_gen != 0 || u.prog.is_edit_version(f.file) || (!replace && self.linked.contains(&id)) {
             trace_lookup(u, id, "norecord:mode/patch/linked");
-            if o3.is_some() { warm_count::add(warm_count::O3_DROPPED, 1); }
+            if full_o3 { warm_count::add(warm_count::O3_DROPPED, 1); }
             return;
         }
         // a foreign fn's slot holds a jump to the C address (no relocation): never stored
@@ -4634,11 +4743,11 @@ impl Cache {
         // session's version starts at 0 and would reach their value again
         if crate::jit::names_moved_copy_ver(u, relocs.iter().filter_map(|r| match r.target { Reloc::Sym(s) => Some(s), _ => None })) {
             trace_lookup(u, id, "norecord:copy version moved");
-            if o3.is_some() { warm_count::add(warm_count::O3_DROPPED, 1); }
+            if full_o3 { warm_count::add(warm_count::O3_DROPPED, 1); }
             return;
         }
         let Some(key) = self.slot_key(u, id) else {
-            if o3.is_some() { warm_count::add(warm_count::O3_DROPPED, 1); }
+            if full_o3 { warm_count::add(warm_count::O3_DROPPED, 1); }
             self.stats.unencodable += 1;
             self.why("fn key");
             trace_lookup(u, id, "unstorable:fn key");
@@ -4648,7 +4757,7 @@ impl Cache {
         };
         if self.layout_edit_reaches(id) {
             trace_lookup(u, id, "norecord:layout edit");
-            if o3.is_some() { warm_count::add(warm_count::O3_DROPPED, 1); }
+            if full_o3 { warm_count::add(warm_count::O3_DROPPED, 1); }
             return;
         }
         // a body the borrow checker rejected (reject_verdict): never stored
@@ -4670,13 +4779,18 @@ impl Cache {
             trace_lookup(u, id, "norecord:o1v-not-below");
             return;
         }
+        // O2 code never downgrades an entry above O2 (stand-in O3 or full O3)
+        if kind == RecKind::O2 && existing && self.rec_tier.get(&key).copied().or_else(|| self.entry_tier(key)).is_some_and(|t| tier_rank(t) > tier_rank(TIER_O2)) {
+            trace_lookup(u, id, "norecord:o2-not-above");
+            return;
+        }
         self.cur_sealed = false;
         self.cur_shared = false;
         let enc = self.encode_entry(u, id, code, relocs, pc_map, o3, kind, pending);
         self.cur_sealed = false;
         let shared = std::mem::replace(&mut self.cur_shared, false);
         let Some((payload, sealed)) = enc else {
-            if o3.is_some() { warm_count::add(warm_count::O3_UNENCODABLE, 1); }
+            if full_o3 { warm_count::add(warm_count::O3_UNENCODABLE, 1); }
             let w = self.last_why;
             if w == WHY_CHECKOUT_TEXT { self.stats.checkout_text += 1; }
             trace_lookup(u, id, &format!("norecord:encode:{}", w));
@@ -4689,7 +4803,7 @@ impl Cache {
         // the same code again (a hot slot rebuilt by every run): the entry and the startup
         // image that holds it stay as they are, nothing is appended
         if replace && existing && !self.pending_keys.contains(&key) && self.get(key).is_some_and(|(kind, p)| kind == KIND_CODE && p.as_ref() == &payload[..]) {
-            if o3.is_some() { warm_count::add(warm_count::O3_SAME, 1); }
+            if full_o3 { warm_count::add(warm_count::O3_SAME, 1); }
             return;
         }
         // provisional code never replaces an entry that ranks above it
@@ -4742,7 +4856,7 @@ impl Cache {
         self.push_pending(store, NewEntry { key, kind: KIND_CODE, payload });
         self.stats.recorded += 1;
         warm_count::add(warm_count::RECORDED, 1);
-        if o3.is_some() { warm_count::add(warm_count::O3_WRITTEN, 1); }
+        if full_o3 { warm_count::add(warm_count::O3_WRITTEN, 1); }
         if o2 { warm_count::add(warm_count::O2_WRITTEN, 1); }
         if kind == RecKind::O1Up { warm_count::add(warm_count::O1V_WRITTEN, 1); }
         if o3.is_none() { self.remember_outcome(u, id, Some(key), "recorded"); }
@@ -4852,7 +4966,8 @@ impl Cache {
             None => u.fns[id as usize].rir.as_ref().map_or(&[][..], |r| r.pending.as_slice()),
         };
         let level = if o3.is_some() { TIER_O3 } else if o2 { TIER_O2 } else if base { TIER_BASE } else { TIER_O1 };
-        let provisional = o3.is_none() && (unverified || !left.is_empty());
+        let standin_o3 = o3.is_some() && pending.is_some_and(|p| p.standin);
+        let provisional = standin_o3 || (o3.is_none() && (unverified || !left.is_empty()));
         e.u8(if provisional { level | TIER_PROVISIONAL } else { level });
         let inlined;
         let inl = match pending {
@@ -5201,6 +5316,9 @@ impl Cache {
         self.linked_key = old.linked_key.clone();
         self.linked_crates = old.linked_crates.clone();
         self.base_linked = old.base_linked.clone();
+        self.standin_o3_linked = old.standin_o3_linked.clone();
+        self.warm_code_boot = old.warm_code_boot;
+        self.warm_ahead_boot = old.warm_ahead_boot;
         self.cert_rejected = old.cert_rejected.clone();
         self.pending_keys = old.pending_keys.clone();
         self.rec_tier = old.rec_tier.clone();
@@ -7827,7 +7945,7 @@ fn file_ident(path: &str, source: u128, owner: u128, numbering: u128) -> u128 {
 fn cached_code_len(code: &[u8], tier: u8) -> Option<usize> {
     if relax_codegen::interp::blob::is_blob(code) { return Some(code.len()); }
     let split = relax_backend::rir::split_unwind_info(code);
-    if tier == TIER_O3 && (code.len() % 4 != 0 || split.host.is_none()) { return None; }
+    if tier & !TIER_PROVISIONAL == TIER_O3 && (code.len() % 4 != 0 || split.host.is_none()) { return None; }
     Some(split.code_len)
 }
 
@@ -11302,6 +11420,8 @@ mod data_tests {
             dir: cache_dir.to_path_buf(),
             stores: Vec::new(),
             has_stored_code: false,
+            warm_code_boot: false,
+            warm_ahead_boot: false,
             crate_path: Vec::new(),
             stale: Vec::new(),
             depth: vec![0],
@@ -11434,6 +11554,8 @@ mod data_tests {
             last_provisional: None,
             last_base: false,
             base_linked: HashSet::new(),
+            last_standin_o3: false,
+            standin_o3_linked: HashSet::new(),
             fnkey_bytes: HashMap::new(),
             pending_verdicts: HashMap::new(),
             slot_by_bytes: Default::default(),
@@ -13860,6 +13982,9 @@ impl Linker {
                     if std::mem::take(&mut self.cache().last_base) {
                         self.cache().base_linked.insert(id);
                     }
+                    if std::mem::take(&mut self.cache().last_standin_o3) {
+                        self.cache().standin_o3_linked.insert(id);
+                    }
                     self.cache().linked.insert(id);
                     self.cache().linked_key.insert(id, tk);
                     self.cache().stats.link_ns += crate::jit::wall_ns() - t0;
@@ -13896,6 +14021,9 @@ impl Linker {
                 warm_count::add(warm_count::HIT, 1);
                 if std::mem::take(&mut self.cache().last_base) {
                     self.cache().base_linked.insert(id);
+                }
+                if std::mem::take(&mut self.cache().last_standin_o3) {
+                    self.cache().standin_o3_linked.insert(id);
                 }
                 self.cache().linked.insert(id);
                 self.cache().linked_key.insert(id, key);
@@ -13976,6 +14104,7 @@ impl Linker {
         let _name = d.str()?;
         let tier = d.u8()?;
         let is_o3 = tier == TIER_O3;
+        let is_standin_o3 = tier == (TIER_O3 | TIER_PROVISIONAL);
         let ni = d.u32()? as usize;
         let mut inl = Vec::with_capacity(ni);
         for _ in 0..ni {
@@ -13994,7 +14123,7 @@ impl Linker {
         }
         skip_nounwind_and_cert(&mut d)?;
         let code = d.bytes()?;
-        if is_o3 { cached_code_len(code, tier)?; }
+        if is_o3 || is_standin_o3 { cached_code_len(code, tier)?; }
         let code = code.to_vec();
         let n = d.u32()? as usize;
         let mut relocs = Vec::with_capacity(n);
@@ -14107,10 +14236,13 @@ impl Linker {
         }
         self.cache().last_tier1 = if is_o3 { Some(inl) } else { None };
         self.cache().last_kept = kept;
-        // (O2 code, provisional or not: no O2 build for it this run)
-        self.cache().last_o2 = tier & !TIER_PROVISIONAL == TIER_O2;
+        // (O2 code or provisional stand-in O3: no O2 downgrade for it this run; stand-in O3 is
+        // verified code so it stays out of unverified LINKED_PROVISIONAL, while keeping its call
+        // counter armed via `standin_o3_linked` so hot calls still promote to full PGO O3)
+        self.cache().last_o2 = tier & !TIER_PROVISIONAL == TIER_O2 || is_standin_o3;
         self.cache().last_base = tier & !TIER_PROVISIONAL == TIER_BASE;
-        self.cache().last_provisional = (tier & TIER_PROVISIONAL != 0).then(|| tier_level(tier));
+        self.cache().last_standin_o3 = is_standin_o3;
+        self.cache().last_provisional = (!is_standin_o3 && tier & TIER_PROVISIONAL != 0).then(|| tier_level(tier));
         Some((code, pc, relocs))
     }
 }

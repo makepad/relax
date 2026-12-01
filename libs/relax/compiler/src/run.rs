@@ -4264,7 +4264,7 @@ const MONITOR_QUIET: u32 = 50;
 /// What the monitor's duties follow: when none of it changes, there is nothing to do soon.
 fn monitor_activity() -> [u64; 8] {
     [
-        jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed),
+        jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed) + jit::ahead_o3_stats()[1],
         jit::reclaim_generation(),
         jit::demand_compiled(),
         FIRST_PRESENT_WALL.load(Ordering::Relaxed),
@@ -4529,7 +4529,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                     mem_snapshot = None;
                 }
             }
-            let n = jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed);
+            let n = jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed) + jit::ahead_o3_stats()[1];
             if n != mid_seen {
                 mid_seen = n;
                 mid_quiet = 0;
@@ -4802,7 +4802,7 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                 crate::zone_alloc::domain::densify_all(64);
             }
             if runtime.mem_trim && burst_at.elapsed() >= std::time::Duration::from_secs(5) {
-                let n = jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed);
+                let n = jit::COMPILED_FNS.load(Ordering::Relaxed) + jit::TIER1_INSTALLS.load(Ordering::Relaxed) + jit::ahead_o3_stats()[1];
                 if n != burst_seen {
                     burst_seen = n;
                     crate::zone_alloc::burst_trim();

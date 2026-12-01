@@ -238,24 +238,33 @@ impl Unit {
 
 impl Unit {
     /// Whether slot `id` has run: compiled in this process, or (before its first install here) in
-    /// an earlier session -- a startup-image slot, or a slot with a stored code entry (looked up
-    /// once by its key, on the owner). Such a slot is not never-run code for the O3 walk.
+    /// an earlier session -- a startup-image slot, or a slot with a stored code entry that
+    /// actually ran (excludes provisional `--ahead` stand-in O3 entries). Such a slot is not
+    /// never-run code for the O3 walk.
     pub(crate) fn ran_before(&mut self, id: u32) -> bool {
         let f = &self.fns[id as usize];
         if f.compiled || f.ran_before.load(Ordering::Relaxed) {
             return true;
         }
-        let r = self.has_stored_entry(id);
+        let r = self.has_run_entry(id);
         if r {
             self.fns[id as usize].ran_before.store(true, Ordering::Relaxed);
         }
         r
     }
 
-    /// Whether slot `id` has a stored code entry (its key names one in the cache).
+    /// Whether slot `id` has a stored code entry (any tier, including provisional stand-in O3).
     pub(crate) fn has_stored_entry(&mut self, id: u32) -> bool {
         let Some(mut c) = self.cache.take() else { return false };
         let r = c.has_stored_entry(self, id);
+        self.cache = Some(c);
+        r
+    }
+
+    /// Whether slot `id` has a stored code entry from an earlier session that actually executed.
+    pub(crate) fn has_run_entry(&mut self, id: u32) -> bool {
+        let Some(mut c) = self.cache.take() else { return false };
+        let r = c.has_run_entry(self, id);
         self.cache = Some(c);
         r
     }
@@ -2308,15 +2317,38 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         u.stats.tier1_locked_ns += owner_ns.get();
         u.stats.tier1_free_ns += t2 - t1;
         let mut built = built;
-        // a stand-in: kept if verified code of a slot still without code, nothing patched since
-        // (every other end leaves the slot alone: no rebuild, no registration, no cache entry)
+        // a stand-in: kept if verified code of a slot still without code, nothing patched since,
+        // and recorded as a provisional stand-in O3 entry (`TIER_O3 | TIER_PROVISIONAL`) so warm
+        // launches link it directly without recompiling while still keeping call counters armed
+        // for full PGO O3 promotion on hot calls
         if standin {
-            let u = &*up;
-            let f = &u.fns[id as usize];
-            let current = !f.compiled && f.version == version && !f.unverified.load(Ordering::Relaxed)
-                && PATCH_EPOCH.load(Ordering::SeqCst) == epoch && !PATCH_OPEN.load(Ordering::SeqCst) && !u.code_lean();
+            let current = {
+                let u = &*up;
+                let f = &u.fns[id as usize];
+                !f.compiled && f.version == version && !f.unverified.load(Ordering::Relaxed)
+                    && PATCH_EPOCH.load(Ordering::SeqCst) == epoch && !PATCH_OPEN.load(Ordering::SeqCst) && !u.code_lean()
+            };
             return match built {
-                Ok(Ok((code, map, relocs, (inlined, .., o3_digest, false)))) if current && !root_unverified && !unverified_in.iter().any(|c| inlined.contains(c)) => ahead_o3_keep(up, id, &code, map, &relocs, &inlined, o3_digest),
+                Ok(Ok((code, map, relocs, (inlined, _, _, _, frame_size, self_call, nounwind_used, o3_digest, false))))
+                    if current && !root_unverified && !unverified_in.iter().any(|c| inlined.contains(c)) =>
+                {
+                    let kept = ahead_o3_keep(up, id, &code, &map, &relocs, &inlined, o3_digest.clone());
+                    if kept {
+                        let recursive = self_call || inlined.contains(&id);
+                        let frame_max = if recursive { TIER1_CACHE_FRAME_MAX } else { TIER1_CACHE_FRAME_MAX_FLAT };
+                        if frame_size <= frame_max && !inspect_o3_on() {
+                            let u = &mut *up;
+                            if let Some(c) = u.cache.take() {
+                                let p = c.defer_record_o3_standin(u, id, &code, &relocs, &map, &inlined, &nounwind_used, o3_digest);
+                                u.cache = Some(c);
+                                if let Some(p) = p {
+                                    u.defer_cache_record(p);
+                                }
+                            }
+                        }
+                    }
+                    kept
+                }
                 _ => false,
             };
         }

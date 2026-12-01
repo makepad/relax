@@ -2143,7 +2143,7 @@ impl Linker {
             let trailer = &im.blob[s.code.0 + n..s.code.0 + s.code.1];
             // The image stores the text length separately. Both frames must fit
             // its trailer region before this native O3 entry can be published.
-            if s.tier == TIER_O3 && relax_backend::rir::split_unwind_region(trailer, n as u32).is_none() {
+            if s.tier & !super::TIER_PROVISIONAL == TIER_O3 && relax_backend::rir::split_unwind_region(trailer, n as u32).is_none() {
                 im.failed += 1;
                 continue;
             }
@@ -2155,11 +2155,12 @@ impl Linker {
         let hot_first = !relax_backend::stats::opt_env_off("-hotimage");
         for pass in [true, false] {
             for e in layout.iter_mut() {
-                if (hot_first && (im.slots[e.0].tier == super::TIER_O3) != pass) || (!hot_first && !pass) {
+                let is_o3_tier = im.slots[e.0].tier & !super::TIER_PROVISIONAL == super::TIER_O3;
+                if (hot_first && is_o3_tier != pass) || (!hot_first && !pass) {
                     continue;
                 }
                 // O3 code starts on a fetch line (jit::hot_align), the rest 16-aligned
-                let a = if im.slots[e.0].tier == super::TIER_O3 { crate::jit::hot_align() as usize } else { 16 };
+                let a = if is_o3_tier { crate::jit::hot_align() as usize } else { 16 };
                 e.2 = (total + a - 1) & !(a - 1);
                 total = e.2 + e.3;
             }
@@ -2261,8 +2262,12 @@ impl Linker {
             for &a in makes.get(k).map_or(&[][..], |v| v.as_slice()) {
                 u.note_vtable_maker(a, id);
             }
+            let is_standin_o3 = tier == (TIER_O3 | super::TIER_PROVISIONAL);
             let c = self.cache();
             c.linked.insert(id);
+            if is_standin_o3 {
+                c.standin_o3_linked.insert(id);
+            }
             // the entry it was linked from only while that entry is still the image's payload: a
             // replaced one (its crates as the image has them, the code here theirs) is not this
             // code -- image_entry must not take it as valid for the next image on this link, nor
@@ -2278,11 +2283,22 @@ impl Linker {
                     }
                 }
             }
-            let verdict = if tier == TIER_O3 { TierVerdict::None } else { c.tier_verdict_key(entry) };
-            let provisional = (tier & super::TIER_PROVISIONAL != 0).then(|| super::tier_level(tier));
+            let verdict = if tier == TIER_O3 {
+                TierVerdict::None
+            } else if is_standin_o3 {
+                // Provisional stand-in O3 keeps its call counter armed unless an earlier run
+                // explicitly parked it, so hot calls still promote to full PGO O3.
+                match c.tier_verdict_key(entry) {
+                    TierVerdict::None => TierVerdict::Queued(0),
+                    v => v,
+                }
+            } else {
+                c.tier_verdict_key(entry)
+            };
+            let provisional = (!is_standin_o3 && tier & super::TIER_PROVISIONAL != 0).then(|| super::tier_level(tier));
             let level = tier & !super::TIER_PROVISIONAL;
             let refs = crate::jit::CodeRefs::new(refs);
-            out.push(PrelinkedSlot { id, at: at + off as u64, len: n as u32, trailer, pc, inlined, kept, o3: tier == TIER_O3, guards: if live { std::mem::take(&mut guards[k]) } else { Vec::new() }, refs, o2: level == TIER_O2, base: level == TIER_BASE, provisional, kind, verdict, digest });
+            out.push(PrelinkedSlot { id, at: at + off as u64, len: n as u32, trailer, pc, inlined, kept, o3: tier == TIER_O3, guards: if live { std::mem::take(&mut guards[k]) } else { Vec::new() }, refs, o2: level == TIER_O2 || is_standin_o3, base: level == TIER_BASE, provisional, kind, verdict, digest });
         }
         out
     }
