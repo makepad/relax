@@ -333,7 +333,7 @@ pub fn why_hung(req: &Req, out: &mut Out) {
                     }
                 }
             }
-            count.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            count.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             let hot: Vec<String> = count.iter().take(3).map(|(k, n)| format!("{} ({} of {} samples)", super::short(k, 160), n, tops.len())).collect();
             findings.push(("busy", format!("main runs ({}% CPU over {} ms): {}", busy, probe, hot.join("; "))));
         } else {
@@ -445,7 +445,7 @@ pub fn why_hung(req: &Req, out: &mut Out) {
         let top = syms[i].iter().find(|f| f.module.starts_with("jit")).or(syms[i].first()).map(|f| super::short(&f.name, 60)).unwrap_or_default();
         others.push(format!("{} {} {} {}%: {}", c.t.name, super::tid_label(c.t.os_id), c.t.state, cpu(c), top));
     }
-    others.sort();
+    others.sort_unstable();
     let shown: Vec<String> = others.iter().take(40).map(|s| json_str(s)).collect();
     out.line(&format!("{{\"other_threads\":[{}],\"more\":\"stacks thread=<id>\"}}", shown.join(",")));
 }

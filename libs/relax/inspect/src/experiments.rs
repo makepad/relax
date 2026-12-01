@@ -132,7 +132,7 @@ fn measure(lo: u64, hi: u64, secs: f64, hz: u64, ev: super::prof::Ev, self_only:
 
 fn median(v: &[f64]) -> f64 {
     let mut s = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    s.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     if s.is_empty() {
         0.0
     } else if s.len() % 2 == 1 {
@@ -339,7 +339,7 @@ pub fn cmd_ab(req: &Req, out: &mut Out) {
     for n in notes {
         out.line(&format!("note: {}", n));
     }
-    out.line(&format!("note: {}", super::reliability::line(true)));
+    out.line(&format!("note: {}", crate::report::reliability::line(true)));
     out.line(&format!("more: asm @{} vs=rustc  remarks @{}  versions @{}", id, id, id));
 }
 

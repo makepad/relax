@@ -48,7 +48,6 @@ static SITES: Mutex<Vec<std::sync::Arc<Site>>> = Mutex::new(Vec::new());
 static GROUPS: Mutex<Vec<(u32, u32, Vec<u32>, String)>> = Mutex::new(Vec::new());
 static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
 
-
 /// Are any counters installed (count groups or injected probes)? Cheap: a frame log asks it
 /// at each frame's start.
 pub fn any_counters() -> bool {
@@ -471,7 +470,7 @@ pub fn closest(u: &crate::jit::Unit, query: &str) -> String {
     if let Some((file, _)) = q.rsplit_once(':').filter(|(f, l)| !f.ends_with(':') && l.parse::<u32>().is_ok()) {
         let base = file.rsplit('/').next().unwrap_or(file);
         let mut files: Vec<String> = u.prog.file_paths.iter().filter(|p| p.ends_with(base)).map(|p| p.to_string()).collect();
-        files.sort();
+        files.sort_unstable();
         files.dedup();
         if files.iter().any(|p| p.ends_with(file)) {
             return "; the file is loaded but no fn with code spans that line (a fn not called yet has none)".into();
@@ -524,7 +523,7 @@ pub fn closest(u: &crate::jit::Unit, query: &str) -> String {
             break;
         }
     }
-    best.sort_by(|a, b| (a.0, a.1, !a.3).cmp(&(b.0, b.1, !b.3)).then(a.2.len().cmp(&b.2.len())));
+    best.sort_unstable_by(|a, b| (a.0, a.1, !a.3).cmp(&(b.0, b.1, !b.3)).then(a.2.len().cmp(&b.2.len())).then_with(|| a.2.cmp(&b.2)));
     let n = best.len();
     let shown: Vec<String> = best.iter().take(6).map(|(_, _, name, live)| if *live { name.clone() } else { format!("{} (not called yet: no code)", name) }).collect();
     if shown.is_empty() {
@@ -1679,8 +1678,6 @@ fn site_letter(k: Kind) -> &'static str {
     }
 }
 
-// ------------------------------------------------------------------ commands
-
 /// `count <fn> [time=1]` | `break <fn>|<file>:<line>` | `probes` | `rm <group|all>` |
 /// `continue [K<n>|all]` | `pause` | `resume`
 pub fn cmd(req: &Req, out: &mut Out) {
@@ -1808,7 +1805,6 @@ pub fn cmd(req: &Req, out: &mut Out) {
         _ => out.err("unknown probe command"),
     }
 }
-
 
 #[cfg(test)]
 mod name_tests {

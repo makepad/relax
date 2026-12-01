@@ -656,11 +656,11 @@ impl Dbg {
                     v.push((a, b, ci));
                 }
             }
-            v.sort();
+            v.sort_unstable();
             self.cu_ranges = Some(v);
         }
         let mut out: Vec<usize> = self.cu_ranges.as_ref().unwrap().iter().filter(|r| r.0 < hi && r.1 > lo).map(|r| r.2).collect();
-        out.sort();
+        out.sort_unstable();
         out.dedup();
         out
     }

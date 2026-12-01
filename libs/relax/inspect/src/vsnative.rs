@@ -288,7 +288,7 @@ mod imp {
         let per_s = |w: u64, t: f64| w as f64 / t.max(0.01);
         let (tj, tn) = (run.secs, secs);
         let mut keys: Vec<String> = jit_fn.keys().chain(nat_fn.keys()).cloned().collect();
-        keys.sort();
+        keys.sort_unstable();
         keys.dedup();
         let mut rows: Vec<(f64, String)> = keys
             .iter()
@@ -312,7 +312,7 @@ mod imp {
                 )
             })
             .collect();
-        rows.sort_by(|a, b| b.0.abs().partial_cmp(&a.0.abs()).unwrap_or(std::cmp::Ordering::Equal));
+        rows.sort_unstable_by(|a, b| b.0.abs().partial_cmp(&a.0.abs()).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
         let unit = match ev {
             crate::prof::Ev::Cpu => "CPU samples",
             e => e.name(),
@@ -340,7 +340,7 @@ mod imp {
         for p in partial.iter().chain(run.notes.iter()) {
             out.line(&format!("note: {}", p));
         }
-        out.line(&format!("note: {}", crate::inspect::reliability::line(true)));
+        out.line(&format!("note: {}", crate::report::reliability::line(true)));
         out.line("more: asm <fn> vs=rustc  asm top vs=rustc  counters");
     }
 
@@ -474,12 +474,12 @@ mod stacks {
         let gap = jr - nr;
         let tier_of = |k: &str| jt.get(k).map(|m| {
             let mut v: Vec<(&String, &u64)> = m.iter().collect();
-            v.sort_by(|a, b| b.1.cmp(a.1));
+            v.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
             let t: u64 = v.iter().map(|x| *x.1).sum();
             v.iter().take(2).map(|(n, c)| if **c == t { n.to_string() } else { format!("{} {}%", n, **c * 100 / t.max(1)) }).collect::<Vec<_>>().join(" ")
         }).unwrap_or_else(|| "-".into());
         let mut srows: Vec<(f64, String)> = js.keys().chain(ns.keys()).map(|k| (js.get(k).copied().unwrap_or(0.0) / tj - ns.get(k).copied().unwrap_or(0.0) / tn, k.clone())).collect();
-        srows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        srows.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
         srows.dedup_by(|a, b| a.1 == b.1);
         out.line(&format!(
             "JIT {:.1} {} vs native {:.1} {} under {} ({:.2}x, gap {:+.1} {}); biggest self-time gap: {}",
@@ -492,7 +492,7 @@ mod stacks {
         out.line("|---|---|---|---:|---:|---:|---:|");
         let owner_of = |k: &str| owners.get(k).map(|m| {
             let mut v: Vec<(&String, &f64)> = m.iter().collect();
-            v.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(b.0)));
+            v.sort_unstable_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(b.0)));
             let t: f64 = v.iter().map(|x| *x.1).sum();
             v.iter().take(2).map(|(d, w)| if **w == t { d.to_string() } else { format!("{} {:.0}%", d, **w * 100.0 / t.max(1e-9)) }).collect::<Vec<_>>().join("; ")
         }).unwrap_or_else(|| "-".into());
@@ -506,7 +506,7 @@ mod stacks {
             out.line(&format!("native slower: {}", neg.join(", ")));
         }
         let mut irows: Vec<(f64, String)> = ji.keys().chain(ni.keys()).map(|k| (ji.get(k).copied().unwrap_or(0.0) / tj - ni.get(k).copied().unwrap_or(0.0) / tn, k.clone())).collect();
-        irows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+        irows.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
         irows.dedup_by(|a, b| a.1 == b.1);
         out.line("");
         out.line(&format!("inclusive time per fn ({}): the call trees the gap sits in", unit));
@@ -532,7 +532,7 @@ mod stacks {
             out.line(&format!("merged call tree to depth {} (JIT | native | delta, {}; rows with |delta| >= {})", depth, unit, min));
             fn walk(tree: &HashMap<Vec<String>, (f64, f64)>, path: &mut Vec<String>, depth: usize, min: f64, out: &mut Out) {
                 let mut kids: Vec<(&Vec<String>, &(f64, f64))> = tree.iter().filter(|(p, _)| p.len() == path.len() + 1 && p[..path.len()] == path[..]).collect();
-                kids.sort_by(|a, b| (b.1 .0 - b.1 .1).abs().partial_cmp(&(a.1 .0 - a.1 .1).abs()).unwrap_or(std::cmp::Ordering::Equal));
+                kids.sort_unstable_by(|a, b| (b.1 .0 - b.1 .1).abs().partial_cmp(&(a.1 .0 - a.1 .1).abs()).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(b.0)));
                 for (p, v) in kids {
                     if (v.0 - v.1).abs() < min {
                         continue;
@@ -647,7 +647,7 @@ mod stacks {
         for p in partial.iter().chain(run.notes.iter()) {
             out.line(&format!("note: {}", p));
         }
-        out.line(&format!("note: {}", crate::inspect::reliability::line(true)));
+        out.line(&format!("note: {}", crate::report::reliability::line(true)));
     }
 
     /// (user ms, system ms, voluntary switches, involuntary switches) of thread `tid` of `pid` so far.
@@ -677,7 +677,7 @@ mod stacks {
             let name = std::fs::read_to_string(format!("/proc/{}/task/{}/comm", pid, t)).unwrap_or_default().trim().to_string();
             (cpu(t).saturating_sub(c0), t.parse().unwrap_or(0), name)
         }).collect();
-        v.sort_by(|x, y| y.0.cmp(&x.0));
+        v.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
         v.into_iter().take(n).map(|x| (x.1, x.2)).collect()
     }
 
@@ -794,7 +794,7 @@ mod stacks {
         for p in partial.iter().chain(run.notes.iter()).chain(notes.iter()) {
             out.line(&format!("note: {}", p));
         }
-        out.line(&format!("note: {}", crate::inspect::reliability::line(true)));
+        out.line(&format!("note: {}", crate::report::reliability::line(true)));
         out.line("more: asm <fn> vs=rustc  asm top vs=rustc  prof view=tree");
     }
 }

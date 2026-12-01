@@ -1,6 +1,7 @@
 //! makepad inspect's analysis side: the command router (server.rs), the commands that read and
-//! measure a running program (`asm`, `prof`, `vsnative`, `eval`, `ab`, `writes`) and the client
-//! (`makepad inspect`). The runtime half (the endpoint, events, ledgers and recorders the JIT
+//! measure a running program (`asm`, `prof`, `vsnative`, `eval`, `ab`, `writes`), the reports
+//! over what the runtime records (report/: `heap`, `timeline`, `why-tier`, `versions`, recordings
+//! and the `prof` stream among them) and the client (`makepad inspect`). The runtime half (the endpoint, events, ledgers and recorders the JIT
 //! writes into) is `relax_compiler::inspect`; [`install`] plugs this crate into it. Nothing here
 //! is an input of the compiler's code generation.
 
@@ -31,7 +32,7 @@ macro_rules! print {
 // the moved modules name the runtime as they did inside it: `crate::jit`, `super::codever`
 pub(crate) use relax_compiler::*;
 pub(crate) use relax_compiler::inspect::{
-    asm_plain, cfi, codever, events, heap, instrument, patches, reliability, remarks, symbols, threads, timeline, vars,
+    asm_plain, cfi, codever, events, heap, instrument, mem, patches, pstream, remarks, symbols, threads, timeline, vars,
 };
 pub(crate) use relax_compiler::inspect::{
     capture_all, display_name, frame_json, host_file_query, is_inspect_thread, is_program_frame, is_program_main, is_std_fn, json_str,
@@ -39,6 +40,7 @@ pub(crate) use relax_compiler::inspect::{
 };
 pub(crate) use server::schema;
 pub(crate) use relax_compiler::inspect::Frame;
+pub(crate) use relax_compiler::inspect::{host_query, sample, AGENT, APP};
 
 /// The runtime modules some of whose items reach this crate through `relax_compiler::inspect::host`.
 macro_rules! mounted {
@@ -64,6 +66,7 @@ pub mod natbin;
 mod pf;
 mod prof;
 mod replay;
+mod report;
 mod server;
 mod vsnative;
 mod watch;
@@ -75,6 +78,9 @@ static SERVER: relax_compiler::inspect::Server = relax_compiler::inspect::Server
     watch_waiting: watch::waiting,
     watch_code_installed: watch::code_installed,
     watch_note_sites: watch::note_sites,
+    analyse_hitch: report::timeline::analyse,
+    services: report::pstream::register,
+    record: report::flightrec::save,
     reset_statics,
 };
 
@@ -86,6 +92,7 @@ pub fn install() {
 
 /// What this crate holds of a run, as a fresh process has it (`run_end`).
 unsafe fn reset_statics() {
+    report::reset_statics();
     server::reset_statics();
     watch::reset_statics();
 }

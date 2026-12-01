@@ -425,7 +425,7 @@ fn read(up: *mut crate::jit::Unit, w: &Watch, n: usize, out: &mut Out) {
         let u = unsafe { &*up };
         let mut rows = vec![format!("{{\"watch\":\"W{}\",\"field\":{},\"writes\":{},\"writer_sites\":{}}}", w_id, json_str(&w_what), hits, sites.len())];
         let mut ss = sites.clone();
-        ss.sort_by(|a, b| b.2.cmp(&a.2));
+        ss.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
         for (slot, pos, n, last) in ss {
             let f = if slot != u32::MAX && (slot as usize) < u.fns.len() { u.fns[slot as usize].name.to_string() } else { String::new() };
             rows.push(format!("{{\"site\":{},\"fn\":{},\"writes\":{},\"last_value\":{}}}", json_str(&site_text(u, pos)), json_str(&short(&f, 140)), n, json_str(&last)));

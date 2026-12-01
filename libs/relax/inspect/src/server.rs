@@ -2,7 +2,7 @@
 //! JIT, owner and edits. The runtime's endpoint hands each request line here ([`crate::install`]).
 
 use crate::inspect::*;
-use crate::{asm, eval, experiments, prof, vsnative, watch};
+use crate::{asm, eval, experiments, prof, report, vsnative, watch};
 use relax_session::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -245,54 +245,54 @@ pub(crate) fn dispatch_command(req: &Req, out: &mut Out) {
             let s = snapshot::capture(req.get("why").unwrap_or("inspect capture"));
             out.line(&format!("{{\"cause\":{},\"path\":{}}}", json_str(&s.cause), json_str(&s.path.display().to_string())));
         }
-        "memory" => mem::cmd_memory(req, out),
+        "memory" => report::mem::cmd_memory(req, out),
         "prof" => prof::cmd_prof(req, out),
-        "timeline" => timeline::cmd_timeline(req, out),
-        "hitch" => timeline::cmd_hitch(req, out),
-        "rec" => flightrec::cmd(req, out),
-        "engine-requests" => engine_req::cmd_requests(req, out),
-        "engine-reply" => engine_req::cmd_reply(req, out),
+        "timeline" => report::timeline::cmd_timeline(req, out),
+        "hitch" => report::timeline::cmd_hitch(req, out),
+        "rec" => report::flightrec::cmd(req, out),
+        "engine-requests" => report::engine_req::cmd_requests(req, out),
+        "engine-reply" => report::engine_req::cmd_reply(req, out),
         // question-shaped aliases (DESIGN.md §2.1)
-        "frame" => timeline::cmd_timeline(&shifted(req, "frame"), out),
-        "frames" => timeline::cmd_timeline(&shifted(req, "frames"), out),
-        "contention" => timeline::cmd_timeline(&shifted(req, "waits"), out),
+        "frame" => report::timeline::cmd_timeline(&shifted(req, "frame"), out),
+        "frames" => report::timeline::cmd_timeline(&shifted(req, "frames"), out),
+        "contention" => report::timeline::cmd_timeline(&shifted(req, "waits"), out),
         "top" => match req.get("by").unwrap_or("time") {
             "time" | "cpu" => prof::cmd_prof(req, out),
-            "alloc" | "bytes" | "live" | "churn" => heap::cmd_heap(&shifted(&with_by(req), "top"), out),
+            "alloc" | "bytes" | "live" | "churn" => report::heap::cmd_heap(&shifted(&with_by(req), "top"), out),
             b => out.err(&format!("top by={}: time | alloc | bytes | live | churn", b)),
         },
         "path" => match req.pos.first().map(|p| p.chars().next().unwrap_or(' ')) {
-            Some('H') | Some('R') => heap::cmd_heap(&shifted(req, "path"), out),
+            Some('H') | Some('R') => report::heap::cmd_heap(&shifted(req, "path"), out),
             _ => out.err("path <H<n>|R<n>>: heap stacks (frame ids: `frame <n>`)"),
         },
         "why-slow" => prof::cmd_why_slow(req, out),
-        "mem" => mem::cmd_mem(req, out),
-        "diff" => mem::cmd_diff(req, out),
-        "heap" => heap::cmd_heap(req, out),
+        "mem" => report::mem::cmd_mem(req, out),
+        "diff" => report::mem::cmd_diff(req, out),
+        "heap" => report::heap::cmd_heap(req, out),
         "vms" => cmd_vms(out),
-        "versions" => codever::cmd_versions(req, out),
-        "code" => codever::cmd_code(req, out),
-        "why-tier" => tierlog::cmd_why_tier(req, out),
-        "cache" => codever::cmd_cache(req, out),
+        "versions" => report::codever::cmd_versions(req, out),
+        "code" => report::codever::cmd_code(req, out),
+        "why-tier" => report::tierlog::cmd_why_tier(req, out),
+        "cache" => report::codever::cmd_cache(req, out),
         "asm" => asm::cmd_asm(req, out),
-        "remarks" => remarks::cmd_remarks(req, out),
-        "counters" => counters::cmd_counters(req, out),
+        "remarks" => report::remarks::cmd_remarks(req, out),
+        "counters" => report::counters::cmd_counters(req, out),
         "ab" => experiments::cmd_ab(req, out),
         "vsnative" => vsnative::cmd_vsnative(req, out),
-        "tier" => codever::cmd_tier(req, out),
+        "tier" => report::codever::cmd_tier(req, out),
         // Host-native providers outlive app domains and never enter program code.
         _ if cmd_host_provided(req, out) => {},
         // Commands the program registered (`relax_register_inspect`), scoped to its domain.
         c if program_provides(c) => cmd_provided(req, out),
-        "probe" => probes::cmd(req, out),
+        "probe" => report::probes::cmd(req, out),
         "writes" => watch::cmd(req, out),
         "eval" => eval::cmd_eval(req, out),
         "static" => eval::cmd_static(req, out),
         "locals" => eval::cmd_locals(req, out),
-        "watch" => events::cmd_watch(req, out),
+        "watch" => report::events::cmd_watch(req, out),
         "events" => events::cmd_events(req, out),
         "test-results" => crate::harness::live::cmd_results(req, out),
-        "panics" => events::cmd_panics(out),
+        "panics" => report::events::cmd_panics(out),
         "stale" => crate::stale::cmd(req, out),
         "resume" if !req.pos.is_empty() => events::cmd_resume(req, out),
         "count" | "break" | "restartable" | "probes" | "rm" | "continue" | "pause" | "resume" => instrument::cmd(req, out),
@@ -806,7 +806,7 @@ fn cmd_owner(req: &Req, out: &mut Out) {
             json_str(&name), CLASS_NAMES[*class as usize % CLASSES], f(SITE_REQS), ms(f(SITE_NS)), max, f(SITE_LONG_N), hist.join(","), ms(f(SITE_PUMP_NS)), pair(f(SITE_BEHIND_N), f(SITE_BEHIND_NS))
         )));
     }
-    rows.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    rows.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.cmp(&b.2)));
     let n = req.num("n", 10) as usize;
     out.line(&format!("{{\"holds\":\"per request site: services n, owner ms, services by length in ms (hist_ms), main's program/publish requests queued behind it after the first present [n, ms]; most main_behind first, then owner ms\",\"sites\":{},\"shown\":{}}}", rows.len(), rows.len().min(n)));
     for r in rows.into_iter().take(n) {
@@ -824,7 +824,7 @@ fn cmd_owner(req: &Req, out: &mut Out) {
         let max = if was.is_none() { format!(",\"max_ms\":{}", ms(a[3])) } else { String::new() };
         pumps.push((f(1), format!("{{\"wait\":{},\"in\":{},\"n\":{},\"ms\":{},\"serving_ms\":{}{}}}", json_str(&loc_name(*site)), json_str(&if rs.is_null() { "between requests".to_string() } else { loc_name(*rs) }), f(0), ms(f(1)), ms(f(2)), max)));
     }
-    pumps.sort_by(|a, b| b.0.cmp(&a.0));
+    pumps.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     out.line(&format!("{{\"waits\":\"the owner's waits inside requests by wait site and request site: n, ms, of it serving Job/Publish requests (serving_ms)\",\"sites\":{},\"shown\":{}}}", pumps.len(), pumps.len().min(n)));
     for r in pumps.into_iter().take(n) {
         out.line(&r.1);

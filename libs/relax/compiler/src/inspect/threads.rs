@@ -697,7 +697,7 @@ mod imp {
             let syscall = read_syscall(tid);
             out.push(Thread { os_id: tid, handle: 0, name, state, cpu_ns, pri: None, stack: (0, 0), syscall });
         }
-        out.sort_by_key(|t| t.os_id);
+        out.sort_unstable_by_key(|t| t.os_id);
         out
     }
 
@@ -1430,7 +1430,7 @@ mod imp {
         unsafe {
             let _ = CloseHandle(snap);
         }
-        out.sort_by_key(|t| t.os_id);
+        out.sort_unstable_by_key(|t| t.os_id);
         out
     }
 

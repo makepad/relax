@@ -86,7 +86,6 @@ fn active_entry(id: u32) -> Option<bool> {
     a.binary_search_by_key(&id, |x| x.0).ok().map(|k| a[k].1)
 }
 
-
 /// Is slot `id` instrumented now? (O3 / O2 installs keep its instruments)
 pub fn active(id: u32) -> bool {
     active_entry(id).is_some()
@@ -126,7 +125,7 @@ pub fn owner_slots(owner: Owner) -> Vec<(u32, &'static str, u64)> {
             Some((*id, role, s.before))
         })
         .collect();
-    v.sort();
+    v.sort_unstable();
     v
 }
 

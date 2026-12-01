@@ -177,7 +177,7 @@ fn refresh_index() {
             Some(Module { lo, hi: lo + size, funcs, n })
         })
         .collect();
-    mods.sort_by_key(|m| m.lo);
+    mods.sort_unstable_by_key(|m| m.lo);
     let cur = INDEX.load(Acquire);
     if !cur.is_null() {
         let old = unsafe { &*cur };

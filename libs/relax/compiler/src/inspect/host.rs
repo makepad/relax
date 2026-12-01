@@ -13,6 +13,55 @@ pub mod harness {
 pub mod jit {
     use crate::jit::Unit;
 
+    pub use crate::jit::CodeKind;
+
+    /// installed code bytes and installs by source, named by [`grow_names`]
+    pub fn code_growth() -> &'static [std::sync::atomic::AtomicU64; 5] {
+        &crate::jit::CODE_GROWTH
+    }
+    pub fn code_installs() -> &'static [std::sync::atomic::AtomicU64; 5] {
+        &crate::jit::CODE_INSTALLS
+    }
+    pub fn grow_names() -> &'static [&'static str; 5] {
+        &crate::jit::GROW_NAMES
+    }
+    pub fn pgo_min_work() -> u64 {
+        crate::jit::PGO_MIN_WORK
+    }
+    pub fn slot_word(u: &Unit, id: u32) -> u64 {
+        crate::jit::slot_word(u, id)
+    }
+    pub fn slot_name(id: u32) -> Option<String> {
+        crate::jit::slot_name(id)
+    }
+    pub fn tier_explain(u: &Unit, id: u32) -> (String, Vec<(String, String)>) {
+        crate::jit::tier_explain(u, id)
+    }
+    pub fn tier_stuck(u: &Unit) -> Vec<(u32, String)> {
+        crate::jit::tier_stuck(u)
+    }
+    pub fn tier_stuck_reasons(stuck: &[(u32, String)]) -> Vec<(String, Vec<u32>)> {
+        crate::jit::tier_stuck_reasons(stuck)
+    }
+    pub fn tier_uncounted(u: &Unit) -> Vec<(u32, bool)> {
+        crate::jit::tier_uncounted(u)
+    }
+    /// the slot's key in the code cache (None: no cache)
+    pub fn inspect_key(c: &mut crate::cache::CacheCell, u: &Unit, id: u32) -> Option<u128> {
+        c.inspect_key(u, id)
+    }
+    pub fn lean_report(u: &Unit) -> Option<&str> {
+        u.lean_report()
+    }
+    pub fn plain_twin_of(u: &Unit, id: u32) -> Option<u32> {
+        u.plain_twin_of(id)
+    }
+    pub fn version_stats(u: &Unit, n: usize) -> (u64, Vec<(u32, u32, &str)>) {
+        u.version_stats(n)
+    }
+    pub fn window_line(u: &Unit) -> String {
+        u.window_line()
+    }
     pub fn in_jit_code(pc: u64) -> bool {
         crate::jit::in_jit_code(pc)
     }

@@ -213,7 +213,7 @@ mod imp {
                 (c1.saturating_sub(c0), c1, k)
             })
             .collect();
-        order.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
         let moved = order.iter().filter(|x| x.0 > 0).count();
         (order.into_iter().map(|x| x.2).collect(), moved)
     }
@@ -618,7 +618,7 @@ fn report(run: &Run, n: usize, save: bool, out: &mut Out) {
             None => per.push((s.os_id, 1)),
         }
     }
-    per.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    per.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let tname = |id: u64| run.threads.iter().find(|t| t.os_id == id).map(|t| t.name.clone()).unwrap_or_default();
     // CPU time per thread from the OS counters over the window (samples are weighted by CPU
     // time, but their count is not the CPU time: the sampler backs off on idle threads)
@@ -629,7 +629,7 @@ fn report(run: &Run, n: usize, save: bool, out: &mut Out) {
     };
     out.line(&format!("{{\"window_s\":{:.2},\"hz\":{},\"samples\":{}}}", run.secs, run.hz, run.samples.len()));
     let mut by_cpu: Vec<(u64, f64, usize)> = run.threads.iter().map(|t| (t.os_id, cpu_ms(t.os_id), per.iter().find(|x| x.0 == t.os_id).map_or(0, |x| x.1))).filter(|x| x.1 >= 1.0 || x.2 > 0).collect();
-    by_cpu.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(b.2.cmp(&a.2)));
+    by_cpu.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
     let threads: Vec<String> = by_cpu
         .iter()
         .take(12)
@@ -657,7 +657,7 @@ fn report(run: &Run, n: usize, save: bool, out: &mut Out) {
             None => act.push((a, 1)),
         }
     }
-    act.sort_by(|a, b| b.1.cmp(&a.1));
+    act.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let a: Vec<String> = act.iter().map(|(k, c)| format!("{}:{:.1}", json_str(k), *c as f64 * 100.0 / total as f64)).collect();
     out.line(&format!("{{\"activity_pct\":{{{}}}}}", a.join(",")));
     // self and total by fn
@@ -686,7 +686,7 @@ fn report(run: &Run, n: usize, save: bool, out: &mut Out) {
         }
     }
     let mut top: Vec<(&String, &usize)> = selfc.iter().collect();
-    top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    top.sort_unstable_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     for (k, c) in top.iter().take(n) {
         let line = at.get(*k).and_then(|m| m.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))).map(|(l, lc)| format!(",\"hottest_line\":{},\"line_pct\":{:.0}", json_str(l), *lc as f64 * 100.0 / **c as f64)).unwrap_or_default();
         // the frame's own fields: the fn, its code (tier), its slot and, for an inlined copy, the
@@ -710,7 +710,7 @@ fn report(run: &Run, n: usize, save: bool, out: &mut Out) {
     }
     out.line(&format!("{{\"fns_not_shown\":{},\"not_shown_self_pct\":{:.1}}}", top.len().saturating_sub(n), top.iter().skip(n).map(|x| *x.1).sum::<usize>() as f64 * 100.0 / total as f64));
     let mut tops: Vec<(&String, &usize)> = totc.iter().filter(|x| *x.1 * 100 >= total * 10).collect();
-    tops.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    tops.sort_unstable_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     let t: Vec<String> = tops.iter().take(n).map(|(k, c)| format!("[{:.1},{}]", **c as f64 * 100.0 / total as f64, json_str(&short(k, 120)))).collect();
     out.line(&format!("{{\"inclusive_pct_over_10\":[{}]}}", t.join(",")));
     if save {
@@ -760,7 +760,7 @@ fn off_cpu_stacks(os_id: u64) -> (Vec<(String, usize)>, usize) {
         }
         crate::run_threads::sleep(std::time::Duration::from_millis(15));
     }
-    seen.sort_by(|a, b| b.1.cmp(&a.1));
+    seen.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     (seen, caps_n)
 }
 
@@ -830,7 +830,7 @@ pub fn cmd_why_slow(req: &Req, out: &mut Out) {
         findings.push((main_cpu_ms - 0.002, format!("main's hottest program fn (with the code inlined into it): {} {:.0} ms = {:.0}% of main's CPU", n, *c as f64 * ms_per, *c as f64 * 100.0 / main_samples.len().max(1) as f64)));
     }
     let mut hv: Vec<(String, usize)> = hot.into_iter().collect();
-    hv.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    hv.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     for (k, c) in hv.iter().take(5) {
         findings.push((*c as f64 * ms_per, format!("main hot: {} ({:.0} ms)", short(k, 200), *c as f64 * ms_per)));
     }
@@ -864,7 +864,7 @@ pub fn cmd_why_slow(req: &Req, out: &mut Out) {
             findings.push((main_cpu_ms - 0.001, format!("main off CPU {:.0}% of the time ({:.0} ms); its stack then ({} of {} captures): {}", off * 100.0 / wall_ms.max(1.0), off, c, caps_n, short(k, 240))));
         }
     }
-    findings.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    findings.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
     for (i, (_, f)) in findings.iter().take(req.num("n", 12) as usize).enumerate() {
         out.line(&format!("{{\"rank\":{},\"finding\":{}}}", i + 1, json_str(f)));
     }

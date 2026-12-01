@@ -194,7 +194,7 @@ pub fn capture(why: &str) -> Snapshot {
     // Keep every bounded ring, including stall samples. Their naming has a 3 s owner queue
     // wait, so it starts beside the sections and gets a bounded remaining wait after them.
     let rec_path = recording.display().to_string();
-    let (rec, _) = start(move || match super::flightrec::save(0, super::flightrec::Why::Asked, Some(&rec_path), true) {
+    let (rec, _) = start(move || match super::hooks::record(0, super::flightrec::Why::Asked, Some(&rec_path), true) {
         Ok(_) => String::new(), Err(e) => format!("{e}\n"),
     });
     let pending: Vec<_> = COMMANDS.iter().map(|&cmd| (cmd, start(move || answer(cmd)))).collect();
@@ -223,7 +223,7 @@ pub fn capture(why: &str) -> Snapshot {
 fn prune(dir: &Path) {
     let Ok(files) = std::fs::read_dir(dir) else { return };
     let mut reports: Vec<_> = files.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|s| s == "txt")).collect();
-    reports.sort();
+    reports.sort_unstable();
     let old = reports.len().saturating_sub(40);
     for path in reports.into_iter().take(old) {
         let _ = std::fs::remove_file(path.with_extension("mkpf"));
@@ -245,7 +245,7 @@ pub fn keep_file(src: &Path, what: &str) -> std::io::Result<PathBuf> {
     std::fs::copy(src, &path)?;
     if let Ok(files) = std::fs::read_dir(&dir) {
         let mut kept: Vec<_> = files.flatten().map(|f| f.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix))).collect();
-        kept.sort();
+        kept.sort_unstable();
         let old = kept.len().saturating_sub(20);
         for p in kept.into_iter().take(old) {
             let _ = std::fs::remove_file(p);

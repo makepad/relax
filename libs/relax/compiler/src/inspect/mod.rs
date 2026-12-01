@@ -18,7 +18,6 @@ pub mod backtrace;
 pub mod cfi;
 pub mod client;
 pub mod codever;
-pub mod counters;
 pub mod engine_req;
 pub mod eval;
 pub mod events;
@@ -42,7 +41,6 @@ pub mod natbin;
 pub mod patches;
 pub mod probes;
 pub mod pstream;
-pub mod reliability;
 pub mod remarks;
 pub mod run_view;
 pub mod sample;
@@ -185,7 +183,7 @@ pub fn start(app: &str) {
     // the same events for an observer that is not a watcher (devhub): a parked panic waits
     // for it to decide, but reading the events never arms the detectors a watcher pays for
     endpoint.register("observe", 1, makepad_remote::watch::service_with(endpoint.ring().clone(), events::observer_opened, events::observer_closed));
-    pstream::register(&endpoint);
+    hooks::services(&endpoint);
     serve_first_services(&endpoint);
     for (name, version, factory) in HOST_SERVICES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         endpoint.register(name, *version, factory.clone());
@@ -215,7 +213,6 @@ pub fn start(app: &str) {
     }
     heap::start_at_load();
 }
-
 
 fn dispatch(req: &Req, out: &mut Out) {
     let Some(_at_the_run) = crate::run_threads::request(makepad_remote::cmd::asker_pid() == std::process::id()) else {
@@ -958,7 +955,7 @@ pub fn cmd_stacks(req: &Req, out: &mut Out) {
     // runtime threads, not the program's. (Sorted by its live capture, the parked thread -- in its
     // fault handler, no JIT frame -- came after every runtime thread: `stale` answered 10 of its
     // 16 KB before it, and a few busy compile threads more cut it.)
-    groups.sort_by_key(|g| (parked[g.1[0]].is_none(), !frames[g.1[0]].iter().any(|&pc| crate::jit::in_jit_code(pc))));
+    groups.sort_unstable_by_key(|g| (parked[g.1[0]].is_none(), !frames[g.1[0]].iter().any(|&pc| crate::jit::in_jit_code(pc)), g.1[0]));
     for (key, members) in &groups {
         let names: Vec<String> = members.iter().map(|&i| json_str(&format!("{} ({})", caps[i].t.name, tid_label(caps[i].t.os_id)))).collect();
         let c = &caps[members[0]];
@@ -1439,7 +1436,6 @@ fn wait_left() {
     crate::zone_alloc::domain::after_wait();
     crate::waits::leave();
 }
-
 
 /// What this module holds of a run, as a fresh process has it (`run_end`). Nothing of the run is left that could see it.
 pub(crate) unsafe fn reset_statics() {

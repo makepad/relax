@@ -79,7 +79,7 @@ fn refresh_index() {
     }
     let mut mods: Vec<Module> = Vec::new();
     unsafe { dl_iterate_phdr(cb, &mut mods as *mut Vec<Module> as *mut u8) };
-    mods.sort_by_key(|m| m.lo);
+    mods.sort_unstable_by_key(|m| m.lo);
     INDEX.store(Box::into_raw(Box::new(Index { mods })), Release);
 }
 
@@ -779,8 +779,8 @@ impl Foreign {
         if mods.is_empty() {
             return Err(format!("process {}: no mapped file with CFI", pid));
         }
-        mods.sort_by_key(|m| m.lo);
-        files.sort_by_key(|f| f.0);
+        mods.sort_unstable_by_key(|m| m.lo);
+        files.sort_unstable_by_key(|f| f.0);
         Ok(Foreign { mods, _bytes: bytes, files })
     }
 

@@ -6,7 +6,7 @@
 //!   come from proc_pid_rusage (rusage_info v4), summed over all its threads.
 //! Per-fn and per-instruction event counts are sampling: `asm <fn> ev=cycles`, `asm top ev=cycles`.
 
-use super::{Out, Req};
+use crate::{Out, Req};
 
 /// `counters [s=1] [n=12]`
 pub fn cmd_counters(req: &Req, out: &mut Out) {
@@ -16,7 +16,7 @@ pub fn cmd_counters(req: &Req, out: &mut Out) {
     if let Some(line) = crate::jit::ahead_o3_line() {
         out.line(&line);
     }
-    out.line(&format!("note: {}", super::reliability::line(true)));
+    out.line(&format!("note: {}", crate::report::reliability::line(true)));
     out.line("more: asm top vs=rustc ev=cycles  asm <fn> ev=instructions  prof threads=main");
 }
 
@@ -115,7 +115,7 @@ mod imp {
                 ),
             ));
         }
-        rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        rows.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
         out.line(&format!(
             "{:.1} s: {} cycles, {} instructions (IPC {:.2}) in user space over {} threads; busiest: {}",
             secs,

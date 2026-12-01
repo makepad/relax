@@ -795,7 +795,7 @@ pub(crate) fn resolve_package(
         let mut dirs: Vec<std::path::PathBuf> = crate::reload::gandalf_app_roots(&resolved_units, &root_dir).iter()
             .map(|r| unitgraph::manifest_dir_of(r)).chain(std::iter::once(root_dir)).filter(|d| !d.is_empty())
             .map(std::path::PathBuf::from).collect();
-        dirs.sort();
+        dirs.sort_unstable();
         dirs.dedup();
         if crate::harness::live::enabled() {
             // The manifest may lie outside the source root. Keep the package first for the next exec.
@@ -1001,7 +1001,7 @@ pub(crate) fn resolve_package(
         // the scripts that still run (as Relax programs) that the source is to lose (unitgraph::script_role)
         let mut l = unitgraph::TO_REMOVE.lock().unwrap().clone();
         if !l.is_empty() && !silent() {
-            l.sort();
+            l.sort_unstable();
             let names: Vec<String> = l.iter().map(|(p, src)| format!("{} ({})", p, src)).collect();
             verbose!("relax: build scripts to remove ({}; a package keeps its script with `[package.metadata.relax] build-script = \"keep\"`): {}", l.len(), names.join(", "));
         }
@@ -1693,7 +1693,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // a test's package binaries where cargo puts them, above its own executable's `deps/`
     if harness || plain_test {
         let mut launchers: Vec<String> = g.env.iter().flatten().filter(|(k, _)| k.starts_with("CARGO_BIN_EXE_")).map(|(_, v)| v.clone()).collect();
-        launchers.sort();
+        launchers.sort_unstable();
         launchers.dedup();
         let mut prepared: Vec<std::path::PathBuf> = launchers.iter().map(std::path::PathBuf::from).collect();
         prepared.extend(crate::selfexe::add_bins(&launchers));
@@ -2115,7 +2115,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             eprintln!("boot-trace: proc-macro host timeline: world build started t={:.0} ms, ready t={:.0} ms; first expansion asked t={:.0} ms; waits for the world {} ({:.0} ms summed); first call returned t={:.0} ms", tl[0], tl[1], tl[2], tl[4] as u64, tl[5], tl[3]);
         }
         let mut v = crate::preload::BY_NAME.lock().unwrap().clone();
-        v.sort_by_key(|e| std::cmp::Reverse(e.2));
+        v.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         for e in v.iter().take(12) {
             eprintln!("boot-trace:   {}! {} calls {:.1} ms", e.0, e.1, e.2 as f64 / 1e6);
         }
@@ -3041,7 +3041,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             }
         }
         let mut ms: Vec<(String, u64)> = crate::parser::LAZY_MACROS.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
-        ms.sort_by_key(|x| std::cmp::Reverse(x.1));
+        ms.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         if !ms.is_empty() {
             eprintln!("relax mem: macros keeping bodies eager: {}", ms.iter().take(15).map(|(k, v)| format!("{} {}", k, v)).collect::<Vec<_>>().join(", "));
         }

@@ -138,7 +138,7 @@ impl Side {
                 v.push((h, k));
             }
         }
-        v.sort_by_key(|&(a, b)| (b - a, a));
+        v.sort_unstable_by_key(|&(a, b)| (b - a, a));
         v.dedup();
         v
     }
@@ -792,7 +792,7 @@ impl Tally {
     }
     fn mix(&self) -> String {
         let mut v: Vec<(Class, u32)> = self.by.iter().map(|(c, n)| (*c, *n)).collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut s: Vec<String> = v.iter().take(6).map(|(c, n)| format!("{}{}", n, tag(*c))).collect();
         if self.checks > 0 {
             s.push(format!("{}chk", self.checks));
@@ -896,7 +896,7 @@ fn findings(a: &Side, b: &Side, j: &Joined) -> Vec<(f64, String)> {
     let loops = a.loops();
     let mut seen_lines: Vec<std::collections::HashSet<String>> = Vec::new();
     let mut ranked: Vec<(f64, usize, usize)> = loops.iter().map(|&(h, t)| ((h..=t).map(|k| a.weight(k, by_samples, by_count)).sum::<f64>(), h, t)).collect();
-    ranked.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.sort_unstable_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| (x.1, x.2).cmp(&(y.1, y.2))));
     let mut reported: Vec<(usize, usize)> = Vec::new();
     for &(w, h, t) in ranked.iter().take(6) {
         let keys: std::collections::HashSet<String> = (h..=t).filter_map(|k| a.lines.get(a.at[k] as usize).map(|l| l.key.clone())).collect();
@@ -959,7 +959,7 @@ fn findings(a: &Side, b: &Side, j: &Joined) -> Vec<(f64, String)> {
         let ours_calls: Vec<String> = ours.calls.iter().map(|c| match_key(c)).collect();
         let their_calls: std::collections::HashSet<String> = theirs.calls.iter().map(|c| match_key(c)).collect();
         let mut extra_calls: Vec<String> = ours_calls.iter().filter(|c| !their_calls.contains(*c) && check_kind(c).is_none()).cloned().collect();
-        extra_calls.sort();
+        extra_calls.sort_unstable();
         extra_calls.dedup();
         if !extra_calls.is_empty() {
             what.push(format!("calls rustc has not: {}", extra_calls.iter().take(4).map(|c| format!("`{}`", c)).collect::<Vec<_>>().join(", ")));
@@ -1009,13 +1009,13 @@ fn findings(a: &Side, b: &Side, j: &Joined) -> Vec<(f64, String)> {
         if j.ours[x].checks > j.theirs[x].checks && j.keys[x] != "?" {
             let kinds: Vec<&str> = (0..a.insns.len()).filter(|&k| a.at[k] != u32::MAX && a.lines[a.at[k] as usize].key == j.keys[x]).filter_map(|k| a.check[k]).collect();
             let mut kinds = kinds;
-            kinds.sort();
+            kinds.sort_unstable();
             kinds.dedup();
             let w = if by_samples { j.samples[x] as f64 * 100.0 / tot_s as f64 } else { 0.0 };
             out.push((w + 0.3, format!("{} check kept at {} (ours {}, rustc {})", kinds.join("/"), j.show[x], j.ours[x].checks, j.theirs[x].checks)));
         }
     }
-    out.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal).then(x.1.cmp(&y.1)));
+    out.sort_unstable_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal).then(x.1.cmp(&y.1)));
     out
 }
 
@@ -1183,9 +1183,9 @@ fn render(out: &mut Out, slot: u32, a: &Side, b: Option<&Side>, view: &str, line
             out.line("| class | ours | rustc | Δ |");
             out.line("|---|---:|---:|---:|");
             let mut classes: Vec<Class> = ta.by.keys().chain(tb.by.keys()).copied().collect();
-            classes.sort();
+            classes.sort_unstable();
             classes.dedup();
-            classes.sort_by_key(|c| std::cmp::Reverse((ta.get(*c) as i64 - tb.get(*c) as i64).abs()));
+            classes.sort_unstable_by_key(|c| (std::cmp::Reverse((ta.get(*c) as i64 - tb.get(*c) as i64).abs()), *c));
             for c in classes.iter().take(10) {
                 out.line(&format!("| {} | {} | {} | {:+} |", c.name(), ta.get(*c), tb.get(*c), ta.get(*c) as i64 - tb.get(*c) as i64));
             }
@@ -1199,7 +1199,7 @@ fn render(out: &mut Out, slot: u32, a: &Side, b: Option<&Side>, view: &str, line
         // hottest lines (by samples, else PGO count, else excess)
         let mut order: Vec<usize> = (0..j.keys.len()).collect();
         let excess = |x: usize| j.ours[x].n as i64 - j.theirs[x].n as i64;
-        order.sort_by_key(|&x| (std::cmp::Reverse(j.samples[x]), std::cmp::Reverse(j.count[x]), std::cmp::Reverse(excess(x))));
+        order.sort_unstable_by_key(|&x| (std::cmp::Reverse(j.samples[x]), std::cmp::Reverse(j.count[x]), std::cmp::Reverse(excess(x)), x));
         let rows = if view == "lines" { order.len() } else { n.min(order.len()) };
         out.line("");
         if b.is_some() {
@@ -1255,7 +1255,7 @@ fn render(out: &mut Out, slot: u32, a: &Side, b: Option<&Side>, view: &str, line
         // per line, in our code order: our instructions, then rustc's at that line
         let want: Option<u32> = line.and_then(|l| l.rsplit(':').next()).and_then(|l| l.parse().ok());
         let mut order: Vec<usize> = (0..j.keys.len()).collect();
-        order.sort_by_key(|&x| j.first[x]);
+        order.sort_unstable_by_key(|&x| (j.first[x], x));
         for x in order {
             if let Some(w) = want {
                 if !j.keys[x].ends_with(&format!(":{}", w)) {
@@ -1297,7 +1297,7 @@ fn render(out: &mut Out, slot: u32, a: &Side, b: Option<&Side>, view: &str, line
     for s in notes.iter().chain(snotes) {
         tail.push(s.clone());
     }
-    tail.push(super::reliability::line(took > 0.0));
+    tail.push(crate::report::reliability::line(took > 0.0));
     for t in tail {
         out.line(&format!("note: {}", t));
     }
@@ -1460,7 +1460,7 @@ fn cmd_top(req: &Req, out: &mut Out) {
             ),
         ));
     }
-    rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    rows.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
     let top = rows.first().map(|r| r.1.split('|').nth(2).unwrap_or("").trim().to_string()).unwrap_or_default();
     if vs {
         let est: f64 = rows.iter().map(|r| r.0).sum::<f64>() * 100.0 / jit_total.max(1) as f64;
@@ -1492,7 +1492,7 @@ fn cmd_top(req: &Req, out: &mut Out) {
     for s in &run.notes {
         out.line(&format!("note: {}", s));
     }
-    out.line(&format!("note: {}", super::reliability::line(true)));
+    out.line(&format!("note: {}", crate::report::reliability::line(true)));
     out.line("more: asm @<slot> vs=rustc  asm @<slot> view=code  remarks @<slot>  prof view=tree");
 }
 

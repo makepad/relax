@@ -151,7 +151,7 @@ impl NativeBin {
         let mut fns: Vec<NativeFn> = e.fns.iter().map(|f| NativeFn { addr: f.addr, size: f.size, name: demangle(&f.name) }).collect();
         dedupe(&mut fns);
         let mut text: Vec<(u64, usize, usize)> = e.secs.iter().filter(|s| s.flags & 4 != 0 && s.ty != 8 && s.size > 0).map(|s| (s.addr, s.off, s.size)).collect();
-        text.sort();
+        text.sort_unstable();
         let mut secs = Secs::default();
         let mut compressed = false;
         for s in &e.secs {
@@ -182,7 +182,7 @@ impl NativeBin {
             }
         }
         for v in bounds.values_mut() {
-            v.sort();
+            v.sort_unstable();
             v.dedup();
         }
         let is_text = |sect: u8| m.secs.get(sect as usize - 1).map_or(false, |s| s.seg == "__TEXT" && s.name == "__text");
@@ -198,7 +198,7 @@ impl NativeBin {
         }
         dedupe(&mut fns);
         let mut text: Vec<(u64, usize, usize)> = m.secs.iter().filter(|s| s.seg == "__TEXT" && s.name == "__text").map(|s| (s.addr, s.off, s.size)).collect();
-        text.sort();
+        text.sort_unstable();
         // debug info: a dSYM next to the binary, else the objects of the debug map, else the file itself
         let mut srcs = Vec::new();
         let mut from = "none";
@@ -242,7 +242,7 @@ impl NativeBin {
                     continue;
                 }
                 let mut ranges: Vec<(u64, u64)> = funcs.iter().map(|f| (f.1, f.1 + f.2)).collect();
-                ranges.sort();
+                ranges.sort_unstable();
                 srcs.push(Src::Oso { path: p, funcs, ranges });
             }
             if !srcs.is_empty() {

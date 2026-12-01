@@ -175,7 +175,7 @@ impl Tree {
     }
     fn kids_sorted(&self, k: usize) -> Vec<usize> {
         let mut v: Vec<usize> = self.nodes[k].kids.values().copied().collect();
-        v.sort_by(|a, b| self.nodes[*b].total.cmp(&self.nodes[*a].total).then(self.nodes[*a].name.cmp(&self.nodes[*b].name)));
+        v.sort_unstable_by(|a, b| self.nodes[*b].total.cmp(&self.nodes[*a].total).then(self.nodes[*a].name.cmp(&self.nodes[*b].name)));
         v
     }
     /// The heaviest path from the root: fn names joined with " > ".
@@ -325,7 +325,7 @@ pub(crate) fn report(run: &super::prof::Run, req: &Req, out: &mut Out) {
     for p in &partial {
         out.line(&format!("note: {}", p));
     }
-    out.line(&format!("note: {}", super::reliability::line(true)));
+    out.line(&format!("note: {}", crate::report::reliability::line(true)));
     out.line("more: prof view=tree focus=<fn>  prof view=callers fn=<fn>  prof view=flame  asm <fn> vs=rustc");
     let _ = json_str;
 }
