@@ -16,22 +16,36 @@ impl<T: Default> Default for Deferred<T> {
 impl<T: Codec> Deferred<T> {
     pub fn mapped(bytes: &'static [u8]) -> Self { Self { bytes: Some(bytes), value: OnceLock::new() } }
     pub fn image(&self) -> Vec<u8> {
-        match self.value.get() {
-            Some(value) => crate::crate_image::encode(value),
-            None => self.bytes.expect("mapped component").to_vec(),
-        }
+        let Some(value) = self.value.get() else { return self.bytes.expect("mapped component").to_vec() };
+        let raw = crate::crate_image::encode(value);
+        let frame = crate::lz4::compress_framed(&raw);
+        let (tag, data) = if frame.len() < raw.len() { (1, frame) } else { (0, raw) };
+        let mut bytes = Vec::with_capacity(data.len() + 1);
+        bytes.push(tag);
+        bytes.extend_from_slice(&data);
+        bytes
     }
     pub fn write_image(&self, image: &mut crate::image::Writer<'_>, id: u32) {
-        match self.value.get() {
-            Some(value) => image.add_bytes(id, crate::crate_image::encode(value)),
-            None => image.add_mapped(id, self.bytes.expect("mapped component")),
+        if let Some(bytes) = self.bytes.filter(|_| self.value.get().is_none()) {
+            image.add_mapped(id, bytes);
+        } else {
+            image.add_bytes(id, self.image());
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Option<T> {
+        let (tag, data) = bytes.split_first()?;
+        match tag {
+            0 => crate::crate_image::decode(data),
+            1 => crate::crate_image::decode(&crate::lz4::decompress_framed(data, u32::MAX as usize)?),
+            _ => None,
         }
     }
 }
 impl<T: Codec> std::ops::Deref for Deferred<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.value.get_or_init(|| crate::crate_image::decode(self.bytes.expect("mapped component"))
+        self.value.get_or_init(|| Self::decode(self.bytes.expect("mapped component"))
             .expect("checksummed collected component"))
     }
 }
@@ -756,6 +770,21 @@ mod image_table_tests {
         let mut w = crate::image::Writer::default();
         write(&mut w);
         crate::image::Reader::new(mapped(w.finish())).unwrap()
+    }
+
+    #[test]
+    fn deferred_components_republish_without_inflating() {
+        for (text, tag) in [(String::new(), 0), ("repeating".repeat(100), 1)] {
+            let mut item = Deferred::<String>::default();
+            *item = text.clone();
+            let bytes = item.image();
+            assert_eq!(bytes[0], tag);
+            let restored = Deferred::<String>::mapped(Box::leak(bytes.clone().into_boxed_slice()));
+            assert_eq!(restored.image(), bytes);
+            assert!(restored.value.get().is_none());
+            assert_eq!(*restored, text);
+            assert!(Deferred::<String>::decode(&bytes[..bytes.len()-1]).is_none());
+        }
     }
 
     /// A cell that another thread fills while its image is written (the collected program

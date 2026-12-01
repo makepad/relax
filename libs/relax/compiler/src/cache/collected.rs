@@ -84,7 +84,7 @@ fn fingerprint_refusal(graph: &crate::crate_image::GraphHead, recipe: &[crate::p
 /// The collected program's key, scoped to the build, target, recipe and worktree.
 fn key(identity: u128) -> u128 {
     let mut h = Sip128::new();
-    h.str("collected-graph-v1");
+    h.str("collected-graph-v2");
     h.u128(crate::codegen_id::id()); h.str(&crate::codegen_id::target_tag()); h.u128(identity);
     // the worktree: payloads still hold its absolute paths (Target B removes this per payload)
     h.u128(crate::dirs::anchors_key());

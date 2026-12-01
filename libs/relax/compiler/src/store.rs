@@ -1072,6 +1072,29 @@ impl Store {
         payload(kind, stored)
     }
 
+    /// Exactly `len` leading bytes, under the same epoch and key checks as `get_at`.
+    pub fn get_prefix_at(&self, i: usize, key: u128, len: usize) -> Option<Payload<'_>> {
+        let (kind, stored) = self.stored_at(i, key)?;
+        if kind & KIND_LZ4 == 0 { return Some(Payload::Mapped(stored.get(..len)?)); }
+        relax_base::lz4::decompress_framed_prefix(stored, len).map(Payload::Owned)
+    }
+
+    /// Verify the physical payload before handing the linker its logical bytes. A raw
+    /// entry borrows the immutable mapping. A frame uses the caller's reusable buffer.
+    pub(crate) fn checked_code_at<'a>(&'a self, i: usize, key: u128, scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+        let (kind, stored) = self.checked_stored_at(i, key)?;
+        if kind == crate::cache::KIND_CODE { return (!stored.is_empty()).then_some(stored); }
+        if kind != (crate::cache::KIND_CODE | KIND_LZ4) { return None; }
+        let len = relax_base::lz4::framed_len(stored, u32::MAX as usize)?;
+        if len == 0 { return None; }
+        if len > scratch.capacity() {
+            scratch.clear();
+            // The cache keeps the buffer across compiler jobs.
+            crate::zone_alloc::kept_with(|| scratch.try_reserve_exact(len)).ok()?;
+        }
+        relax_base::lz4::decompress_framed_into(stored, len, scratch).then_some(scratch)
+    }
+
     /// The checked record header and a fingerprint of its entire stored generation.
     /// Both come from one immutable mapping, even across a concurrent replacement.
     pub fn certified_header(&self, key: u128, kind: u32) -> Option<(Payload<'_>, u128)> {
@@ -1227,15 +1250,23 @@ impl Store {
         self.get_checked_at(i, key).is_some_and(|(_, p)| p.len() == len as usize && sum64(&p) == sum)
     }
 
-    /// Whether the store holds exactly `entries`, as `append` with `drop_all` would leave it: their
-    /// keys and no other, each payload of the same kind, length and checksum (checked on disk).
-    pub fn holds_exactly<T: Entry>(&self, entries: &[T]) -> bool {
+    /// Would replacing this store with these new and retained entries change it? A retained
+    /// row already has a physical identity. Verify the destination bytes against that row
+    /// without inflating either copy. A different encoding may conservatively cause a rewrite.
+    pub fn holds_exactly<T: Entry>(&self, entries: &[T], retained: &[(&Store, usize)]) -> bool {
+        if self.index.len() != entries.len() + retained.len() { return false; }
         let mut keys: Vec<u128> = entries.iter().map(|e| e.key()).collect();
+        for &(store, i) in retained {
+            let Some(ix) = store.index.get(i) else { return false };
+            let key = ix.key;
+            let Ok(j) = self.index.binary_search_by_key(&key, |e| e.key) else { return false };
+            let current = self.index[j];
+            if (ix.kind, ix.len, ix.sum) != (current.kind, current.len, current.sum) || !self.verify_at(j) { return false; }
+            keys.push(key);
+        }
         keys.sort_unstable();
-        keys.dedup();
-        keys.len() == entries.len() && self.index.len() == entries.len()
-            && entries.iter().all(|e| e.kind() != KIND_REMOVED
-                && entry_sum(e).is_some_and(|(len, sum)| self.matches_sum(e.key(), e.kind(), len, sum)))
+        !keys.windows(2).any(|w| w[0] == w[1]) && entries.iter().all(|e| e.kind() != KIND_REMOVED
+            && entry_sum(e).is_some_and(|(len, sum)| self.matches_sum(e.key(), e.kind(), len, sum)))
     }
 
     /// The payload of `key` (binary search).
@@ -2482,7 +2513,11 @@ mod tests {
         append(&p, entries(), false).unwrap();
         let st = Store::open(&p).unwrap();
         let originals = entries();
-        assert!(st.holds_exactly(&originals), "logical lengths and checksums match every entry");
+        assert!(st.holds_exactly(&originals, &[]), "logical lengths and checksums match every entry");
+        let before = DECOMPRESSIONS.with(|n| n.get());
+        assert!(st.holds_exactly(&originals[1..], &[(&st, 0)]), "carry the unchanged physical frame");
+        assert_eq!(before, DECOMPRESSIONS.with(|n| n.get()), "no full retained frame decode");
+        assert!(!st.holds_exactly(&originals[1..], &[(&st, 1)]), "duplicate keys cannot replace an absent entry");
         for (i, entry) in originals.iter().enumerate() {
             let ix = st.index[i];
             assert_eq!(ix.kind & KIND_LZ4 != 0, i == 0, "incorrect storage for key {}", entry.key);
@@ -2491,6 +2526,15 @@ mod tests {
             assert_eq!(got.as_ref(), entry.payload);
             assert_eq!(matches!(got, Payload::Owned(_)), i == 0);
             assert_eq!(st.get_mapped_at(i, entry.key).is_some(), i != 0);
+            assert_eq!(&*st.get_prefix_at(i, entry.key, 8).unwrap(), &entry.payload[..8]);
+            assert!(st.get_prefix_at(i, entry.key, entry.payload.len() + 1).is_none());
+            if kind == crate::cache::KIND_CODE {
+                let mut scratch = Vec::new();
+                assert_eq!(st.checked_code_at(i, entry.key, &mut scratch).unwrap(), entry.payload);
+                let old = scratch.as_ptr();
+                assert_eq!(st.checked_code_at(i, entry.key, &mut scratch).unwrap(), entry.payload);
+                assert_eq!(old, scratch.as_ptr(), "repeated lookups reuse the allocation");
+            }
             let (_, stored) = st.get_unchecked_at(i, entry.key).unwrap();
             assert_eq!(sum64(stored), { ix.sum });
             assert_eq!(stored_sum(kind, &entry.payload), { ix.sum });
@@ -2499,7 +2543,7 @@ mod tests {
         assert_eq!(peek(&p, crate::cache::KIND_CODE).unwrap(), originals[..3].iter().map(|e| e.payload.clone()).collect::<Vec<_>>());
         let mut changed = originals;
         changed[0].payload[0] ^= 1;
-        assert!(!st.holds_exactly(&changed), "same logical length, different contents");
+        assert!(!st.holds_exactly(&changed, &[]), "same logical length, different contents");
         append(&check, vec![NewEntry { key: 1, kind: 1, payload: vec![0x31; 128] }], false).unwrap();
         let check_store = Store::open(&check).unwrap();
         assert_eq!(check_store.get_mapped_checked(1).unwrap().1, &[0x31; 128]);

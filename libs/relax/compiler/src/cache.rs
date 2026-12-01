@@ -904,6 +904,7 @@ pub struct Cache {
     dir: PathBuf,
     /// the opened store files
     stores: Vec<std::sync::Arc<Store>>,
+    has_stored_code: bool,
     /// per crate: its store file's path, and whether that file's contents are stale (a late
     /// input changed: the next write replaces it whole)
     crate_path: Vec<PathBuf>,
@@ -1190,6 +1191,8 @@ pub struct Cache {
     /// the tier of each code entry this run recorded (by key), pending or written: a verified O1
     /// rebuild replaces only an entry below O1
     rec_tier: HashMap<u128, u8>,
+    /// Taken while linking, so a recursive initializer has independent decode storage.
+    code_scratch: Vec<u8>,
     /// the root crate whose manifest load_manifest read
     manifest_root: Option<u32>,
     /// Generation of the store from which this run loaded the manifest.
@@ -1500,6 +1503,7 @@ impl Cache {
             mode,
             dir: dir.clone(),
             stores: Vec::new(),
+            has_stored_code: false,
             crate_path: Vec::new(),
             stale: Vec::new(),
             depth: Vec::new(),
@@ -1617,6 +1621,7 @@ impl Cache {
             #[cfg(test)]
             image_starts_over: 0,
             rec_tier: HashMap::new(),
+            code_scratch: Vec::new(),
             manifest_root: None,
             manifest_store_gen: 0,
             refresh_claim: None,
@@ -1811,7 +1816,7 @@ impl Cache {
                 }
             }
             }
-            c.stores.push(st);
+            c.add_store(st);
         }
         // the program's stores by role (its store set, write_sets): keyed by its root crate (the
         // last one loaded)
@@ -1883,7 +1888,7 @@ impl Cache {
                     c.index.insert(ix.key, (si, e as u32));
                 }
             }
-            c.stores.push(st);
+            c.add_store(st);
             c.stats.code_stores += 1;
             warm_count::add(warm_count::STORES, 1);
         }
@@ -1907,12 +1912,12 @@ impl Cache {
                 if matches!(ix.logical_kind(), KIND_LEDGER | KIND_MANIFEST | KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) { continue; }
                 let key = ix.key;
                 if c.index.contains_key(&key) {
-                    let shared_tier = st.get_at(e, key).filter(|(k, _)| *k == KIND_CODE).and_then(|(_, p)| payload_tier(&p));
+                    let shared_tier = stored_tier(&st, e, key);
                     if !shared_tier.zip(c.entry_tier(key)).is_some_and(|(n, o)| tier_rank(n) > tier_rank(o)) { continue; }
                 }
                 c.index.insert(key, (si, e as u32));
             }
-            c.stores.push(st);
+            c.add_store(st);
             c.stats.code_stores += 1;
         }
         c.stats.index_entries = (c.index.len() + c.mapped_index.as_ref().map_or(0, |m| m.len())) as u64;
@@ -1964,9 +1969,16 @@ impl Cache {
         h.finish128()
     }
 
-    pub fn has_code_entries(&self) -> bool {
-        self.stores.iter().any(|s| s.index.iter().any(|e| e.logical_kind() == KIND_CODE))
+    /// Store indexes are immutable, and new generations are appended to this list.
+    /// Remember the first code entry so checking a single slot never walks every store.
+    fn add_store(&mut self, store: std::sync::Arc<Store>) {
+        if !self.has_stored_code {
+            self.has_stored_code = store.index.iter().any(|e| e.logical_kind() == KIND_CODE);
+        }
+        self.stores.push(store);
     }
+
+    pub fn has_code_entries(&self) -> bool { self.has_stored_code }
 
     /// Image availability is local to the crate's store, even when another world already
     /// mapped the same source (the process-wide key index may point at that other store).
@@ -2041,14 +2053,18 @@ impl Cache {
 
     /// Whether slot `id` has a stored code entry (any tier): it ran in an earlier session.
     pub(crate) fn has_stored_entry(&mut self, u: &Unit, id: u32) -> bool {
-        self.has_code_entries() && self.slot_key(u, id).is_some_and(|k| self.entry_tier(k).is_some())
+        if !self.has_code_entries() { return false; }
+        self.slot_key(u, id).is_some_and(|key| {
+            let Some((p, e)) = self.index_at(key) else { return false };
+            self.stores[p as usize].index.get(e as usize).is_some_and(|ix|
+                ix.key == key && ix.logical_kind() == KIND_CODE && ix.len != 0)
+        })
     }
 
     /// The tier of code entry `key` as stored (its payload's tier byte).
     fn entry_tier(&self, key: u128) -> Option<u8> {
-        let (kind, p) = self.get(key)?;
-        if kind != KIND_CODE { return None; }
-        payload_tier(&p)
+        let (p, e) = self.index_at(key)?;
+        stored_tier(&self.stores[p as usize], e as usize, key)
     }
 
     fn get(&self, key: u128) -> Option<(u32, Payload<'_>)> {
@@ -5672,7 +5688,7 @@ impl Cache {
                 if ix.logical_kind() != KIND_CODE || self.index_at(ix.key) != Some((si as u32, e as u32)) {
                     continue;
                 }
-                if let Some(t) = st.get_at(e, ix.key).and_then(|(_, p)| payload_tier(&p)) {
+                if let Some(t) = stored_tier(st, e, ix.key) {
                     tiers.insert(ix.key, t);
                 }
             }
@@ -5692,7 +5708,7 @@ impl Cache {
 
     pub fn flush(&mut self) -> Result<usize, String> {
         let _claim = self.refresh_claim.take();
-        if let Some(c) = self.census().filter(|_| self.verbose) {
+        if let Some(c) = self.verbose.then(|| self.census()).flatten() {
             eprintln!("relax cache: census: {c}");
         }
         if self.verbose && self.mode == Mode::Verify {
@@ -6251,7 +6267,7 @@ impl Cache {
                 for &(key, e) in found {
                     self.index.insert(key, (si, e));
                 }
-                self.stores.push(st.clone());
+                self.add_store(st.clone());
             }
             crate::zone_alloc::kept_with(|| drop(mine));
             let left = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| w.0 == self.dir);
@@ -6288,6 +6304,16 @@ const fn tier_level(t: u8) -> u8 {
 
 /// The rank of complete O1 code (slot_entry_rank).
 pub(crate) const RANK_O1: u8 = tier_rank(TIER_O1);
+
+/// A stored record begins with the version and the byte length of its UTF-8 name.
+fn stored_tier(store: &Store, i: usize, key: u128) -> Option<u8> {
+    if store.index.get(i)?.logical_kind() != KIND_CODE { return None; }
+    let head = store.get_prefix_at(i, key, 8)?;
+    let mut d = D { b: &head, p: 0 };
+    if d.u32()? != ENTRY_VERSION { return None; }
+    let end = (d.u32()? as usize).checked_add(9)?;
+    payload_tier(&store.get_prefix_at(i, key, end)?)
+}
 
 /// A code entry payload's tier byte.
 fn payload_tier(p: &[u8]) -> Option<u8> {
@@ -8132,9 +8158,11 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
     if job.profile { eprintln!("front-graph-inputs: {} inputs, {} probes", graph.head.inputs.len(), graph.head.probes.len()); }
     let path = front_graph_path(dir, recipe.identity);
     let mut entries = Vec::new();
+    let mut retained = Vec::new();
+    let previous;
     if let Some(demand) = &graph.demand_image {
-        // retained parts: this graph's store, or a reordered load's base graph's
-        let previous = [Some(path.clone()), recipe.base.map(|b| front_graph_path(dir, b))].into_iter().flatten().filter_map(|p| Store::open(&p)).collect::<Vec<_>>();
+        // Keep the original mappings alive until the exact-set check and possible rewrite.
+        previous = [Some(path.clone()), recipe.base.map(|b| front_graph_path(dir, b))].into_iter().flatten().filter_map(|p| Store::open(&p)).collect::<Vec<_>>();
         let mut header = (**demand).clone();
         let recorded = { let _r = crate::load_profile::span(job.profile, "front-graph-demand-record", "graph writer"); demand.recorded_parts() };
         mark("demand-record");
@@ -8164,16 +8192,23 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
         });
         let mut part_stores = std::collections::BTreeSet::new();
         header.parts = recorded.iter().zip(encoded).map(|(part, body)| {
-            let (key, payload) = match body? {
-                Some(body) => body,
+            let (key, name) = match body? {
+                Some((key, payload)) => {
+                    let name = crate::preload::DemandPart::image_store(&payload)?;
+                    entries.push(NewEntry { key, kind: KIND_DEMAND_PART, payload });
+                    (key, name)
+                }
                 None => {
-                    let (kind, bytes) = previous.iter().find_map(|st| st.get(part.key))?;
-                    if kind != KIND_DEMAND_PART { return None; }
-                    (part.key, bytes.into_owned())
+                    let (store, i) = previous.iter().find_map(|st| {
+                        let i = st.index.binary_search_by_key(&part.key, |e| e.key).ok()?;
+                        Some((st, i))
+                    })?;
+                    let bytes = demand_part_header(store, part.key)?;
+                    retained.push((store, i));
+                    (part.key, crate::preload::DemandPart::image_store(&bytes)?)
                 }
             };
-            part_stores.insert(crate::preload::DemandPart::image_store(&payload)?);
-            entries.push(NewEntry { key, kind: KIND_DEMAND_PART, payload });
+            part_stores.insert(name);
             Some(std::sync::Arc::new(part.header(key)))
         }).collect::<Option<Vec<_>>>()?;
         graph.demand_image = Some(std::sync::Arc::new(header));
@@ -8186,9 +8221,15 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
     // a load of the same graph makes the same entries (a test's subject loads again for its lints
     // each run, run.rs test_lints): the store holds them already, and its rewrite wrote 72 MB on
     // every warm run of a scenario test of a large app
-    if Store::open(&path).is_some_and(|st| st.holds_exactly(&entries)) {
+    if Store::open(&path).is_some_and(|st| st.holds_exactly(&entries, &retained)) {
         mark("unchanged");
     } else {
+        // A changed graph needs the retained records as logical entries for its writer.
+        for (store, i) in retained {
+            let key = store.index[i].key;
+            let (kind, bytes) = store.get_checked_at(i, key)?;
+            entries.push(NewEntry { key, kind, payload: bytes.into_owned() });
+        }
         let _io = spill_io_write();
         mark("io-lock");
         let _commit = crate::load_profile::span(job.profile, "front-graph-commit", "graph writer");
@@ -8204,6 +8245,13 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
         source.ready()?.image.recording_written(written.parts.clone());
     }
     Some(())
+}
+
+/// Version 15 records have an unsized header. New records can be inspected without
+/// inflating their outlines, including when a graph writer carries their rows forward.
+fn demand_part_header(store: &Store, key: u128) -> Option<crate::store::Payload<'_>> {
+    let bytes = store.sized_header(key, KIND_DEMAND_PART)?;
+    if crate::preload::DemandPart::legacy_header(&bytes) { Some(store.get(key)?.1) } else { Some(bytes) }
 }
 
 /// The store fingerprint of a crate added at run time (modules::add_crates: an app domain's):
@@ -8879,8 +8927,7 @@ impl crate::crate_image::CrateImages for FrontImages {
         let profile = crates.first().is_some_and(|c| c.cfg.session.runtime.profile);
         let keys = from.iter().zip(crates).map(|(&j, c)| {
             let part = &image.parts[j];
-            let (kind, bytes) = store.get(part.key)?;
-            if kind != KIND_DEMAND_PART { return None; }
+            let bytes = demand_part_header(&store, part.key)?;
             let part = crate::preload::DemandPart::read_header(part.key, &bytes)?;
             if let Some((p, _)) = part.probes.iter().find(|(p, e)| !self.probe_current(p, *e)) {
                 if profile { eprintln!("rust-demand-part-invalid: {} probe {p}", c.name); }
@@ -11156,6 +11203,7 @@ mod data_tests {
             mode: Mode::On,
             dir: cache_dir.to_path_buf(),
             stores: Vec::new(),
+            has_stored_code: false,
             crate_path: Vec::new(),
             stale: Vec::new(),
             depth: vec![0],
@@ -11270,6 +11318,7 @@ mod data_tests {
             image_reads: std::sync::atomic::AtomicUsize::new(0),
             image_starts_over: 0,
             rec_tier: HashMap::new(),
+            code_scratch: Vec::new(),
             manifest_root: Some(0),
             manifest_store_gen,
             refresh_claim: None,
@@ -12595,7 +12644,7 @@ mod data_tests {
         let st = std::sync::Arc::new(Store::open(&c.crate_path[0]).unwrap());
         let ix = st.index.binary_search_by_key(&key, |e| e.key).unwrap();
         c.index.insert(key, (0, ix as u32));
-        c.stores.push(st);
+        c.add_store(st);
         assert!(c.has_front_key_in_crate(0, key));
         assert!(!c.has_front_key_in_crate(1, key), "another crate's indexed reference is insufficient");
         c.push_pending(1, NewEntry { key, kind: KIND_FRONT_CRATE, payload: Vec::new() });
@@ -12654,6 +12703,40 @@ mod data_tests {
         assert_eq!(stored, None);
         drop(stores);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tier_probes_read_past_variable_length_names_and_skip_tombstones() {
+        let dir = std::env::temp_dir().join(format!("relax-tier-prefix-{}-{}", std::process::id(), crate::clock::wall_ns()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("crate-0000000000000001.rcs");
+        let mut entries = Vec::new();
+        for (i, name) in ["f".into(), "long::name::".repeat(80)].iter().enumerate() {
+            let mut e = E::default();
+            e.u32(ENTRY_VERSION);
+            e.str(name);
+            e.u8(TIER_O2);
+            entries.push(NewEntry { key: i as u128, kind: KIND_CODE, payload: e.0 });
+        }
+        entries.push(NewEntry { key: 2, kind: KIND_CODE, payload: Vec::new() });
+        crate::store::append(&path, entries, false).unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(stored_tier(&store, 0, 0), Some(TIER_O2));
+        assert_eq!(stored_tier(&store, 1, 1), Some(TIER_O2));
+        assert_eq!(stored_tier(&store, 2, 2), None);
+        let mut cache = claim_test_cache(&dir, &path, 0, 0);
+        assert!(!cache.has_code_entries());
+        cache.add_store(std::sync::Arc::new(store));
+        assert!(cache.has_code_entries(), "a store added after opening can supply code");
+        for i in 0..3 { cache.index.insert(i, (0, i as u32)); }
+        let sum = cache.entry_sum(1).unwrap();
+        assert!(cache.image_tier_current(1, sum, TIER_O2));
+        assert!(cache.image_tier_current(1, sum ^ 1, TIER_O2));
+        assert!(!cache.image_tier_current(1, sum ^ 1, TIER_BASE), "a higher-tier replacement stays lazy");
+        assert!(!cache.image_tier_current(2, cache.entry_sum(2).unwrap(), TIER_O2));
+        assert!(!cache.image_tier_current(3, 0, TIER_O2));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Two impls in two `const _` blocks of one file (serde-derive's shape), or in one fn body,
@@ -13088,7 +13171,7 @@ mod data_tests {
         for (i, ix) in store.index.iter().enumerate() {
             c.index.insert(ix.key, (0, i as u32));
         }
-        c.stores.push(store);
+        c.add_store(store);
         let linked = c.link_data(&mut u, key).unwrap();
         let word = unsafe { *(linked as *const u64) };
         assert!(word != 0 && word != refs && word != copy, "a new copy of the constant");
@@ -13221,7 +13304,7 @@ mod data_tests {
         for (i, ix) in store.index.iter().enumerate() {
             c.index.insert(ix.key, (0, i as u32));
         }
-        c.stores.push(store);
+        c.add_store(store);
         let linked = c.link_data(&mut u, key).unwrap();
         assert_ne!(linked, a);
         let linked_idx = index(&u, linked);
@@ -13287,6 +13370,16 @@ impl Linker {
 
     /// Only borrow for an individual map/codec operation, never across Unit callbacks.
     fn cache(&mut self) -> &mut Cache { unsafe { &mut *self.cache } }
+
+    fn with_stored_code<R>(&mut self, key: u128, read: impl FnOnce(&mut Self, u32, &[u8]) -> R) -> Option<R> {
+        let (p, i) = self.cache().index_at(key)?;
+        let pack = self.cache().stores[p as usize].clone();
+        let mut scratch = std::mem::take(&mut self.cache().code_scratch);
+        let result = pack.checked_code_at(i as usize, key, &mut scratch).map(|bytes| read(self, p, bytes));
+        let slot = &mut self.cache().code_scratch;
+        if scratch.capacity() > slot.capacity() { *slot = scratch; }
+        result
+    }
 
     fn dec_fnkey(&mut self, u: &mut Unit, d: &mut D, depth: u32) -> Option<FnKey> {
         if depth > 32 {
@@ -13631,28 +13724,23 @@ impl Linker {
         }
         let mut r = None;
         let mut found = false;
-        // the pack stays alive by its Arc: the payload is read in place
-        let at = self.cache().index_at(key);
-        let pack = at.map(|(p, _)| self.cache().stores[p as usize].clone());
-        // checksummed before it is linked into executable memory: a corrupt entry is a miss
-        // (an empty payload: a rejected body's entry, reject_verdict -- a miss)
-        if let Some((KIND_CODE, payload)) = pack.as_ref().and_then(|pk| pk.get_checked_at(at.map_or(0, |a| a.1) as usize, key)).filter(|(_, p)| !p.is_empty()) {
+        self.with_stored_code(key, |link, p, payload| {
             // a slot its code took in changed: not this run's code (compiled and recorded anew)
             // (an undecodable payload is link_entry's failure, as before)
-            if self.cert_valid(u, &payload) == Some(false) {
-                self.cache().cert_rejected.insert(key);
-                self.cache().stats.cert_rejects += 1;
+            if link.cert_valid(u, payload) == Some(false) {
+                link.cache().cert_rejected.insert(key);
+                link.cache().stats.cert_rejects += 1;
                 warm_count::add(warm_count::INVALIDATED, 1);
                 trace_lookup(u, id, "cert:stale");
             } else {
                 found = true;
                 trace_lookup(u, id, "hit");
-                r = self.link_entry(u, id, &payload);
-                if r.is_some() && at.is_some_and(|(p, _)| self.cache().is_shared_store(p)) {
-                    self.cache().stats.shared_hits += 1;
+                r = link.link_entry(u, id, payload);
+                if r.is_some() && link.cache().is_shared_store(p) {
+                    link.cache().stats.shared_hits += 1;
                 }
             }
-        }
+        });
         // SPEC-V: a body with no entry of its own whose unverified-mode twin has one (an earlier
         // session ran the twin: its callers' code was lowered before their verdicts) runs the
         // twin's stored code, as borrow_twin lends a twin's code within a session: the same body,
@@ -13662,24 +13750,22 @@ impl Linker {
         // It tiers up from here like any linked entry (its O3 build is recorded under its own key).
         if !found && matches!(u.fns[id as usize].key, FnKey::Inst(..) | FnKey::Closure(..)) && u.fns[id as usize].build_err.is_none() {
             if let Some((tk, _, _)) = self.cache().code_key_bytes(u, &FnKey::Plain(id)) {
-                let at = self.cache().index_at(tk);
-                let pack = at.map(|(p, _)| self.cache().stores[p as usize].clone());
-                if let Some((KIND_CODE, payload)) = pack.as_ref().and_then(|pk| pk.get_checked_at(at.map_or(0, |a| a.1) as usize, tk)).filter(|(_, p)| !p.is_empty()) {
-                    if self.cert_valid(u, &payload) != Some(false) {
-                        if let Some(x) = self.link_entry(u, id, &payload) {
-                            trace_keyed(u, id, "hit:twin", Some(tk));
-                            warm_count::add(warm_count::TWIN_ENTRY, 1);
-                            self.cache().stats.hits += 1;
-                            warm_count::add(warm_count::HIT, 1);
-                            if std::mem::take(&mut self.cache().last_base) {
-                                self.cache().base_linked.insert(id);
-                            }
-                            self.cache().linked.insert(id);
-                            self.cache().linked_key.insert(id, tk);
-                            self.cache().stats.link_ns += crate::jit::wall_ns() - t0;
-                            return Some(x);
-                        }
+                let linked = self.with_stored_code(tk, |link, _, payload| {
+                    if link.cert_valid(u, payload) == Some(false) { return None; }
+                    link.link_entry(u, id, payload)
+                }).flatten();
+                if let Some(x) = linked {
+                    trace_keyed(u, id, "hit:twin", Some(tk));
+                    warm_count::add(warm_count::TWIN_ENTRY, 1);
+                    self.cache().stats.hits += 1;
+                    warm_count::add(warm_count::HIT, 1);
+                    if std::mem::take(&mut self.cache().last_base) {
+                        self.cache().base_linked.insert(id);
                     }
+                    self.cache().linked.insert(id);
+                    self.cache().linked_key.insert(id, tk);
+                    self.cache().stats.link_ns += crate::jit::wall_ns() - t0;
+                    return Some(x);
                 }
             }
         }
@@ -13730,14 +13816,7 @@ impl Linker {
 
     /// cert_valid of the code entry `key` (None: no such code entry, or it does not decode).
     pub(super) fn entry_cert_valid(&mut self, u: &mut Unit, key: u128) -> Option<bool> {
-        let (p, i) = self.cache().index_at(key)?;
-        let pack = self.cache().stores[p as usize].clone();
-        let (kind, payload) = pack.get_checked_at(i as usize, key)?;
-        if kind != KIND_CODE || payload.is_empty() { return None; }
-        let t0 = relax_session::clock::cpu_ns();
-        let r = self.cert_valid_inner(u, &payload);
-        self.cache().stats.cert_check_ns += relax_session::clock::cpu_ns() - t0;
-        r
+        self.with_stored_code(key, |link, _, payload| link.cert_valid(u, payload))?
     }
 
     /// Whether every slot a code entry's certificate names still has the recorded key. None:
@@ -14165,28 +14244,26 @@ impl Cache {
     /// Whether every slot code entry `key`'s certificate names has the key it recorded. None: the
     /// entry is gone or does not decode. `keys`: the keys of the slots asked about so far.
     fn entry_holds(&mut self, u: &mut Unit, key: u128, keys: &mut HashMap<Vec<u8>, Option<u128>>) -> Option<bool> {
-        let (p, i) = self.index_at(key)?;
-        let pack = self.stores[p as usize].clone();
-        let (kind, payload) = pack.get_checked_at(i as usize, key)?;
-        if kind != KIND_CODE || payload.is_empty() { return None; }
-        let mut d = D { b: &payload, p: 0 };
-        if d.u32()? != ENTRY_VERSION { return None; }
-        d.str()?;
-        let (_, nounwind_end) = skip_build_inputs(&mut d)?;
-        let mut d = D { b: &payload, p: nounwind_end };
-        let nc = d.u32()? as usize;
-        for _ in 0..nc { d.u128()?; }
-        d.u128()?;
-        for _ in 0..d.u32()? {
-            let b = d.bytes()?;
-            let want = d.u128()?;
-            if !keys.contains_key(b) {
-                let now = unsafe { Linker::new(self) }.dec_fnkey(u, &mut D { b, p: 0 }, 0).and_then(|k| self.const_body_key(u, &k)).map(|k| k.0);
-                keys.insert(b.to_vec(), now);
+        unsafe { Linker::new(self) }.with_stored_code(key, |link, _, payload| {
+            let mut d = D { b: payload, p: 0 };
+            if d.u32()? != ENTRY_VERSION { return None; }
+            d.str()?;
+            let (_, nounwind_end) = skip_build_inputs(&mut d)?;
+            let mut d = D { b: payload, p: nounwind_end };
+            let nc = d.u32()? as usize;
+            for _ in 0..nc { d.u128()?; }
+            d.u128()?;
+            for _ in 0..d.u32()? {
+                let b = d.bytes()?;
+                let want = d.u128()?;
+                if !keys.contains_key(b) {
+                    let now = link.dec_fnkey(u, &mut D { b, p: 0 }, 0).and_then(|k| link.cache().const_body_key(u, &k)).map(|k| k.0);
+                    keys.insert(b.to_vec(), now);
+                }
+                if keys[b] != Some(want) { return Some(false); }
             }
-            if keys[b] != Some(want) { return Some(false); }
-        }
-        Some(true)
+            Some(true)
+        })?
     }
 }
 

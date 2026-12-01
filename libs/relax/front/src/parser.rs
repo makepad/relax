@@ -6610,14 +6610,16 @@ impl FileLazy {
     /// An encoded `Option<Box<LazyCtx>>` in a checksummed image.
     pub fn mapped(bytes: &'static [u8]) -> Self { Self { bytes: Some(bytes), value: std::sync::OnceLock::new() } }
     pub fn as_ref(&self) -> Option<&LazyCtx> {
-        self.value.get_or_init(|| crate::crate_image::decode(self.bytes.expect("mapped LazyCtx"))
-            .expect("checksummed collected LazyCtx")).as_deref()
+        self.value.get_or_init(|| {
+            let mut r = crate::crate_image::Decode::new(self.bytes.expect("mapped LazyCtx"));
+            crate::crate_image::read_lazy(&mut r).filter(|_| r.bytes.is_empty()).expect("checksummed collected LazyCtx")
+        }).as_deref()
     }
     pub fn is_some(&self) -> bool {
         match (self.value.get(), self.bytes) {
             (Some(v), _) => v.is_some(),
-            // Option's encoding: a 1 byte, then the value
-            (None, Some(b)) => b.first() == Some(&1),
+            // Both plain and compressed tags represent a present context.
+            (None, Some(b)) => matches!(b.first(), Some(1 | 2)),
             (None, None) => false,
         }
     }
@@ -7500,6 +7502,22 @@ pub fn parse_part(pf: &ParsedFile, cfg: &crate::cfg::CfgSet) -> (FilePart, Ast) 
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn file_lazy_presence_and_reencoding_leave_the_context_deferred() {
+        use crate::crate_image::{decode, encode};
+        let ctx = LazyCtx { krate: "test".into(), path: "module.rs".into(), module_path: "module".into(),
+            mods: vec![(3, vec!["submodule".repeat(100)])], s2_fmt: true };
+        let bytes = encode(&FileLazy::from(Some(Box::new(ctx))));
+        assert_eq!(bytes[0], 2);
+        assert!(decode::<FileLazy>(&bytes[..bytes.len()-1]).is_none());
+        let mapped = FileLazy::mapped(Box::leak(bytes.clone().into_boxed_slice()));
+        assert!(mapped.is_some());
+        assert_eq!(encode(&mapped), bytes);
+        assert!(mapped.value.get().is_none());
+        assert_eq!(mapped.as_ref().unwrap().mods[0].1[0], "submodule".repeat(100));
+        assert!(FileLazy::mapped(&[0]).is_none());
+    }
 
     #[test]
     fn token_file_parse_errors_keep_authored_file_and_entire_span() {

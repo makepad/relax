@@ -596,6 +596,18 @@ impl Cache {
         valid(key0).then_some(key0)
     }
 
+    /// The manifest records the physical checksum of the entry it copied. If that entry
+    /// is still indexed, its tier is already in the manifest. Only replacements need a
+    /// tier probe. The code used here comes from the independently checked manifest.
+    pub(super) fn image_tier_current(&self, key: u128, sum: u64, tier: u8) -> bool {
+        let Some((p, e)) = self.index_at(key) else { return false };
+        let store = &self.stores[p as usize];
+        let Some(ix) = store.index.get(e as usize) else { return false };
+        if ix.key != key || ix.logical_kind() != KIND_CODE || ix.len == 0 { return false; }
+        ix.sum == sum || super::stored_tier(store, e as usize, key)
+            .is_some_and(|current| super::tier_rank(current) <= super::tier_rank(tier))
+    }
+
     /// At exit an unkeyed slot may still use the verified entry it was prelinked from, with
     /// all the crate dependencies against which that entry was checked.
     fn image_slot_entry(&mut self, u: &Unit, id: u32, pend: &HashMap<u128, usize>) -> Option<(u128, Vec<u32>)> {
@@ -2028,7 +2040,7 @@ impl Linker {
     fn img_live(&mut self, im: &Img, si: usize, need: &mut [bool], need_sym: &mut [bool], crates: bool) -> bool {
         let s = &im.slots[si];
         let in_range = s.code.0.checked_add(s.code.1).map_or(false, |e| e <= im.blob.len());
-        if !in_range || crates && !im.flat[s.crates.0..s.crates.1].iter().all(|&c| im.crate_ok.get(c as usize) == Some(&true)) || !self.cache().has_index(&s.entry) {
+        if !in_range || crates && !im.flat[s.crates.0..s.crates.1].iter().all(|&c| im.crate_ok.get(c as usize) == Some(&true)) {
             return false;
         }
         // a build of the slot at a higher tier replaced its entry after this image was made (O3 over
@@ -2036,7 +2048,7 @@ impl Linker {
         // the first call links the entry (O2 code, marked: no build of it again). Prelinking the
         // image's lower-tier code would run it and build the entry's code again on every launch
         // (the image is made again past 2% of such slots: record_manifest).
-        if self.cache().entry_tier(s.entry).is_some_and(|t| super::tier_rank(t) > super::tier_rank(s.tier)) {
+        if !self.cache().image_tier_current(s.entry, s.sum, s.tier) {
             return false;
         }
         let nk = need.len();

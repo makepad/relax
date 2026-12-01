@@ -224,6 +224,18 @@ fn frame(src: &[u8], max_len: usize) -> Option<(usize, &[u8])> {
     Some((n, block))
 }
 
+/// The declared byte count of a plausible cache frame, without reading its token stream.
+pub fn framed_len(src: &[u8], max_len: usize) -> Option<usize> {
+    let (n, block) = frame(src, max_len)?;
+    (!block.is_empty() && n <= block.len().saturating_mul(255)).then_some(n)
+}
+
+/// Decode a cache frame into reusable storage. Even a bad header clears the previous result.
+pub fn decompress_framed_into(src: &[u8], max_len: usize, dst: &mut Vec<u8>) -> bool {
+    dst.clear();
+    frame(src, max_len).is_some_and(|(len, block)| decode(block, dst, len).is_some())
+}
+
 pub fn decompress_framed(src: &[u8], max_len: usize) -> Option<Vec<u8>> {
     let (n, block) = frame(src, max_len)?;
     decompress_block(block, n)
@@ -251,6 +263,13 @@ mod tests {
         assert_eq!(decompress_block(&compress_block(b), b.len()).as_deref(), Some(b));
         let frame = compress_framed(b);
         assert_eq!(decompress_framed(&frame, b.len()).as_deref(), Some(b));
+        let mut scratch = Vec::with_capacity(b.len());
+        let ptr = scratch.as_ptr();
+        assert!(decompress_framed_into(&frame, b.len(), &mut scratch));
+        assert_eq!(scratch, b);
+        assert_eq!(scratch.as_ptr(), ptr);
+        assert!(!decompress_framed_into(&frame[..3], b.len(), &mut scratch));
+        assert!(scratch.is_empty());
         if !b.is_empty() { assert!(decompress_framed(&frame, b.len() - 1).is_none()); }
         for len in [0, 1, 4, 17, 64, b.len() / 2, b.len().saturating_sub(1), b.len()] {
             if len <= b.len() { assert_eq!(decompress_framed_prefix(&frame, len).as_deref(), Some(&b[..len])); }

@@ -235,15 +235,38 @@ fields!(ExpUse, path, vis);
 fields!(UseItem, module, path, bind, vis);
 fields!(ModItem, pos, end, macro_use, vis);
 fields!(LazyCtx, krate, path, module_path, mods, s2_fmt);
-/// Option<Box<LazyCtx>>'s encoding
+/// Tags 0 and 1 retain the plain Option encoding. Tag 2 carries a length-prefixed
+/// LZ4 frame of a present context, so a mapped file can test presence without inflating.
 impl Codec for crate::parser::FileLazy {
     fn put(&self, w: &mut Vec<u8>) {
-        match self.image() {
-            Some(bytes) => w.extend_from_slice(bytes),
-            None => { self.is_some().put(w); if let Some(c) = self.as_ref() { c.put(w); } }
+        if let Some(bytes) = self.image() { w.extend_from_slice(bytes); return; }
+        let Some(ctx) = self.as_ref() else { w.push(0); return };
+        let start = w.len();
+        w.push(1);
+        ctx.put(w);
+        let raw = &w[start + 1..];
+        let frame = crate::lz4::compress_framed(raw);
+        if frame.len() + 4 < raw.len() {
+            w.truncate(start);
+            w.push(2);
+            frame.len().put(w);
+            w.extend_from_slice(&frame);
         }
     }
-    fn get(r: &mut Decode<'_>) -> Option<Self> { Some(Option::<Box<LazyCtx>>::get(r)?.into()) }
+    fn get(r: &mut Decode<'_>) -> Option<Self> { Some(read_lazy(r)?.into()) }
+}
+
+pub(crate) fn read_lazy(r: &mut Decode<'_>) -> Option<Option<Box<LazyCtx>>> {
+    Some(match u8::get(r)? {
+        0 => None,
+        1 => Some(Box::new(LazyCtx::get(r)?)),
+        2 => {
+            let n = usize::get(r)?;
+            let raw = crate::lz4::decompress_framed(r.take(n)?, u32::MAX as usize)?;
+            Some(Box::new(decode(&raw)?))
+        }
+        _ => return None,
+    })
 }
 fields!(FilePrep, idents, blocks, lines);
 fields!(crate::preload::FileIndex, ci, path, module, names, glob_names, impls, blankets, force);
@@ -655,6 +678,108 @@ pub struct DemandSlice {
     pub hash: u128,
 }
 fields!(DemandSlice, image, start, len, hash);
+
+// Within a demand-front image, sections 1 and 2 were raw source and native Tok.
+// Separate section IDs preserve both that representation and normal file-image source reuse.
+const DEMAND_SRC: u32 = 1;
+const DEMAND_TOKS: u32 = 2;
+const DEMAND_DELTA: u32 = 4;
+const DEMAND_DELTA_LZ4: u32 = 5;
+const DEMAND_SRC_LZ4: u32 = 6;
+
+/// Span starts can move backwards in expanded or reordered scans. A wrapping u32 gap from
+/// the preceding end preserves those positions as well as the usual zero- or one-byte gap.
+pub fn demand_surface_image<'a>(src: &'a [u8], toks: &'a [crate::lexer::Tok]) -> crate::image::Writer<'a> {
+    let mut image = crate::image::Writer::default();
+    // Each image section occupies a whole number of 8-byte units on disk.
+    let units = |len: usize| len.div_ceil(8);
+    let compressed = (!src.is_empty()).then(|| crate::lz4::compress_block(src));
+    if let Some(compressed) = compressed.filter(|bytes| units(bytes.len()) < units(src.len())) {
+        image.add_bytes(DEMAND_SRC_LZ4, compressed);
+    } else {
+        image.add(DEMAND_SRC, src);
+    }
+
+    let mut rows = Vec::with_capacity(toks.len() * 3);
+    let mut previous_end: u32 = 0;
+    for t in toks {
+        rows.push(t.kind as u8);
+        strings::put_var(&mut rows, u64::from(t.lo.wrapping_sub(previous_end)));
+        strings::put_var(&mut rows, u64::from(t.hi.wrapping_sub(t.lo)));
+        previous_end = t.hi;
+    }
+    let raw_len = std::mem::size_of_val(toks);
+    let compressed = crate::lz4::compress_framed(&rows);
+    if units(compressed.len()) < units(rows.len().min(raw_len)) {
+        image.add_bytes(DEMAND_DELTA_LZ4, compressed);
+    } else if units(rows.len()) < units(raw_len) {
+        image.add_bytes(DEMAND_DELTA, rows);
+    } else {
+        image.add(DEMAND_TOKS, toks);
+    }
+    image
+}
+
+impl DemandSlice {
+    pub(crate) fn read_source(&self, image: &crate::image::Reader) -> Option<crate::preload::ScanBytes> {
+        use crate::preload::ScanBytes;
+        if let Some(raw) = image.bytes(0, DEMAND_SRC) {
+            return Some(ScanBytes::Mapped(raw.get(self.start..self.start.checked_add(self.len)?)?));
+        }
+        // Compressed fallback sections always contain the whole scan.
+        if self.start != 0 { return None; }
+        crate::lz4::decompress_block(image.bytes(0, DEMAND_SRC_LZ4)?, self.len).map(ScanBytes::Owned)
+    }
+
+    pub(crate) fn read_tokens(&self, image: &crate::image::Reader, src_len: usize) -> Option<crate::arena::Arena<crate::lexer::Tok>> {
+        use crate::{arena::Arena, lexer::{T, Tok}};
+        if let Some(raw) = image.slice::<Tok>(1, DEMAND_TOKS) {
+            let slice = raw.get(self.start..self.start.checked_add(self.len)?)?;
+            if slice.iter().any(|t| t.lo > t.hi || t.hi as usize > src_len) { return None; }
+            return Some(Arena::Mapped(slice));
+        }
+        // A main file stores four-byte packed words. Its checksum and full image identity
+        // were verified before this reader was opened. Demand planning owns the unpacked
+        // prefix, just as it owns a decoded delta stream.
+        if let Some(words) = image.slice::<u32>(1, DEMAND_TOKS) {
+            let packed = crate::packed::PackedToks::mapped(words)?;
+            if self.start.checked_add(self.len)? > packed.len() { return None; }
+            let mut out = Vec::new();
+            out.try_reserve_exact(self.len).ok()?;
+            for token in packed.iter_from(self.start).take(self.len) {
+                if token.lo > token.hi || token.hi as usize > src_len { return None; }
+                out.push(token);
+            }
+            return Some(Arena::from(out));
+        }
+        if self.start != 0 { return None; }
+        // Each token uses one kind byte and two u32 varints of one to five bytes each.
+        let max_bytes = self.len.saturating_mul(11);
+        let expanded;
+        let rows = if let Some(rows) = image.bytes(1, DEMAND_DELTA) {
+            rows
+        } else {
+            expanded = crate::lz4::decompress_framed(image.bytes(1, DEMAND_DELTA_LZ4)?, max_bytes)?;
+            &expanded
+        };
+        if self.len > rows.len() / 3 || rows.len() > max_bytes { return None; }
+        let mut r = Decode::new(rows);
+        let mut toks = Vec::new();
+        toks.try_reserve_exact(self.len).ok()?;
+        let mut previous_end: u32 = 0;
+        for _ in 0..self.len {
+            let kind = T::get(&mut r)?;
+            let gap = u32::try_from(strings::get_var(&mut r)?).ok()?;
+            let len = u32::try_from(strings::get_var(&mut r)?).ok()?;
+            let lo = previous_end.wrapping_add(gap);
+            let hi = lo.checked_add(len)?;
+            if hi as usize > src_len { return None; }
+            toks.push(Tok { kind, lo, hi });
+            previous_end = hi;
+        }
+        r.bytes.is_empty().then_some(Arena::Owned(toks))
+    }
+}
 
 pub fn demand_token_hash(toks: &[crate::lexer::Tok]) -> u128 {
     let mut h = crate::sip::Sip128::new();
