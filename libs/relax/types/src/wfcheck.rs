@@ -298,6 +298,7 @@ impl Tcx {
             if self.tys.has_error(t) || self.tys.has_assoc(t) || self.tys.has_opaque(t) || self.tys.has_infer(t) { return Vec::new(); }
         }
         let Some(legacy) = self.lang_items.get(crate::lang_items::LangItem::LegacyReceiver) else { return Vec::new() };
+        let _scratch = self.tys.enter_scratch_if_none();
         let env = self.param_env_id(prog, m);
         let parent_params = self.generic_indices_of(prog, def.parent).types_consts.len() as u32;
         // 0: neither feature, 1: arbitrary_self_types, 2: with pointers. Ok: the step of the
@@ -806,6 +807,7 @@ pub mod obligations {
     /// associated type has no item of its own: its fn's). The false global bounds of an RPITIT are
     /// its fn's, which the fn's own check reports (rustc reports the same diagnostic once).
     fn with_wfcx_of(prog: &Program, tcx: &Tcx, def: DefId, item: DefId, f: impl FnOnce(&mut Wfcx<'_, '_>)) -> Vec<String> {
+        let _scratch = tcx.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), def);
         let env = tcx.param_env_id(prog, def);
         let mut w = Wfcx { prog, tcx, infcx: &infcx, ocx: ObligationCtxt::new(&infcx, prog), env, def, at: item, extra: Vec::new(), assumed_wf: Vec::new(), normalized: Default::default() };
@@ -1284,6 +1286,7 @@ pub mod obligations {
         let Some(term) = tcx.lang_items.get(crate::lang_items::LangItem::Termination) else { return Vec::new() };
         let Some(sig) = tcx.fn_sig(prog, main) else { return Vec::new() };
         if sig.n_generics != 0 || tcx.tys.has_error(sig.ret) { return Vec::new(); }
+        let _scratch = tcx.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), main);
         let env = ParamEnvId::EMPTY;
         let mut ocx = ObligationCtxt::new(&infcx, prog);
@@ -1367,6 +1370,7 @@ pub mod obligations {
             let clause = tcx.instantiate_predicate(prog, adt, &adt_args, &Predicate::dummy(PredicateKind::Clause(kind)));
             if !clauses.contains(&clause) { clauses.push(clause); }
         }
+        let _scratch = tcx.tys.enter_scratch_if_none();
         let env = tcx.intern_param_env(crate::next_solver::ParamEnv { clauses: clauses.into() });
         let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), imp);
         let mut ocx = ObligationCtxt::new(&infcx, prog);

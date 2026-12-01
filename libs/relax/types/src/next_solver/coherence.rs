@@ -105,6 +105,7 @@ impl OrphanChecker<'_> {
 impl crate::tcx::Tcx {
     /// rustc_hir_analysis/src/coherence/orphan.rs:305-385 (orphan_check) in Proper mode.
     pub fn orphan_check_impl(&self,prog:&Program,imp:DefId)->Result<(),OrphanCheckErr> {
+        let _scratch = self.tys.enter_scratch_if_none();
         let local_crate=prog.def(imp).krate;
         let mut infcx=crate::infer::InferCtxt::for_item(self, prog, crate::tcx::TypingMode::Coherence, imp);
         infcx.coherence_crate=Some(local_crate);

@@ -9,6 +9,11 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Const(pub u32);
 
+impl Const {
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { crate::types::scratch::is_scratch_raw(self.0) }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GenericArg { Lifetime(RegionId), Type(TyId), Const(Const) }
 
@@ -203,15 +208,64 @@ impl Types {
         self.consts.len()
     }
 
+    fn const_kind_scratch(&self, kind: &ConstKind) -> (bool, bool) {
+        let (mut has_scratch_id, mut has_re_var) = (false, false);
+        match kind {
+            ConstKind::Alias(_, alias) => {
+                for arg in &*alias.args {
+                    match *arg {
+                        GenericArg::Type(t) => {
+                            has_scratch_id |= t.is_scratch();
+                            has_re_var |= self.flags(t).intersects(crate::types::TypeFlags::HAS_RE_INFER);
+                        }
+                        GenericArg::Const(c) => {
+                            has_scratch_id |= c.is_scratch();
+                            if !has_re_var && !has_scratch_id {
+                                has_re_var |= self.const_flags(c).0 & crate::types::TypeFlags::HAS_RE_INFER.bits() != 0;
+                            }
+                        }
+                        GenericArg::Lifetime(r) => {
+                            has_re_var |= self.is_re_var(r);
+                        }
+                    }
+                }
+            }
+            ConstKind::Value(value) => {
+                has_scratch_id |= value.ty.is_scratch();
+                has_re_var |= self.flags(value.ty).intersects(crate::types::TypeFlags::HAS_RE_INFER);
+                if let Some(branches) = value.valtree.try_to_branch() {
+                    for &c in branches {
+                        has_scratch_id |= c.is_scratch();
+                        if !has_re_var && !has_scratch_id {
+                            has_re_var |= self.const_flags(c).0 & crate::types::TypeFlags::HAS_RE_INFER.bits() != 0;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        (has_scratch_id, has_re_var)
+    }
+
     pub fn intern_const(&self, kind: ConstKind) -> Const {
+        let (has_scratch_id, has_re_var) = self.const_kind_scratch(&kind);
+        if has_scratch_id || (has_re_var && self.scratch_active()) {
+            return crate::types::scratch::intern_const(self.instance_id(), kind);
+        }
         self.consts.intern(kind)
     }
 
     pub fn const_kind(&self, ct: Const) -> ConstKind {
+        if ct.is_scratch() {
+            return crate::types::scratch::const_kind_clone(self.instance_id(), ct);
+        }
         self.consts.kind(ct).clone()
     }
 
     fn intern_valtree(&self, kind: ValTreeKind) -> ValTree {
+        if matches!(&kind, ValTreeKind::Branch(b) if b.iter().any(|c| c.is_scratch())) {
+            return ValTree(Arc::new(kind));
+        }
         let mut table = self.consts.valtrees.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(value) = table.get(&kind) { return value.clone(); }
         let value = ValTree(Arc::new(kind.clone()));

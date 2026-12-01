@@ -63,6 +63,7 @@ pub fn overlapping_impls(tcx: &Tcx, prog: &Program, a: DefId, b: DefId, krate: u
         let br=tcx.impl_trait_ref(prog,b,&tcx.generic_indices_of(prog,b).identity_args(&tcx.tys));
         if !reject.args_may_unify(&ar.args,&br.args) { return None; }
     } else if !reject.types_may_unify(tcx.impl_self[&a],tcx.impl_self[&b]) { return None; }
+    let _scratch = tcx.tys.enter_scratch_if_none();
     let mut infcx=InferCtxt::for_item(tcx,prog,TypingMode::Coherence,b);
     infcx.coherence_crate=Some(krate);
     infcx.skip_leak_check=skip_leak_check;

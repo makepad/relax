@@ -647,6 +647,7 @@ pub fn copy_impl(prog: &Program, tcx: &Tcx, imp: DefId) -> Vec<String> {
         _ => return vec![report("E0206", "the trait `Copy` cannot be implemented for this type; type is not a structure or enumeration")],
     };
     let Some(def_adt) = tcx.adts.get(&adt) else { return Vec::new() };
+    let _scratch = tcx.tys.enter_scratch_if_none();
     let env = tcx.param_env_id(prog, imp);
     let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), imp);
     for v in &def_adt.variants {
@@ -1246,6 +1247,7 @@ pub fn union_fields(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
     let Some(adt) = tcx.adts.get(&d) else { return Vec::new() };
     if !adt.is_union { return Vec::new(); }
     let Some(copy) = tcx.copy_trait else { return Vec::new() };
+    let _scratch = tcx.tys.enter_scratch_if_none();
     let env = tcx.param_env_id(prog, d);
     let infcx = crate::infer::InferCtxt::for_item(tcx, prog, crate::tcx::TypingMode::non_body_analysis(), d);
     fn no_drop(prog: &Program, tcx: &Tcx, infcx: &crate::infer::InferCtxt, env: crate::tcx::ParamEnvId, copy: DefId, t: TyId, depth: u32) -> bool {

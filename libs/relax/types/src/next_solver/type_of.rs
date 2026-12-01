@@ -56,6 +56,7 @@ impl Tcx {
         trait_to_impl_args.extend_from_slice(&method_args[parent_count..]);
         let mut clauses = self.clauses_of(prog, imp);
         for p in self.own_clauses_of(prog, trait_method) { clauses.push(self.instantiate_predicate(prog, trait_method, &trait_to_impl_args, &p)); }
+        let _scratch = self.tys.enter_scratch_if_none();
         let mut infcx = InferCtxt::for_item(self, prog, TypingMode::non_body_analysis(), method);
 
         let env = super::param_env::normalize_param_env_or_error(

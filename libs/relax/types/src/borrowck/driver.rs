@@ -411,6 +411,7 @@ fn check_group(g: &Group<'_, '_>, owners: &[CheckedBody], anon_const: bool, v: &
     let closure_order: Vec<u32> = built.iter().filter_map(|(o, _)| match o.kind { OwnerKind::Closure(e) | OwnerKind::InlineConst(e) => Some(e.0), _ => None }).collect();
     // `mir_coroutine_witnesses` of the coroutines of this root: dropck of their creators, auto traits.
     publish_coroutine_witnesses(prog, tcx, env, typeck, &built);
+    let _scratch = tcx.tys.enter_scratch();
     check_coroutine_obligations(prog, tcx, env, typeck, v);
 
     // MoveData, signature regions, inference contexts, MIR type check.

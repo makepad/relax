@@ -29,6 +29,7 @@ impl Types {
 }
 impl Codec for TyId {
     fn put(&self, w: &mut Vec<u8>) {
+        assert!(!self.is_scratch(), "relax: scratch TyId cannot be serialized");
         // Cache publication can run from atexit, after verification's TLS was destroyed.
         let semantic = SEMANTIC.try_with(|s| s.borrow().as_ref().map(|s| (s.types, s.hashes[self.0 as usize]))).ok().flatten();
         let Some((types, hash)) = semantic else { self.0.put(w); return; };
@@ -49,6 +50,7 @@ impl Codec for TyId {
 /// A list's id; under `with_semantic_ids` its elements (as the Vec it was).
 impl<T: ListElem + Codec> Codec for List<T> {
     fn put(&self, w: &mut Vec<u8>) {
+        assert!(!self.is_scratch(), "relax: scratch List cannot be serialized");
         let types = SEMANTIC.try_with(|s| s.borrow().as_ref().map(|s| s.types)).ok().flatten();
         if let Some(types) = types { unsafe { &*types }.list(*self).to_vec().put(w); } else { self.raw().put(w); }
     }
@@ -63,6 +65,7 @@ impl Codec for RegionId {
 }
 impl Codec for RegionArgsId {
     fn put(&self, w: &mut Vec<u8>) {
+        assert!(!self.is_scratch(), "relax: scratch RegionArgsId cannot be serialized");
         let types = SEMANTIC.try_with(|s| s.borrow().as_ref().map(|s| s.types)).ok().flatten();
         // (a list's semantic form: its length, then each region's kind)
         if let Some(types) = types { let args = unsafe { &*types }.region_args(*self); args.len().put(w); for r in args { r.put(w); } } else { self.0.put(w); }
@@ -94,6 +97,7 @@ impl Codec for AliasTyKind {
 }
 impl Codec for crate::consts::Const {
     fn put(&self, w: &mut Vec<u8>) {
+        assert!(!self.is_scratch(), "relax: scratch Const cannot be serialized");
         let types = SEMANTIC.try_with(|s| s.borrow().as_ref().map(|s| s.types)).ok().flatten();
         if let Some(types) = types { unsafe { &*types }.const_kind(*self).put(w); } else { self.0.put(w); }
     }

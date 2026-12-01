@@ -156,6 +156,12 @@ impl<'a> MirBorrowckCtxt<'a> {
             let default = views.default_trait.is_some_and(|td| {
                 self.tcx.type_implements_trait(views.prog, views.typing_env, crate::next_solver::TraitRef { def_id: td, args: vec![crate::consts::GenericArg::Type(fty)] }).must_apply_modulo_regions()
             });
+            let mut fplace = fplace;
+            for elem in &mut fplace.projection {
+                if let PlaceElem::Field(_, ty) = elem {
+                    *ty = self.tcx.tys.erase_regions(*ty);
+                }
+            }
             let record = FvRecordRaw { span: fspan, place: Some(fplace), default, access: span, hoist: None };
             return Some(FvOutcome { accepted: true, note: Some(FvNote::Narrowed { why }), record: Some(record) });
         }

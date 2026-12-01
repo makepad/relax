@@ -147,6 +147,7 @@ impl Tcx {
             let indices = self.generic_indices_of(prog, parent);
             clauses.push(collect::trait_predicate(parent, args[..indices.types_consts.len() + indices.lifetimes.len()].to_vec()));
         }
+        let _scratch = self.tys.enter_scratch_if_none();
         let mut infcx = crate::infer::InferCtxt::new(self, crate::tcx::TypingMode::PostAnalysis, TypingEnv::fully_monomorphized(prog).limit);
         infcx.rerun_overflow_at_twice_the_limit = false;
 

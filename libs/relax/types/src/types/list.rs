@@ -17,6 +17,8 @@ impl<T> List<T> {
     /// Every empty list is EMPTY (interning returns it), so this needs no arena read.
     #[inline]
     pub fn is_empty(self) -> bool { self.0 == 0 }
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { super::scratch::is_scratch_raw(self.0) }
     pub(crate) fn from_raw(id: u32) -> Self { List(id, std::marker::PhantomData) }
     pub(crate) fn raw(self) -> u32 { self.0 }
 }
@@ -33,11 +35,23 @@ impl<T> std::fmt::Debug for List<T> {
 /// Element types a list holds: plain u32 words, `WORDS` per element.
 /// SAFETY: implementors are exactly `WORDS` u32s (size, alignment, no padding, any value
 /// this build wrote reads back as itself).
-pub unsafe trait ListElem: Copy + 'static { const WORDS: usize; }
-unsafe impl ListElem for TyId { const WORDS: usize = 1; }
+pub unsafe trait ListElem: Copy + 'static {
+    const WORDS: usize;
+    #[inline(always)]
+    fn is_scratch(self) -> bool { false }
+}
+unsafe impl ListElem for TyId {
+    const WORDS: usize = 1;
+    #[inline(always)]
+    fn is_scratch(self) -> bool { super::scratch::is_scratch_raw(self.0) }
+}
 unsafe impl ListElem for DefId { const WORDS: usize = 1; }
 unsafe impl ListElem for super::RegionId { const WORDS: usize = 1; }
-unsafe impl ListElem for (DefId, TyId, u32) { const WORDS: usize = 3; }
+unsafe impl ListElem for (DefId, TyId, u32) {
+    const WORDS: usize = 3;
+    #[inline(always)]
+    fn is_scratch(self) -> bool { super::scratch::is_scratch_raw(self.1.0) }
+}
 const _: () = {
     assert!(std::mem::size_of::<TyId>() == 4 && std::mem::align_of::<TyId>() == 4);
     assert!(std::mem::size_of::<super::RegionId>() == 4 && std::mem::align_of::<super::RegionId>() == 4);
@@ -52,8 +66,8 @@ const _: () = {
 /// slices into them), so a list holds at most LIST_CHUNK - 1 words.
 const LIST_CHUNK_BITS: u32 = 16;
 const LIST_CHUNK: usize = 1 << LIST_CHUNK_BITS;
-/// 2^29 words at most (a list id holds a position in its high 29 bits).
-const LIST_MAX_CHUNKS: usize = 1 << 13;
+/// 2^28 words at most (bit 31 is reserved for thread-local scratch lists).
+const LIST_MAX_CHUNKS: usize = 1 << 12;
 /// A list id's low bits: its word count, or LONG when a length word precedes the words.
 const LEN_BITS: u32 = 3;
 const LONG: u32 = (1 << LEN_BITS) - 1;
@@ -216,6 +230,7 @@ impl Lists {
         }
         self.end.store((p + need) as u32, Ordering::Release);
         let id = (((p + head_words) as u32) << LEN_BITS) | (w.len() as u32).min(LONG);
+        debug_assert!(!super::scratch::is_scratch_raw(id));
         let slot = (h as u64) << 32 | id as u64;
         self.index.claim(&mut g, h, slot, || self.index.table().filled().map(|s| ((s >> 32) as u32, s)).chain(std::iter::once((h, slot))));
         id
@@ -303,6 +318,11 @@ impl Types {
     /// The elements of an interned list.
     #[inline(always)]
     pub fn list<T: ListElem>(&self, l: List<T>) -> &[T] {
+        if l.is_scratch() {
+            let (ptr, len) = super::scratch::list_words(self.instance_id, l.0);
+            // SAFETY: scratch lists of T were interned from &[T] and chunks never move while live.
+            return unsafe { std::slice::from_raw_parts(ptr as *const T, len / T::WORDS) };
+        }
         let w = self.lists.words(l.0);
         // SAFETY: lists of T were interned from &[T] (ListElem: T is WORDS plain u32s)
         unsafe { std::slice::from_raw_parts(w.as_ptr() as *const T, w.len() / T::WORDS) }
@@ -310,8 +330,14 @@ impl Types {
 
     /// Interns a list (`List::EMPTY` for an empty one).
     pub fn mk_list<T: ListElem>(&self, v: &[T]) -> List<T> {
+        if v.is_empty() {
+            return List::EMPTY;
+        }
         // SAFETY: as `list`
         let w = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u32, v.len() * T::WORDS) };
+        if v.iter().any(|e| e.is_scratch()) {
+            return List(super::scratch::intern_list(self.instance_id, w), std::marker::PhantomData);
+        }
         List(self.lists.intern(w), std::marker::PhantomData)
     }
 }

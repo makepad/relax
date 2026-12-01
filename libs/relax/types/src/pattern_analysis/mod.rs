@@ -606,6 +606,7 @@ impl<'a> Cx<'a> {
     fn type_marked_structural(&self, t: TyId) -> bool {
         let t = self.tcx.tys.erase_all_regions(t);
         let Some(td) = self.tcx.lang_items.get(crate::lang_items::LangItem::StructuralPeq) else { return true };
+        let _scratch = self.tcx.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::new(self.tcx, crate::tcx::TypingMode::non_body_analysis(), self.env.limit);
         let goal = crate::next_solver::Goal { param_env: self.env.param_env, predicate: crate::next_solver::collect::trait_predicate(td, vec![crate::consts::GenericArg::Type(t)]) };
         infcx.evaluate_obligation(self.prog, goal).may_apply()
@@ -624,6 +625,7 @@ impl<'a> Cx<'a> {
         if !matches!(self.kind(t), TyKind::Adt(..) | TyKind::Ref(..) | TyKind::Slice(_) | TyKind::Array(..) | TyKind::Tuple(_)) { return; }
         let t = self.tcx.tys.erase_all_regions(t);
         if let Some(pe) = self.tcx.lang_items.get(crate::lang_items::LangItem::PartialEq) {
+            let _scratch = self.tcx.tys.enter_scratch_if_none();
             let infcx = crate::infer::InferCtxt::new(self.tcx, crate::tcx::TypingMode::non_body_analysis(), self.env.limit);
             let goal = crate::next_solver::Goal { param_env: self.env.param_env, predicate: crate::next_solver::collect::trait_predicate(pe, vec![crate::consts::GenericArg::Type(t), crate::consts::GenericArg::Type(t)]) };
             if !infcx.evaluate_obligation(self.prog, goal).may_apply() { self.not_structural(t, pos); }

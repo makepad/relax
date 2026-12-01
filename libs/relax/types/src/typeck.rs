@@ -233,6 +233,65 @@ pub struct Body {
 }
 
 impl Body {
+    /// Verifies that no transient scratch interner IDs escaped into a finished typeck `Body`.
+    pub fn assert_no_scratch(&self) {
+        let check_ty = |t: TyId, what: &str| {
+            assert!(!t.is_scratch(), "relax: scratch TyId escaped into typeck::Body.{what} for {:?}", self.def);
+        };
+        let check_list = |l: crate::types::TyList, what: &str| {
+            assert!(!l.is_scratch(), "relax: scratch TyList escaped into typeck::Body.{what} for {:?}", self.def);
+        };
+        let check_place = |p: &crate::expr_use::Place, what: &str| {
+            check_ty(p.root_ty, what);
+            for &(_, t) in &p.projections { check_ty(t, what); }
+        };
+        for &t in &self.args { check_ty(t, "args"); }
+        for (i, &t) in self.expr_ty.iter().enumerate() { if self.expr_typed.get(i) { check_ty(t, "expr_ty"); } }
+        for (i, &t) in self.pat_ty.iter().enumerate() { if self.pat_typed.get(i) { check_ty(t, "pat_ty"); } }
+        check_ty(self.ret, "ret");
+        for &t in self.hidden_types.values() { check_ty(t, "hidden_types"); }
+        for &(_, t, _) in &self.awaits { check_ty(t, "awaits"); }
+        for l in &self.locals { check_ty(l.ty, "locals"); }
+        for &l in self.res_args.values() { check_list(l, "res_args"); }
+        for m in self.methods.values() { check_list(m.args, "methods"); }
+        for m in self.binops.values() { check_list(m.args, "binops"); }
+        for &(_, l) in self.ov_index.values().chain(self.mutable_index.values()).chain(self.std_index.values()).chain(self.for_next.values()) {
+            check_list(l, "index/for_next");
+        }
+        for &(_, l, t) in self.for_into.values() { check_list(l, "for_into"); check_ty(t, "for_into"); }
+        for &(_, l, t) in self.try_branch.values() { check_list(l, "try_branch"); check_ty(t, "try_branch"); }
+        for &(_, l) in self.try_from_residual.values() { check_list(l, "try_from_residual"); }
+        for a in self.adjustments.values() {
+            for adj in a.operand.iter().chain(a.value.iter()) {
+                check_ty(adj.target, "adjustments");
+                match adj.kind {
+                    adjustments::Adjust::Deref(Some((_, l))) => check_list(l, "adjustments.deref"),
+                    adjustments::Adjust::Coerce(Coerce::ToDyn(a, b) | Coerce::Upcast(a, b)) => {
+                        check_ty(a, "adjustments.coerce"); check_ty(b, "adjustments.coerce");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for s in self.closure_sigs.values() {
+            check_ty(s.bound, "closure_sigs"); check_ty(s.liberated, "closure_sigs");
+            if let Some((a, b)) = s.annotation_eq { check_ty(a, "closure_sigs"); check_ty(b, "closure_sigs"); }
+        }
+        for c in self.call_traits.values() { check_ty(c.self_ty, "call_traits"); check_ty(c.tupled_args, "call_traits"); }
+        for &t in self.inline_const_types.values() { check_ty(t, "inline_const_types"); }
+        for cap in self.min_captures.values() {
+            for c in &cap.captures { check_place(&c.place, "min_captures"); }
+            for (p, _, _) in &cap.fake_reads { check_place(p, "min_captures.fake_reads"); }
+            if let Some(co) = &cap.coroutine {
+                for c in &co.by_move { check_place(&c.place, "min_captures.coroutine.by_move"); }
+                for c in &co.child_captures { for &(_, t) in &c.projections { check_ty(t, "min_captures.coroutine.child"); } }
+            }
+        }
+        if let Some(env) = self.param_env {
+            assert!(!env.is_scratch(), "relax: scratch ParamEnvId escaped into typeck::Body.param_env for {:?}", self.def);
+        }
+    }
+
     /// A body with nothing in it (compiler-generated functions lowered without source).
     pub fn empty(def: DefId, args: Vec<TyId>, file: u32, unit: TyId) -> Body {
         Body {
@@ -1085,7 +1144,12 @@ impl<'a> Fcx<'a> {
             };
             self.b.errors.push(self.prog.record_error(self.file, self.last_lo, "typeck", message));
         }
+        if self.b.ret.is_scratch() {
+            self.b.ret = self.tcx.tys.erase_regions(self.b.ret);
+        }
         self.b.freeze();
+        #[cfg(debug_assertions)]
+        self.b.assert_no_scratch();
         self.b
     }
     fn ast(&self) -> &'a Ast {

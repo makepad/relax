@@ -76,6 +76,7 @@ impl Tcx {
             self, prog, ParamEnv { clauses: clauses.into() }, cause);
         let env = self.intern_param_env(env);
 
+        let _scratch = self.tys.enter_scratch_if_none();
         let infcx = InferCtxt::for_item(self, prog, mode, method);
 
         let mut ocx = ObligationCtxt::new(&infcx, prog);
@@ -166,6 +167,7 @@ impl Tcx {
         args.extend_from_slice(&identity[parent.types_consts.len() + parent.lifetimes.len()..]);
         let env = self.param_env_id(prog, item);
         let normalize_env = self.intern_param_env(self.param_env_with_gat_bounds(prog, item)?);
+        let _scratch = self.tys.enter_scratch_if_none();
         let infcx = InferCtxt::for_item(self, prog, TypingMode::non_body_analysis(), item);
         let mut ocx = ObligationCtxt::new(&infcx, prog);
         let mut obligations = Vec::new();
@@ -314,6 +316,7 @@ impl Tcx {
     /// rustc_ty_utils/src/ty.rs:348-398: normalize, then inspect the structural tail;
     /// an unconstrained parameter is not guaranteed unsized.
     fn impl_self_is_guaranteed_unsized(&self, prog: &Program, imp: DefId) -> Result<bool, String> {
+        let _scratch = self.tys.enter_scratch_if_none();
         let infcx = InferCtxt::for_item(self, prog, TypingMode::non_body_analysis(), imp);
         let mut ocx = ObligationCtxt::new(&infcx, prog);
         let env = self.param_env_id(prog, imp);

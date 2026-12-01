@@ -106,7 +106,7 @@ impl Checker<'_> {
         // environment is the closure itself or a reference to it).
         if matches!(self.body.source.kind, BodyKind::Closure(_)) && self.body.arg_count >= 1 {
             let mut env = self.body.local_decls.get(1).map(|d| d.ty);
-            while let Some(ty) = env.filter(|t| (t.0 as usize) < self.tcx.tys.len()) {
+            while let Some(ty) = env.filter(|t| self.tcx.tys.contains(*t)) {
                 match self.tcx.tys.kind(ty) {
                     TyKind::Ref(_, inner, _) => env = Some(*inner),
                     TyKind::Closure(_, _, args) => {
@@ -150,7 +150,7 @@ impl Checker<'_> {
         }
     }
     fn primitive(&self, ty: TyId) -> bool {
-        (ty.0 as usize) < self.tcx.tys.len()
+        self.tcx.tys.contains(ty)
             && matches!(self.tcx.tys.kind(ty), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_))
     }
 }
@@ -187,7 +187,7 @@ impl Visitor for Checker<'_> {
         }
     }
     fn visit_ty(&mut self, ty: &TyId) {
-        if ty.0 as usize >= self.tcx.tys.len() {
+        if !self.tcx.tys.contains(*ty) {
             self.fail("type is out of range");
         }
     }

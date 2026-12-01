@@ -30,7 +30,10 @@ pub use closure::ClosureArgs;
 mod list;
 #[path = "types/index.rs"]
 pub(crate) mod index;
+#[path = "types/scratch.rs"]
+pub(crate) mod scratch;
 pub use list::{List, ListElem, TyList};
+pub use scratch::ScratchGuard;
 
 /// Zero denotes the innermost binder, as in the existing region representation.
 pub type DebruijnIndex = u32;
@@ -66,6 +69,12 @@ pub struct PlaceholderType {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TyId(pub u32);
+
+impl TyId {
+    /// Whether this type lives in the calling thread's transient scratch interner overlay.
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { scratch::is_scratch_raw(self.0) }
+}
 
 /// Interned lifetime; zero is the erased region in every Types interner.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -115,6 +124,8 @@ pub struct RegionArgsId(pub u32);
 
 impl RegionArgsId {
     pub const EMPTY: Self = Self(0);
+    #[inline(always)]
+    pub fn is_scratch(self) -> bool { scratch::is_scratch_raw(self.0) }
 }
 
 /// The region interner: kinds in an append-only arena whose published entries are read without a
@@ -451,6 +462,7 @@ impl Preinterned {
 /// a hash index (index.rs) that grows with the number of types and is read without locks (an
 /// entry is complete before its slot publishes it, Release/Acquire); inserts take its lock.
 pub struct Types {
+    instance_id: u64,
     image: Option<collected::MappedTypes>,
     lists: list::Lists,
     pub(crate) consts: crate::consts::ConstInterner,
@@ -505,6 +517,7 @@ impl Drop for Types {
 impl Types {
     pub fn new() -> Types {
         let t = Types {
+            instance_id: scratch::next_types_id(),
             image: None,
             lists: list::Lists::new(),
             consts: crate::consts::ConstInterner::default(),
@@ -574,8 +587,68 @@ impl Types {
                 self.region_kind(*id) == RegionKind::ReBound(d as u32, BoundVar(v as u32))))
     }
 
+    /// Enters an isolated thread-local scratch interning scope for transient `HAS_RE_INFER`
+    /// types, lists, region argument lists, constants and parameter environments.
+    #[inline]
+    pub fn enter_scratch(&self) -> ScratchGuard {
+        scratch::enter(self.instance_id)
+    }
+
+    /// Enters a thread-local scratch scope if none is already active for this `Types` instance.
+    #[inline]
+    pub fn enter_scratch_if_none(&self) -> ScratchGuard {
+        scratch::enter_if_none(self.instance_id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    #[inline(always)]
+    pub(crate) fn scratch_active(&self) -> bool {
+        scratch::is_active(self.instance_id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_re_var(&self, r: RegionId) -> bool {
+        matches!(self.region_kind(r), RegionKind::ReVar(_))
+    }
+
+    #[inline]
+    fn kind_has_scratch_id(k: &TyKind) -> bool {
+        match k {
+            TyKind::Tuple(v) => v.is_scratch(),
+            TyKind::Array(e, l) => e.is_scratch() || l.is_scratch(),
+            TyKind::Slice(e) | TyKind::Ref(_, e, _) | TyKind::Ptr(_, e) => e.is_scratch(),
+            TyKind::Adt(_, v, rs) | TyKind::FnDef(_, v, rs) | TyKind::Alias(_, AliasTy { args: v, regions: rs, .. }) => {
+                v.is_scratch() || rs.is_scratch()
+            }
+            TyKind::FnPtr(ps, r, _, _) => ps.is_scratch() || r.is_scratch(),
+            TyKind::Closure(_, _, ClosureArgs { parent_args, closure_kind_ty, closure_sig_as_fn_ptr_ty, tupled_upvars_ty }) => {
+                parent_args.is_scratch() || closure_kind_ty.is_scratch()
+                    || closure_sig_as_fn_ptr_ty.is_scratch() || tupled_upvars_ty.is_scratch()
+            }
+            TyKind::Dyn(_, v, bs, rs, _, _, _) => v.is_scratch() || bs.is_scratch() || rs.is_scratch(),
+            TyKind::Const(ct) => ct.is_scratch(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn kind_direct_re_var(&self, k: &TyKind) -> bool {
+        match k {
+            TyKind::Ref(_, _, r) | TyKind::Dyn(_, _, _, _, r, _, _) => self.is_re_var(*r),
+            _ => false,
+        }
+    }
+
     #[inline(always)]
     fn entry(&self, t: TyId) -> &Entry {
+        if t.is_scratch() {
+            // SAFETY: scratch chunks never move while their owning scope is alive.
+            return unsafe { &*scratch::entry_ptr(self.instance_id, t) };
+        }
         let i = t.0 as usize;
         if let Some(image) = &self.image {
             if i < image.len() { return image.entry(i); }
@@ -622,6 +695,15 @@ impl Types {
     /// Number of interned types.
     pub fn len(&self) -> usize {
         self.len.load(std::sync::atomic::Ordering::Acquire) as usize
+    }
+
+    /// Whether `t` names a live type in this interner (permanent or in an active scratch frame).
+    #[inline]
+    pub fn contains(&self, t: TyId) -> bool {
+        if t.is_scratch() {
+            return scratch::contains_ty(self.instance_id, t);
+        }
+        (t.0 as usize) < self.len()
     }
 
     /// (interned regions, interned region lists): the settle rebuild compares them before and
@@ -699,19 +781,52 @@ impl Types {
         self.intern_kind(k)
     }
 
-    fn intern_kind(&self, k: TyKind) -> TyId {
-        use std::sync::atomic::Ordering::{Relaxed, Release};
-        let h = Self::hash_of(&k);
-        if let Some(id) = self.find(h, &k) {
+    fn intern_scratch(&self, h: u32, k: TyKind) -> TyId {
+        if let Some(id) = scratch::find_ty(self.instance_id, h, &k) {
             return id;
         }
         let (binder_flags, outer_exclusive_binder) = self.binder_flags_of(&k);
+        self.intern_scratch_with_flags(h, k, binder_flags, outer_exclusive_binder)
+    }
+
+    fn intern_scratch_with_flags(&self, h: u32, k: TyKind, binder_flags: u32, outer_exclusive_binder: DebruijnIndex) -> TyId {
+        let m = meta(self.flags_of(&k) | binder_flags, self.depth_of(&k), outer_exclusive_binder);
+        let erased = self.erased_kind(&k).map(|k| self.intern(k));
+        if erased.is_some() {
+            self.free_regions.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        debug_assert!(erased.is_some_and(|e| !e.is_scratch()), "relax: scratch type erased to scratch");
+        let entry = Entry { kind: k, hash: h, erased: erased.unwrap_or(TyId(0)), meta: m };
+        scratch::insert_ty(self.instance_id, entry, erased.is_none())
+    }
+
+    fn intern_kind(&self, k: TyKind) -> TyId {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let h = Self::hash_of(&k);
+        let has_scratch_id = Self::kind_has_scratch_id(&k);
+        let scratch_active = has_scratch_id || scratch::is_active(self.instance_id);
+        if has_scratch_id || (scratch_active && self.kind_direct_re_var(&k)) {
+            return self.intern_scratch(h, k);
+        }
+        if let Some(id) = self.find(h, &k) {
+            return id;
+        }
+        if scratch_active {
+            if let Some(id) = scratch::find_ty(self.instance_id, h, &k) {
+                return id;
+            }
+        }
+        let (binder_flags, outer_exclusive_binder) = self.binder_flags_of(&k);
+        if scratch_active && (binder_flags & TypeFlags::HAS_RE_INFER.bits() != 0) {
+            return self.intern_scratch_with_flags(h, k, binder_flags, outer_exclusive_binder);
+        }
         let m = meta(self.flags_of(&k) | binder_flags, self.depth_of(&k), outer_exclusive_binder);
         // Before taking the intern table's lock: erasure may intern a new type.
         let erased = self.erased_kind(&k).map(|k| self.intern(k));
         if erased.is_some() {
             self.free_regions.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        debug_assert!(!Self::kind_has_scratch_id(&k), "relax: scratch child entered global Types");
         let mut g = self.index.lock();
         if let Some(id) = self.find(h, &k) {
             return id;
@@ -815,9 +930,16 @@ impl Types {
     /// An already interned type.
     pub fn lookup(&self, k: &TyKind) -> Option<TyId> {
         let h = Self::hash_of(k);
+        let has_scratch_id = Self::kind_has_scratch_id(k);
+        let scratch_active = has_scratch_id || scratch::is_active(self.instance_id);
+        if has_scratch_id || (scratch_active && self.kind_direct_re_var(k)) {
+            return scratch::find_ty(self.instance_id, h, k);
+        }
         // (a miss may be a replaced table's, its pages given back: the current one answers under
         // the lock)
-        self.find(h, k).or_else(|| { let _g = self.index.lock(); self.find(h, k) })
+        self.find(h, k)
+            .or_else(|| { let _g = self.index.lock(); self.find(h, k) })
+            .or_else(|| if scratch_active { scratch::find_ty(self.instance_id, h, k) } else { None })
     }
 
     #[inline(always)]
@@ -1147,6 +1269,9 @@ impl Types {
 
     pub fn intern_region_args(&self, args: &[RegionId]) -> RegionArgsId {
         if args.is_empty() { return RegionArgsId::EMPTY; }
+        if scratch::is_active(self.instance_id) && args.iter().any(|&r| self.is_re_var(r)) {
+            return scratch::intern_rargs(self.instance_id, args);
+        }
         let r = &self.regions;
         r.index(&self.lists);
         let h = region_hash(args);
@@ -1161,6 +1286,11 @@ impl Types {
     #[inline]
     pub fn region_args(&self, id: RegionArgsId) -> &[RegionId] {
         if id == RegionArgsId::EMPTY { return &[]; }
+        if id.is_scratch() {
+            let (ptr, len) = scratch::rargs_slice(self.instance_id, id);
+            // SAFETY: scratch word chunks never move while the owning scope is alive.
+            return unsafe { std::slice::from_raw_parts(ptr, len) };
+        }
         self.list(self.regions.args[id.0 as usize - 1])
     }
 

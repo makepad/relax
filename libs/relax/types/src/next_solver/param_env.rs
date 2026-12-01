@@ -171,6 +171,7 @@ fn replace_infer_and_non_rigid_alias_with_error(infcx: &InferCtxt<'_>, clauses: 
 /// rustc_trait_selection/src/traits/mod.rs:330-433, including its deliberate
 /// ignoring of region errors and its delayed-bug recovery for unconstrained vars.
 fn do_normalize_clauses(tcx: &Tcx, prog: &Program, cause: ObligationCause, elaborated_env: ParamEnv, clauses: Vec<Predicate>) -> Vec<Predicate> {
+    let _scratch = tcx.tys.enter_scratch();
     let mut infcx = InferCtxt::for_item(tcx, prog, TypingMode::non_body_analysis(), cause.body_id);
     infcx.cause = cause;
 

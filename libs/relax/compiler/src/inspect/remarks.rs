@@ -85,10 +85,11 @@ pub fn counts_of(id: u32) -> Vec<(u64, u64)> {
 /// The O3 build of slot `id` kept these call sites as calls (its last inlining round).
 pub fn record_inline(id: u32, v: Vec<SiteRemark>) {
     let _k = crate::zone_alloc::kept();
+    // a copy in the kept heap: `v` was built in the O3 job's arena (a shrink moves it only when
+    // it has spare capacity; an exact-sized one stayed behind as a job survivor)
+    let v = v.to_vec();
     let mut g = INLINE.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
-    let mut v = v;
-    v.shrink_to_fit();
     m.insert(id, v);
 }
 
@@ -104,4 +105,63 @@ pub(crate) unsafe fn reset_statics() {
     reset(&SPILLS, relax_session::sync::Mutex::new(None));
     reset(&LOOPS, relax_session::sync::Mutex::new(None));
     reset(&COUNTS, relax_session::sync::Mutex::new(None));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_remarks_never_retain_burst_arena_buffers() {
+        let test_slot = u32::MAX - 17;
+        let _comp = crate::zone_alloc::compiler();
+        {
+            let _job = crate::zone_alloc::job("test-remarks", true);
+            // Exact power-of-two capacity (`len == cap`), where `Vec::shrink_to_fit` is a no-op.
+            let mut inlines = Vec::with_capacity(4);
+            for i in 0..4u32 {
+                inlines.push(SiteRemark { pos: i as u64, callee: i, why: 1, hot: false, size: 10, a: 0, b: 0 });
+            }
+            assert_eq!(inlines.len(), inlines.capacity());
+            record_inline(test_slot, inlines);
+
+            let mut spills = Vec::with_capacity(4);
+            for i in 0..4u32 {
+                spills.push(relax_backend::remark::SpillRemark { pos: i as u64, flt: false, uses: 1, calls: 0, pressure: 4, span: 8 });
+            }
+            assert_eq!(spills.len(), spills.capacity());
+            record_spills(test_slot, spills);
+
+            let mut loops = Vec::with_capacity(4);
+            for i in 0..4u32 {
+                loops.push(relax_backend::remark::LoopRemark { pos: i as u64, pass: "test", stage: 1, done: true, reason: "" });
+            }
+            assert_eq!(loops.len(), loops.capacity());
+            record_loops(test_slot, loops);
+        }
+
+        {
+            let g = INLINE.lock().unwrap_or_else(|e| e.into_inner());
+            let v = g.as_ref().and_then(|m| m.get(&test_slot)).expect("inline remarks recorded");
+            assert_eq!(v.len(), 4);
+            assert!(!crate::zone_alloc::burst_owns(v.as_ptr() as *const u8), "INLINE retained a burst arena buffer");
+        }
+        {
+            let g = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
+            let v = g.as_ref().and_then(|m| m.get(&test_slot)).expect("spill remarks recorded");
+            assert_eq!(v.len(), 4);
+            assert!(!crate::zone_alloc::burst_owns(v.as_ptr() as *const u8), "SPILLS retained a burst arena buffer");
+        }
+        {
+            let g = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
+            let v = g.as_ref().and_then(|m| m.get(&test_slot)).expect("loop remarks recorded");
+            assert_eq!(v.len(), 4);
+            assert!(!crate::zone_alloc::burst_owns(v.as_ptr() as *const u8), "LOOPS retained a burst arena buffer");
+        }
+
+        // Clean up test slot entries so other tests in the process never observe them.
+        if let Some(m) = INLINE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(&test_slot); }
+        if let Some(m) = SPILLS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(&test_slot); }
+        if let Some(m) = LOOPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(&test_slot); }
+    }
 }

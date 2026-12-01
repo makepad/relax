@@ -612,6 +612,7 @@ impl Providers<'_> {
 
     /// The typeck provider's work for `def`.
     fn check_body(&self, def: DefId) -> crate::typeck::Body {
+        let _scratch = self.tcx.tys.enter_scratch();
         BODIES_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mark = crate::program::missing_mark();
         let mut body = crate::typeck::check_fn(self.prog, self.tcx, def);
@@ -888,15 +889,34 @@ impl Tcx {
         // including requests made while analysing a dependency's declaration.
         typing_env.limit = TypingEnv::fully_monomorphized(prog).limit;
         // queries.rs:66: context-local inference variables cannot enter this cache.
+        let mut has_re_infer = false;
         for arg in args {
-            let infer = match arg {
-                GenericArg::Type(ty) => self.tys.has_infer(*ty),
-                GenericArg::Const(ct) => ct.has_non_region_infer(&self.tys),
-                GenericArg::Lifetime(_) => false,
+            let infer = match *arg {
+                GenericArg::Type(ty) => {
+                    has_re_infer |= ty.is_scratch() || self.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_RE_INFER);
+                    self.tys.has_infer(ty)
+                }
+                GenericArg::Const(ct) => {
+                    has_re_infer |= ct.is_scratch();
+                    ct.has_non_region_infer(&self.tys)
+                }
+                GenericArg::Lifetime(r) => {
+                    has_re_infer |= self.tys.is_re_var(r);
+                    false
+                }
             };
             assert!(!infer, "const_eval_resolve received non-region inference variables");
         }
-        match (Providers { tcx: self, prog }).const_eval_resolve(ConstEvalKey { typing_env, def, args: args.into() }) {
+        let args: std::sync::Arc<[GenericArg]> = if has_re_infer {
+            args.iter().map(|&arg| match arg {
+                GenericArg::Type(ty) => GenericArg::Type(self.tys.erase_regions(ty)),
+                GenericArg::Const(ct) => GenericArg::Const(self.tys.erase_const_regions(ct, false)),
+                GenericArg::Lifetime(r) => GenericArg::Lifetime(self.tys.erase_region(r)),
+            }).collect()
+        } else {
+            args.into()
+        };
+        match (Providers { tcx: self, prog }).const_eval_resolve(ConstEvalKey { typing_env, def, args }) {
             Ok(value) => value,
             // a constant that needs its own value: E0391 (rustc report_cycle); the caller goes on
             // with a recovery value
@@ -951,6 +971,8 @@ impl Tcx {
     }
 
     pub fn is_freeze(&self, prog: &Program, env: TypingEnv, ty: TyId) -> bool {
+        debug_assert!(!env.param_env.is_scratch(), "relax: scratch ParamEnvId passed to is_freeze");
+        let ty = self.tys.erase_regions(ty);
         Providers { tcx: self, prog }.is_freeze(TypeKey { env, ty }).expect("is_freeze query")
     }
 
@@ -1415,15 +1437,42 @@ impl Tcx {
     }
     /// The first_method_vtable_slot query (provider: first_method_vtable_slot_uncached).
     pub fn first_method_vtable_slot(&self, prog: &Program, key: &crate::next_solver::TraitRef) -> usize {
-        Providers { tcx: self, prog }.first_method_vtable_slot(key.clone()).expect("first_method_vtable_slot query")
+        let mut key = key.clone();
+        self.erase_re_infer_args(&mut key.args);
+        Providers { tcx: self, prog }.first_method_vtable_slot(key).expect("first_method_vtable_slot query")
     }
     /// The codegen_select_candidate query (provider: codegen_select_candidate_uncached).
-    pub fn codegen_select_candidate(&self, prog: &Program, typing_env: TypingEnv, trait_ref: crate::next_solver::TraitRef) -> Result<crate::next_solver::select::ImplSource, crate::next_solver::codegen::CodegenObligationError> {
+    pub fn codegen_select_candidate(&self, prog: &Program, typing_env: TypingEnv, mut trait_ref: crate::next_solver::TraitRef) -> Result<crate::next_solver::select::ImplSource, crate::next_solver::codegen::CodegenObligationError> {
+        debug_assert!(!typing_env.param_env.is_scratch(), "relax: scratch ParamEnvId passed to codegen_select_candidate");
+        self.erase_re_infer_args(&mut trait_ref.args);
         Providers { tcx: self, prog }.codegen_select_candidate((typing_env, trait_ref)).expect("codegen_select_candidate query")
     }
     /// The resolve_instance_raw query (provider: resolve_instance_raw_uncached).
     pub fn resolve_instance_raw(&self, prog: &Program, typing_env: TypingEnv, def: DefId, args: &[TyId]) -> Result<crate::instance::Instance, crate::next_solver::codegen::CodegenObligationError> {
-        Providers { tcx: self, prog }.resolve_instance_raw((typing_env, def, self.tys.mk_list(args))).expect("resolve_instance_raw query")
+        debug_assert!(!typing_env.param_env.is_scratch(), "relax: scratch ParamEnvId passed to resolve_instance_raw");
+        let list = if args.iter().all(|&t| self.tys.erase_regions(t) == t) {
+            self.tys.mk_list(args)
+        } else {
+            let erased: Vec<TyId> = args.iter().map(|&t| self.tys.erase_regions(t)).collect();
+            self.tys.mk_list(&erased)
+        };
+        Providers { tcx: self, prog }.resolve_instance_raw((typing_env, def, list)).expect("resolve_instance_raw query")
+    }
+    fn erase_re_infer_args(&self, args: &mut [GenericArg]) {
+        for arg in args {
+            match *arg {
+                GenericArg::Type(t) if t.is_scratch() || self.tys.flags(t).intersects(crate::types::TypeFlags::HAS_RE_INFER) => {
+                    *arg = GenericArg::Type(self.tys.erase_regions(t));
+                }
+                GenericArg::Const(c) if c.is_scratch() => {
+                    *arg = GenericArg::Const(self.tys.erase_const_regions(c, false));
+                }
+                GenericArg::Lifetime(r) if self.tys.is_re_var(r) => {
+                    *arg = GenericArg::Lifetime(crate::types::RegionId::ERASED);
+                }
+                _ => {}
+            }
+        }
     }
 }
 

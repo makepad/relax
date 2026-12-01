@@ -21,6 +21,7 @@ pub(crate) mod resolve_bound_vars;
 /// Process-wide memos of the type layer, dropped by value (a settle rebuild: made again on demand).
 pub fn drop_process_memos() {
     resolve_bound_vars::drop_trivial();
+    crate::types::scratch::trim_thread_pool();
 }
 mod discriminant;
 pub use discriminant::{Discr, VariantDiscr};

@@ -152,6 +152,7 @@ impl Tcx {
     /// Tcx::codegen_select_candidate, type_queries.rs): selection and fulfillment share one
     /// inference owner; regions are erased only after its impl arguments are fully resolved.
     pub(crate) fn codegen_select_candidate_uncached(&self, prog: &Program, typing_env: TypingEnv, trait_ref: TraitRef) -> Result<ImplSource, CodegenObligationError> {
+        let _scratch = self.tys.enter_scratch_if_none();
         let infcx = InferCtxt::new(self, typing_env.mode, typing_env.limit);
 
         let param_env = typing_env.param_env;
@@ -197,6 +198,7 @@ impl Tcx {
             return if self.tys.has_infer(ty) { Err(NoSolution) } else { Ok(self.tys.erase_regions(ty)) };
         }
         let ty = self.tys.erase_regions(self.tys.set_aliases_to_non_rigid(ty));
+        let _scratch = self.tys.enter_scratch_if_none();
         let infcx = InferCtxt::new(self, typing_env.mode, typing_env.limit);
 
         let mut ocx = ObligationCtxt::new(&infcx, prog);

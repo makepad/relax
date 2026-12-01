@@ -673,6 +673,7 @@ impl<'a> L2<'a> {
             if let Some(tr) = fi {
                 let self_ty = self.body.res_args.get(&e.0).and_then(|l| self.tcx.tys.list(*l).first().copied());
                 if let Some(st) = self_ty {
+                    let _scratch = self.tcx.tys.enter_scratch_if_none();
                     let infcx = crate::infer::InferCtxt::new(self.tcx, self.env.mode, self.env.limit);
                     let var = infcx.next_ty_var();
                     let r = infcx.type_implements_trait(self.prog, self.env.param_env, crate::next_solver::TraitRef { def_id: tr, args: vec![crate::consts::GenericArg::Type(self.tcx.tys.erase_regions(st)), crate::consts::GenericArg::Type(var)] });

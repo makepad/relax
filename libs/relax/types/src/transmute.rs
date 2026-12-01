@@ -61,6 +61,7 @@ pub fn check_transmute(prog: &Program, tcx: &Tcx, env: TypingEnv, from: TyId, to
 /// Whether `t` is `Sized` under `env`.
 fn sized(prog: &Program, tcx: &Tcx, env: TypingEnv, t: TyId) -> bool {
     let Some(sized) = tcx.lang_items.get(crate::lang_items::LangItem::Sized) else { return true };
+    let _scratch = tcx.tys.enter_scratch_if_none();
     let infcx = crate::infer::InferCtxt::new(tcx, crate::tcx::TypingMode::non_body_analysis(), env.limit);
     let goal = Goal { param_env: env.param_env, predicate: crate::next_solver::collect::trait_predicate(sized, vec![GenericArg::Type(t)]) };
     infcx.evaluate_obligation(prog, goal).must_apply_modulo_regions()

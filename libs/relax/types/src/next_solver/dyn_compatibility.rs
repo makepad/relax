@@ -83,6 +83,7 @@ impl Tcx {
         let mut trait_args = self.generic_indices_of(prog, td).identity_args(&self.tys); trait_args[0] = GenericArg::Type(u);
         clauses.push(collect::trait_predicate(td, trait_args.clone()));
         for p in self.clauses_of(prog, td) { clauses.push(self.instantiate_predicate(prog, td, &trait_args, &p)); }
+        let _scratch = self.tys.enter_scratch_if_none();
         let infcx = crate::infer::InferCtxt::for_item(self, prog, crate::tcx::TypingMode::non_body_analysis(), method);
 
         // dyn_compatibility.rs:756-767: MetaSized is required; normalize this
