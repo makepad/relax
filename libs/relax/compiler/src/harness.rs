@@ -785,6 +785,12 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
             f.compiled && crate::inspect::codever::kind_at(&self.u, f.code).tier_name() == "O3"
         }
 
+        /// Code lookups the unit's disk cache has answered.
+        fn cache_hits(&mut self) -> u64 {
+            let up = self.up();
+            crate::owner::call(crate::owner::Class::Program, || unsafe { (&*up).cache.as_ref().map_or(0, |c| (*c.get()).stats.hits as u64) })
+        }
+
         fn run_ahead(&mut self) {
             unsafe { jit::ahead_o3_drain(self.up()) };
         }
@@ -890,10 +896,19 @@ pub fn go_into(io: *mut [u64; 3]) { unsafe { (*io)[1] = root((*io)[0]) } }
             assert!(crate::owner::call(crate::owner::Class::Program, || unsafe { jit::test_write_cache(up) }) > 0, "the run's builds are cache entries");
         } else {
             // the cold run's O3 build from counts, not the stand-in built before it
-            assert!(stats[2] >= 1 && x.standin(heavy).is_none(), "left to the cache: {stats:?}");
-            assert!(!x.u.fns[heavy as usize].compiled && x.u.fns[heavy as usize].rir.is_none(), "neither linked nor lowered ahead");
+            // linked ahead, and nothing more: the slot is one nobody has called
+            assert!(stats[2] >= 1 && x.standin(heavy).is_none(), "linked from the cache: {stats:?}");
+            let f = &x.u.fns[heavy as usize];
+            assert!(f.spec.as_ref().is_some_and(|s| s.deferred.as_ref().is_some_and(|d| d.tier1.is_some())), "the cold run's O3 build from counts waits");
+            assert!(!f.compiled && !f.o3.load(std::sync::atomic::Ordering::Relaxed) && f.rir.is_none(), "not installed, not O3, never lowered");
+            let up = x.up();
+            assert!(!unsafe { jit::registered_for_rebuild(up, heavy) }, "nothing is built again for it, nor it for another");
+            let (hits, linked) = (x.cache_hits(), x.u.stats.tier1_cached);
             assert_eq!(x.call("go_into", [500, 0, 0])[1], ahead_want(500, 0));
-            assert!(x.o3(heavy), "the first call runs the cold run's O3 build from counts");
+            assert!(x.o3(heavy), "the first call runs it");
+            assert!(x.u.fns[heavy as usize].spec.is_none() && x.u.fns[heavy as usize].rir.is_none(), "installed as linked, nothing compiled");
+            assert_eq!(x.cache_hits(), hits, "without another lookup");
+            assert!(x.u.stats.tier1_cached > linked, "and it takes its part as linked O3 code then");
         }
         std::mem::forget(x.u);
     }

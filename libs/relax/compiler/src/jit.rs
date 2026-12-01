@@ -199,12 +199,27 @@ pub struct SpecCode {
     /// call installs it (code nobody ran gets no entry: a later launch would take it for code
     /// that ran)
     pub(crate) held: Option<std::sync::Arc<crate::cache::PendingRecord>>,
+    /// code run-ahead O3 linked from the disk cache: what its link has yet to do
+    pub(crate) deferred: Option<Box<LinkedAhead>>,
+}
+
+/// What a cache lookup says besides the code (cache.rs `last_*`), kept with code linked ahead of
+/// any call until its first call installs it: that install then does what a call's own lookup
+/// does. Done at the link, a slot nobody called took O3 code's part in the tiering (cached_tier1:
+/// the O3 code that kept calls to it was built again as if it were hot).
+#[derive(Clone)]
+pub(crate) struct LinkedAhead {
+    callees: Vec<u32>,
+    /// O3 code: the slots it inlined and the callees its build kept as calls
+    pub(crate) tier1: Option<(Vec<u32>, Vec<u32>)>,
+    o2: bool,
+    provisional: Option<u8>,
 }
 
 impl SpecCode {
     fn new(code: &[u8], map: &[(u32, u64)], relocs: &[relax_backend::rir::RelocAt], record: bool) -> Box<Self> {
         crate::zone_alloc::slots_with(|| Box::new(Self {
-            code: code.to_vec(), map: map.to_vec(), relocs: relocs.to_vec(), record, digest: None, baseline: false, held: None,
+            code: code.to_vec(), map: map.to_vec(), relocs: relocs.to_vec(), record, digest: None, baseline: false, held: None, deferred: None,
         }))
     }
 }
@@ -12021,6 +12036,29 @@ unsafe fn cached_tier1(up: *mut Unit, id: u32, inlined: &[u32], kept: &[u32]) {
     u.stats.tier1_cached += 1;
 }
 
+/// The code run-ahead O3 linked for slot `id`, handed on as a lookup's: the cache says of it
+/// what it said at the link (LinkedAhead). None: there is none (or a verifying run, which looks up
+/// again).
+fn take_linked_ahead(u: &mut Unit, id: u32) -> Option<(Vec<u8>, Vec<(u32, u64)>, Vec<relax_backend::rir::RelocAt>)> {
+    if !u.fns[id as usize].spec.as_ref().is_some_and(|s| s.deferred.is_some()) || !u.cache.as_ref().is_some_and(|c| !matches!(c.mode, crate::cache::Mode::Verify)) {
+        return None;
+    }
+    let SpecCode { code, map, relocs, digest, deferred, .. } = *u.fns[id as usize].spec.take()?;
+    let (c, d) = (u.cache.as_mut()?, deferred?);
+    let LinkedAhead { callees, tier1, o2, provisional } = *d;
+    let (tier1, kept) = match tier1 {
+        Some((inlined, kept)) => (Some(inlined), kept),
+        None => (None, Vec::new()),
+    };
+    c.last_callees = callees;
+    c.last_tier1 = tier1;
+    c.last_kept = kept;
+    c.last_digest = digest;
+    c.last_o2 = o2;
+    c.last_provisional = provisional;
+    Some((code, map, relocs))
+}
+
 /// Code that needs no compile (on the owner thread): already compiled, linked ahead from the disk
 /// cache, found in the disk cache, or built ahead by a speculative worker. None: compile it.
 unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
@@ -12034,7 +12072,7 @@ unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
     }
     SPEC_UNIT.store(up, Ordering::Release);
     // linked from the disk cache ahead by a speculative worker: install it as it is
-    if u.fns[id as usize].spec.as_ref().is_some_and(|s| !s.record) && !matches!(u.cache.as_ref().map(|c| c.mode), Some(crate::cache::Mode::Verify)) {
+    if u.fns[id as usize].spec.as_ref().is_some_and(|s| !s.record && s.deferred.is_none()) && !matches!(u.cache.as_ref().map(|c| c.mode), Some(crate::cache::Mode::Verify)) {
         if let Some(spec) = u.fns[id as usize].spec.take() {
             let SpecCode { code, map, relocs, digest, .. } = *spec;
             u.reload_specs.remove(&id);
@@ -12048,7 +12086,11 @@ unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
     // the disk cache (cache.rs): linked code from an earlier run, no front end or back end. A cold
     // start's cache opened with no code store: the lookup could only miss, and it computes the
     // slot's cache key on the main thread's path; the key is made when the entry is recorded
-    let cached = if CODE_CACHE_EMPTY.load(Ordering::Relaxed) && startup_phase() { None } else { cache_lookup(up, id) };
+    let cached = match take_linked_ahead(u, id) {
+        Some(linked) => Some(linked),
+        None if CODE_CACHE_EMPTY.load(Ordering::Relaxed) && startup_phase() => None,
+        None => cache_lookup(up, id),
+    };
     // A relocation may install this slot recursively even if a later relocation
     // fails. Reuse that installation regardless of the outer lookup's result.
     if u.fns[id as usize].compiled { return Some(u.fns[id as usize].code); }
@@ -12117,7 +12159,7 @@ unsafe fn ready_code_locked(up: *mut Unit, id: u32) -> Option<u64> {
     }
     // built ahead by a speculative worker: the first call installs it
     if let Some(spec) = u.fns[id as usize].spec.take() {
-        let SpecCode { code, map, relocs, record, digest, baseline, held } = *spec;
+        let SpecCode { code, map, relocs, record, digest, baseline, held, .. } = *spec;
         u.reload_specs.remove(&id);
         u.fns[id as usize].spec_state = 2;
         main_how(2);
@@ -16640,20 +16682,26 @@ unsafe fn known_nocapture(up: *mut Unit, c: u32, k: usize, depth: u32, rir: &dyn
 // cache entries are those of a run without the mode. (A stand-in installed as the slot's O3 code
 // made callers be built again from their counts that such a run never builds: they inlined hot
 // callees with counts of their own, which then ran 1.3-2.4x slower; and its unprofiled code
-// reached the disk cache.) A slot whose code the disk cache holds is left to it.
-// Before every item it looks for foreground work (a lazy compile, a live patch, a queued tier-up)
-// and for the memory it may still take.
+// reached the disk cache.)
+// A slot whose code the disk cache holds is linked ahead and left for its first call too, with
+// what a link does to the tiering (cached_tier1, the O2 mark) held back until that call: done
+// ahead, linked O3 code counted as proof that a slot nobody called was hot (LinkedAhead).
+// Several threads do this while the rest of the process is idle. Before every item each looks for
+// foreground work (a lazy compile, a live patch, a queued tier-up, processor time taken outside
+// these threads) and for the memory it may still take.
 
 /// Foreground compiles must be this long past before the next item starts.
 const AHEAD_O3_IDLE_NS: u64 = 150_000_000;
 /// Slots one publish looks at for candidates.
 const AHEAD_O3_SCAN: usize = 2048;
+/// How long a thread with nothing to take waits for the others' items to add to the queues.
+const AHEAD_O3_WAIT: std::time::Duration = std::time::Duration::from_millis(5);
 /// A function with no loop and fewer RIR instructions waits behind the ones that compute.
 const AHEAD_O3_BIG_INSTS: usize = 24;
 
 static AHEAD_O3_ON: AtomicBool = AtomicBool::new(false);
-/// queued, stand-ins built, found at O3 in the disk cache, pauses for memory, times it gave way,
-/// first calls that ran a stand-in
+/// queued, stand-ins built, linked from the disk cache for a first call, pauses for memory, times
+/// it gave way, first calls that ran a stand-in
 static AHEAD_O3_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const AO_QUEUED: usize = 0;
 const AO_COMPILED: usize = 1;
@@ -16726,6 +16774,11 @@ fn with_ahead_o3<R>(up: *mut Unit, f: impl FnOnce(&mut AheadO3) -> R) -> R {
     })
 }
 
+/// Run-ahead O3's threads: half the cores, two to six (RELAX_AHEAD_THREADS: `asked`, 0 unset).
+fn ahead_o3_width(cores: usize, asked: usize) -> usize {
+    if asked != 0 { asked } else { (cores / 2).clamp(2, 6) }
+}
+
 /// Whether foreground work wants the machine: a run's startup (until its first present, or the
 /// quiet a program that presents none settles into: startup_main), a lazy compile (now or just now), a live
 /// patch, a tier-up queued or building (`mine`: the builds of run-ahead O3 among the active ones).
@@ -16739,9 +16792,10 @@ fn ahead_o3_busy(mine: usize) -> bool {
 /// How long a look at the process's CPU time spans at least.
 const AHEAD_O3_LOAD_NS: u64 = 20_000_000;
 
-/// Whether the rest of the process is using the processor: its CPU time without this thread's own,
-/// over the last span of at least AHEAD_O3_LOAD_NS. Builds beside a program that computes slowed it
-/// (a benchmark's steady frames by a seventh, on a 16-core box), so the thread waits for it to idle.
+/// Whether the rest of the process is using the processor: its CPU time without that of run-ahead
+/// O3's threads and of the compiler's owner (`own`), over the last span of at least
+/// AHEAD_O3_LOAD_NS. Builds beside a program that computes slowed it (a benchmark's steady frames
+/// by a seventh, on a 16-core box), so every thread waits for it to idle.
 struct AheadLoad {
     /// wall, process CPU and own CPU time where the span began
     from: (u64, u64, u64),
@@ -16754,8 +16808,7 @@ impl AheadLoad {
         AheadLoad { from: (wall, process, own), busy: true }
     }
 
-    /// Busy: over three fifths of one core's time went elsewhere (the compiler's owner does some of
-    /// this thread's work, a smaller share).
+    /// Busy: over three fifths of one core's time went elsewhere.
     fn sample(&mut self, wall: u64, process: u64, own: u64) -> bool {
         let span = wall.saturating_sub(self.from.0);
         if span >= AHEAD_O3_LOAD_NS {
@@ -16765,6 +16818,43 @@ impl AheadLoad {
         }
         self.busy
     }
+}
+
+/// The one load monitor of all run-ahead O3 threads, and what it last said.
+static AHEAD_O3_LOAD: relax_session::sync::Mutex<Option<AheadLoad>> = relax_session::sync::Mutex::new(None);
+static AHEAD_O3_FG_BUSY: AtomicBool = AtomicBool::new(true);
+/// The OS ids of run-ahead O3's threads.
+static AHEAD_O3_TIDS: relax_session::sync::Mutex<Vec<u64>> = relax_session::sync::Mutex::new(Vec::new());
+
+/// The CPU time of run-ahead O3's threads and of the compiler's owner, which serves their
+/// requests: read from the threads' clocks, so a build still under way counts as it runs. (What
+/// the owner does for the program shows as a compile or a tier-up: ahead_o3_busy.)
+fn ahead_o3_own_cpu() -> u64 {
+    let mut ids = AHEAD_O3_TIDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    ids.push(owner::owner_tid());
+    let mut sum = 0;
+    crate::inspect::threads::each_thread(|id, _, cpu| {
+        if ids.contains(&id) {
+            sum += cpu().unwrap_or(0);
+        }
+    });
+    sum
+}
+
+/// Samples the shared monitor once a span has passed (one thread at a time; the others take what
+/// it last said).
+fn ahead_o3_foreground_busy() -> bool {
+    if let Ok(mut g) = AHEAD_O3_LOAD.try_lock() {
+        let wall = wall_ns();
+        if g.as_ref().is_none_or(|l| wall.saturating_sub(l.from.0) >= AHEAD_O3_LOAD_NS) {
+            crate::zone_alloc::kept_with(|| {
+                let (own, process) = (ahead_o3_own_cpu(), crate::first_frame::process_cpu_ns());
+                let load = g.get_or_insert_with(|| AheadLoad::new(wall, process, own));
+                AHEAD_O3_FG_BUSY.store(load.sample(wall, process, own), Ordering::Relaxed);
+            });
+        }
+    }
+    AHEAD_O3_FG_BUSY.load(Ordering::Relaxed)
 }
 
 /// Whether the resident set has grown by what a machine of `ram` bytes allows it
@@ -16826,13 +16916,15 @@ impl Unit {
         for s in a.scan as u32..end as u32 {
             let f = &self.fns[s as usize];
             let ran = f.compiled || f.ran_before.load(Ordering::Relaxed);
+            // (code linked ahead: what it calls ran in the run that stored it, std too)
+            let linked = f.spec.as_ref().is_some_and(|s| s.deferred.is_some());
             for &c in calls(s).iter() {
                 if ran {
                     self.ahead_o3_offer(a, c, 0);
                     for &d in calls(c).iter() {
                         self.ahead_o3_offer(a, d, 0);
                     }
-                } else if self.ahead_o3_app(c) {
+                } else if linked || self.ahead_o3_app(c) {
                     self.ahead_o3_offer(a, c, 1);
                 }
             }
@@ -16870,8 +16962,7 @@ impl Unit {
 enum AheadStep {
     /// nothing: it has code (it ran, or the tiering owns it), a stand-in, or never gets one here
     Skip,
-    /// nothing: the disk cache holds its code, which its first call links. Linked ahead, O3 code
-    /// would count as proof that the slot is hot and have its callers built again (cached_tier1)
+    /// the code the disk cache holds, linked and left for its first call (Deferred)
     Cached,
     /// not now: its verdict is pending, a build of it is in flight, the code window is lean
     Later,
@@ -16922,18 +17013,17 @@ fn ahead_o3_computes(rir: &relax_backend::rir::Func) -> bool {
 unsafe fn ahead_o3_item(up: *mut Unit, id: u32, queue: usize) {
     match owner::publish(|| ahead_o3_step(up, id)) {
         AheadStep::Skip => {}
-        AheadStep::Cached => {
-            AHEAD_O3_STATS[AO_CACHED].fetch_add(1, Ordering::Relaxed);
-        }
         // (looked at again once the queues are empty and a wait has passed: a verdict that is
         // still coming kept these threads asking the owner for it without a pause)
         AheadStep::Later => with_ahead_o3(up, |a| a.later.push((id, queue))),
-        AheadStep::Compile => {
+        AheadStep::Compile | AheadStep::Cached => {
+            // (marked: split_begin and split_finish leave the code for the first call)
             with_ahead_o3(up, |a| a.first_code.insert(id));
             let built = spec_build(up, id);
             with_ahead_o3(up, |a| a.first_code.remove(&id));
-            if built && owner::publish(|| !(&*up).fns[id as usize].compiled && (&*up).fns[id as usize].spec.is_some()) {
-                // its stand-in is the queue's next item
+            // code built here (also where a stored entry no longer links): its stand-in is the
+            // queue's next item. Code from the cache needs none: it is what the run runs.
+            if built && owner::publish(|| !(&*up).fns[id as usize].compiled && (&*up).fns[id as usize].spec.as_ref().is_some_and(|s| s.record)) {
                 with_ahead_o3(up, |a| a.queues[queue].push_front(id));
             }
         }
@@ -16943,6 +17033,7 @@ unsafe fn ahead_o3_item(up: *mut Unit, id: u32, queue: usize) {
                 return;
             }
             let _standin = StandinBuild::on();
+            let _active = Counted::on(&AHEAD_O3_ACTIVE);
             if compile_tier1(up, id) {
                 AHEAD_O3_STATS[AO_COMPILED].fetch_add(1, Ordering::Relaxed);
             }
@@ -17076,38 +17167,64 @@ unsafe fn ahead_o3_tick(up: *mut Unit) {
     if ahead_o3_busy(0) || with_ahead_o3(up, |a| std::mem::replace(&mut a.started, true)) {
         return;
     }
-    // one thread: the program keeps the other cores
+    let width = ahead_o3_width(makepad_cpu_budget::cores() as usize, unit_session(up).runtime.ahead_threads);
+    AHEAD_O3_SINCE.store(wall_ns(), Ordering::Relaxed);
     let unit = up as usize;
     let _k = crate::zone_alloc::kept();
-    let _ = crate::run_threads::spawn("run-ahead-o3", move || {
-        let _z = crate::zone_alloc::compiler_thread();
-        ahead_o3_thread(unit as *mut Unit);
-    });
+    for k in 0..width {
+        let _ = crate::run_threads::spawn(&format!("run-ahead-o3-{k}"), move || {
+            let _z = crate::zone_alloc::compiler_thread();
+            ahead_o3_thread(unit as *mut Unit);
+        });
+    }
 }
 
 /// Builds of run-ahead O3 in progress (counted among the tier-ups being built).
 static AHEAD_O3_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Items run-ahead O3's threads are on.
+static AHEAD_O3_WORKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// One thread scans for candidates at a time.
+static AHEAD_O3_SCANNING: AtomicBool = AtomicBool::new(false);
+/// Before this (wall_ns) there is no scan: a whole pass over the slots found nothing to queue.
+static AHEAD_O3_NEXT_SCAN: AtomicU64 = AtomicU64::new(0);
+/// The threads are giving way (one stretch of it counts once).
+static AHEAD_O3_GAVE_WAY: AtomicBool = AtomicBool::new(false);
+/// When the threads started (wall_ns).
+static AHEAD_O3_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// A count of `n` for a scope.
+struct Counted(&'static std::sync::atomic::AtomicUsize);
+
+impl Counted {
+    fn on(n: &'static std::sync::atomic::AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Counted(n)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 unsafe fn ahead_o3_thread(up: *mut Unit) {
     ensure_altstack();
     set_worker(true);
     makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
     let stopped = || SPEC_STOP.load(Ordering::SeqCst) || TIER_STOP.load(Ordering::SeqCst) || crate::preempt::is_stopped() || owner::exit_tid() != 0 || TIER_UNIT.load(Ordering::Acquire) != up;
-    // (what it last waited for, so one stretch of waiting counts once)
-    let (mut gave_way, mut full) = (false, false);
-    let load_now = || (wall_ns(), crate::first_frame::process_cpu_ns(), cpu_ns());
-    let (wall, process, own) = load_now();
-    let mut load = AheadLoad::new(wall, process, own);
+    AHEAD_O3_TIDS.lock().unwrap_or_else(|e| e.into_inner()).push(crate::inspect::threads::self_os_id());
+    // (this thread's last look found the memory bound)
+    let mut full = false;
     while !stopped() {
-        let (wall, process, own) = load_now();
-        if load.sample(wall, process, own) || ahead_o3_busy(AHEAD_O3_ACTIVE.load(Ordering::SeqCst)) {
-            if !std::mem::replace(&mut gave_way, true) {
+        if ahead_o3_foreground_busy() || ahead_o3_busy(AHEAD_O3_ACTIVE.load(Ordering::SeqCst)) {
+            if !AHEAD_O3_GAVE_WAY.swap(true, Ordering::Relaxed) {
                 AHEAD_O3_STATS[AO_YIELDS].fetch_add(1, Ordering::Relaxed);
             }
             std::thread::sleep(TIER1_POLL);
             continue;
         }
-        gave_way = false;
+        AHEAD_O3_GAVE_WAY.store(false, Ordering::Relaxed);
         let base = with_ahead_o3(up, |a| a.rss_base);
         if ahead_o3_ram_full(base, crate::memstat::resident(), crate::stack::physical_memory() as u64) {
             if !std::mem::replace(&mut full, true) {
@@ -17117,36 +17234,40 @@ unsafe fn ahead_o3_thread(up: *mut Unit) {
             continue;
         }
         full = false;
-        let _job = compile_job();
-        match ahead_o3_pop(up) {
-            Some((id, queue)) => {
-                struct Active;
-                impl Drop for Active {
-                    fn drop(&mut self) {
-                        AHEAD_O3_ACTIVE.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-                AHEAD_O3_ACTIVE.fetch_add(1, Ordering::SeqCst);
-                let _active = Active;
-                // a build that fails here is a slot left to the ordinary tiers
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ahead_o3_item(up, id, queue)));
-            }
-            None => {
-                let more = owner::publish(|| with_ahead_o3(up, |a| (&*up).ahead_o3_scan(a)));
-                if !more && with_ahead_o3(up, |a| a.queues.iter().all(|q| q.is_empty())) {
-                    drop(_job);
-                    // RELAX_O3_STATS: the counters each time there is nothing left to build (a
-                    // test run ends without the O3 report)
-                    let done: u64 = [AO_COMPILED, AO_CACHED, AO_USED].iter().map(|&k| AHEAD_O3_STATS[k].load(Ordering::Relaxed)).sum();
-                    if tier1_stats_on() && with_ahead_o3(up, |a| std::mem::replace(&mut a.reported, done) != done) {
-                        if let Some(line) = ahead_o3_line() {
-                            eprintln!("relax o3-stats: {line} (idle at {:.0} ms)", crate::clock::ms_since_start());
-                        }
-                    }
-                    std::thread::sleep(W0_IDLE);
-                    ahead_o3_retry(up);
-                }
-            }
+        let job = compile_job();
+        // (counted before the pop: another thread that finds the queues empty sees the item)
+        let working = Counted::on(&AHEAD_O3_WORKING);
+        if let Some((id, queue)) = ahead_o3_pop(up) {
+            // a build that fails here is a slot left to the ordinary tiers
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ahead_o3_item(up, id, queue)));
+            continue;
+        }
+        drop(working);
+        if wall_ns() < AHEAD_O3_NEXT_SCAN.load(Ordering::SeqCst) || AHEAD_O3_SCANNING.swap(true, Ordering::SeqCst) {
+            drop(job);
+            std::thread::sleep(if AHEAD_O3_WORKING.load(Ordering::SeqCst) != 0 { AHEAD_O3_WAIT } else { TIER1_POLL });
+            continue;
+        }
+        let more = owner::publish(|| with_ahead_o3(up, |a| (&*up).ahead_o3_scan(a)));
+        // a whole pass, every item done and nothing left: the threads wait, then look again at
+        // what could not be taken and for what has run since
+        let idle = !more && AHEAD_O3_WORKING.load(Ordering::SeqCst) == 0 && with_ahead_o3(up, |a| a.queues.iter().all(|q| q.is_empty()));
+        if idle {
+            ahead_o3_report(up);
+            ahead_o3_retry(up);
+            AHEAD_O3_NEXT_SCAN.store(wall_ns() + W0_IDLE.as_nanos() as u64, Ordering::SeqCst);
+        }
+        AHEAD_O3_SCANNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RELAX_O3_STATS: the counters each time there is nothing left to do (a test run ends without the
+/// O3 report).
+fn ahead_o3_report(up: *mut Unit) {
+    let done: u64 = [AO_COMPILED, AO_CACHED, AO_USED].iter().map(|&k| AHEAD_O3_STATS[k].load(Ordering::Relaxed)).sum();
+    if tier1_stats_on() && with_ahead_o3(up, |a| std::mem::replace(&mut a.reported, done) != done) {
+        if let Some(line) = ahead_o3_line() {
+            eprintln!("relax o3-stats: {line} (idle at {:.0} ms after its start)", wall_ns().saturating_sub(AHEAD_O3_SINCE.load(Ordering::Relaxed)) as f64 / 1e6);
         }
     }
 }
@@ -20764,6 +20885,18 @@ mod ahead_o3_tests {
         assert!(load.sample(220 * MS, 321 * MS, 200 * MS), "a core beside it");
         assert!(load.sample(230 * MS, 321 * MS, 200 * MS), "until a whole span says otherwise");
         assert!(!load.sample(240 * MS, 322 * MS, 200 * MS), "and idle again");
+    }
+
+    #[test]
+    fn run_ahead_o3_threads_share_one_view_of_the_load() {
+        isolated_test!(run_ahead_o3_threads_share_one_view_of_the_load);
+        assert_eq!((ahead_o3_width(2, 0), ahead_o3_width(8, 0), ahead_o3_width(64, 0), ahead_o3_width(64, 1)), (2, 4, 6, 1), "half the cores, two to six, or as asked");
+        const MS: u64 = 1_000_000;
+        // four threads at work: their time together is theirs, whatever one of them used
+        let mut load = AheadLoad::new(0, 0, 0);
+        assert!(!load.sample(100 * MS, 410 * MS, 400 * MS), "all of it these threads' and the owner's");
+        assert!(!load.sample(200 * MS, 870 * MS, 800 * MS), "0.6 of a core beside four builds");
+        assert!(load.sample(300 * MS, 1331 * MS, 1200 * MS), "more than that: all give way");
     }
 
     #[test]
@@ -31872,6 +32005,29 @@ unsafe fn split_begin(up: *mut Unit, id: u32, spec: bool) -> Begin {
                 c.stats.spec_link_ns += wall_ns() - t0;
             }
         }
+        let ahead = r.is_some() && ahead_o3_builds_first_code(up, id) && !(&*up).cache.as_ref().is_some_and(|c| matches!(c.mode, crate::cache::Mode::Verify));
+        if ahead {
+            if let Some((code, map, crelocs)) = r {
+                let u = &mut *up;
+                let Some(c) = u.cache.as_mut() else { return Begin::Done(Split::Spec) };
+                let (digest, o2, provisional) = (c.last_digest.take(), std::mem::take(&mut c.last_o2), c.last_provisional.take());
+                let callees = std::mem::take(&mut c.last_callees);
+                let kept = std::mem::take(&mut c.last_kept);
+                let tier1 = c.last_tier1.take().map(|inlined| (inlined, kept));
+                if u.fns[id as usize].spec.is_none() {
+                    u.reload_specs.insert(id);
+                    let mut sc = SpecCode::new(&code, &map, &crelocs, false);
+                    sc.digest = digest;
+                    sc.deferred = Some(crate::zone_alloc::slots_with(|| Box::new(LinkedAhead { callees, tier1, o2, provisional })));
+                    u.fns[id as usize].spec = Some(sc);
+                    u.fns[id as usize].spec_state = 1;
+                    u.exec_note(id, crate::exec_profile::SPEC);
+                    note_spec_built(options, &*up, id);
+                    AHEAD_O3_STATS[AO_CACHED].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return Begin::Done(Split::Spec);
+        }
         if let Some((code, map, crelocs)) = r {
             let u = &mut *up;
             let callees = u.cache.as_mut().map(|c| std::mem::take(&mut c.last_callees)).unwrap_or_default();
@@ -39861,6 +40017,14 @@ pub(crate) unsafe fn reset_statics() {
     reset(&AHEAD_O3_ON, AtomicBool::new(false));
     reset(&AHEAD_O3_STATS, [const { AtomicU64::new(0) }; 6]);
     reset(&AHEAD_O3_ACTIVE, std::sync::atomic::AtomicUsize::new(0));
+    reset(&AHEAD_O3_WORKING, std::sync::atomic::AtomicUsize::new(0));
+    reset(&AHEAD_O3_SCANNING, AtomicBool::new(false));
+    reset(&AHEAD_O3_NEXT_SCAN, AtomicU64::new(0));
+    reset(&AHEAD_O3_GAVE_WAY, AtomicBool::new(false));
+    reset(&AHEAD_O3_SINCE, AtomicU64::new(0));
+    reset(&AHEAD_O3_LOAD, relax_session::sync::Mutex::new(None));
+    reset(&AHEAD_O3_FG_BUSY, AtomicBool::new(true));
+    reset(&AHEAD_O3_TIDS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&AHEAD_O3, relax_session::sync::Mutex::new(None));
     reset(&COUNTED_COPIES, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
     reset(&SETTLED_COUNTS, std::sync::LazyLock::new(|| relax_session::sync::Mutex::new(HashMap::new())));
