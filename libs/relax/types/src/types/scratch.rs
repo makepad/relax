@@ -1,8 +1,10 @@
-//! Thread-local per-body scratch interner overlay for transient `HAS_RE_INFER` types, lists,
-//! region argument lists, constants and parameter environments.
+//! Thread-local per-body scratch interner overlay for transient `HAS_ANY_INFER` (`HAS_RE_INFER`
+//! and `HAS_NON_REGION_INFER`) types, lists, region argument lists, constants and parameter
+//! environments.
 //!
 //! During `typeck`, `borrowck` (`renumber_mir` / NLL), and canonical trait-solver evaluations,
-//! bodies intern millions of unique types containing body-local `RegionKind::ReVar(v)` variables.
+//! bodies intern millions of unique types containing body-local region variables (`ReVar`) and
+//! non-region inference variables (`TyKind::Infer` / `IntVar` / `FloatVar` / `ConstKind::Infer`).
 //! None of those IDs can ever be shared across bodies or outlive the current body's check.
 //! Routing them into a thread-local chunked overlay keeps global `Types` / `Lists` / `Regions` /
 //! `ConstInterner` / `Envs` free of transient entries, eliminates cross-thread lock contention
@@ -360,8 +362,7 @@ impl ScratchFrame {
         id
     }
 
-    fn intern_list(&mut self, w: &[u32]) -> u32 {
-        let hash = hash_words(w);
+    fn intern_list(&mut self, hash: u32, w: &[u32]) -> u32 {
         if let Some(idx) = self.list_table.find(hash, |idx| {
             let (ptr, len, h) = self.lists[idx];
             h == hash && len as usize == w.len() && unsafe { std::slice::from_raw_parts(ptr, len as usize) } == w
@@ -584,10 +585,15 @@ pub(super) fn contains_ty(owner: u64, t: TyId) -> bool {
 
 #[inline]
 pub(crate) fn intern_list(owner: u64, w: &[u32]) -> u32 {
+    intern_list_hashed(owner, hash_words(w), w)
+}
+
+#[inline]
+pub(crate) fn intern_list_hashed(owner: u64, hash: u32, w: &[u32]) -> u32 {
     STACK.with(|s| {
         let mut st = s.borrow_mut();
         let frame = st.top_for_mut(owner).expect("relax: scratch list intern without active scope");
-        frame.intern_list(w)
+        frame.intern_list(hash, w)
     })
 }
 
@@ -662,8 +668,9 @@ pub(crate) fn env_ptr(owner: u64, id: ParamEnvId) -> *const ScratchEnv {
 
 #[cfg(test)]
 mod tests {
-    use crate::consts::{AliasConst, AliasConstKind, Const, ConstKind, GenericArg, IsRigid, ScalarInt, ValTree};
+    use crate::consts::{AliasConst, AliasConstKind, Const, ConstKind, ConstVid, GenericArg, InferConst, IsRigid, ScalarInt, ValTree};
     use crate::crate_image::Codec;
+    use crate::layout::{LayoutCx, Layouts};
     use crate::next_solver::{ParamEnv, Predicate, PredicateKind, ClauseKind};
     use crate::program::DefId;
     use crate::tcx::{EvalCx, EvalState, Tcx, TypingEnv};
@@ -914,5 +921,274 @@ mod tests {
         }
         // Re-check freeze outside the scratch scope (would panic if scratch TyId entered the cache key).
         assert!(tcx.is_freeze(&prog, TypingEnv::fully_monomorphized(&prog), tcx.tys.intern(TyKind::Ref(false, tcx.tys.u32_, RegionId::ERASED))));
+    }
+
+    #[test]
+    fn scratch_isolates_non_region_infer_types_lists_consts_and_envs() {
+        let tcx = Tcx::new();
+        let tys = &tcx.tys;
+
+        // Pre-intern one list/tuple with Infer(0) outside scratch to verify identity preservation.
+        let tv0 = tys.intern(TyKind::Infer(0));
+        assert!(!tv0.is_scratch(), "pre-interned Infer(0) stays permanent");
+        let pre_list = tys.mk_list(&[tv0, tys.i32_]);
+        let pre_tuple = tys.intern(TyKind::Tuple(pre_list));
+        assert!(!pre_list.is_scratch() && !pre_tuple.is_scratch());
+
+        let before_tys = tys.len();
+        let before_rargs = tys.region_counts().1;
+        let (before_words, before_consts) = tys.list_const_counts();
+
+        {
+            let _guard = tys.enter_scratch();
+
+            // Pre-existing global items match identically inside scratch.
+            assert_eq!(tys.mk_list(&[tv0, tys.i32_]), pre_list);
+            assert_eq!(tys.intern(TyKind::Tuple(pre_list)), pre_tuple);
+
+            // Direct non-region infer kinds above PRE_TY_VARS / IntVar / FloatVar / ConstKind::Infer.
+            let tv_hi = tys.intern(TyKind::Infer(200));
+            let iv0 = tys.intern(TyKind::IntVar(0));
+            let fv0 = tys.intern(TyKind::FloatVar(0));
+            let ct_inf = tys.intern_const(ConstKind::Infer(InferConst::Var(ConstVid(0))));
+            assert!(tv_hi.is_scratch());
+            assert!(iv0.is_scratch());
+            assert!(fv0.is_scratch());
+            assert!(ct_inf.is_scratch());
+            assert_eq!(tv_hi, tys.intern(TyKind::Infer(200)));
+            assert_eq!(iv0, tys.intern(TyKind::IntVar(0)));
+            assert_eq!(fv0, tys.intern(TyKind::FloatVar(0)));
+            assert_eq!(ct_inf, tys.intern_const(ConstKind::Infer(InferConst::Var(ConstVid(0)))));
+            assert_eq!(tys.lookup(&TyKind::IntVar(0)), Some(iv0));
+
+            // Lists containing permanent Infer(0) route to scratch, propagating to compound types.
+            let list_tv0 = tys.mk_list(&[tv0, tys.u32_]);
+            assert!(list_tv0.is_scratch());
+            assert_eq!(tys.list(list_tv0), &[tv0, tys.u32_]);
+            assert_eq!(list_tv0, tys.mk_list(&[tv0, tys.u32_]));
+
+            let tup = tys.intern(TyKind::Tuple(list_tv0));
+            let adt = tys.intern(TyKind::Adt(DefId(7), list_tv0, RegionArgsId::EMPTY));
+            let slice = tys.intern(TyKind::Slice(iv0));
+            let arr = tys.mk_array(fv0, ct_inf);
+            let fn_ptr = tys.intern(TyKind::FnPtr(tys.mk_list(&[tv0]), iv0, FnHeader::RUST, 0));
+            let dyn_binds = tys.mk_list(&[(DefId(11), tv0, 0u32)]);
+            assert!(dyn_binds.is_scratch());
+            let re_static = tys.intern_region(RegionKind::ReStatic);
+            let dyn_ty = tys.intern(TyKind::Dyn(DefId(10), List::EMPTY, dyn_binds, RegionArgsId::EMPTY, re_static, 0, List::EMPTY));
+            assert!(tup.is_scratch() && adt.is_scratch() && slice.is_scratch() && arr.is_scratch() && fn_ptr.is_scratch() && dyn_ty.is_scratch());
+
+            // Pure HAS_NON_REGION_INFER erases regions to itself (still scratch).
+            let ref_erased = tys.intern(TyKind::Ref(false, tv0, RegionId::ERASED));
+            assert!(ref_erased.is_scratch());
+            assert_eq!(tys.erase_regions(ref_erased), ref_erased);
+
+            // Mixed HAS_NON_REGION_INFER | HAS_RE_INFER erases regions to the scratch erased form.
+            let r0 = tys.intern_region(RegionKind::ReVar(0));
+            let ref_mixed = tys.intern(TyKind::Ref(false, tv0, r0));
+            assert!(ref_mixed.is_scratch());
+            assert_eq!(tys.erase_regions(ref_mixed), ref_erased);
+            assert!(tys.erase_regions(ref_mixed).is_scratch());
+
+            // ConstKind::Alias and ValTree branches carrying Infer stay in scratch.
+            let ct_alias = tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst {
+                kind: AliasConstKind::Anon { def_id: DefId(55) },
+                args: vec![GenericArg::Type(tv0), GenericArg::Const(ct_inf)].into(),
+            }));
+            assert!(ct_alias.is_scratch());
+            let leaf = Const::new_value(tys, ValTree::from_scalar_int(tys, ScalarInt::try_from_uint(3, 4).unwrap()), iv0);
+            assert!(leaf.is_scratch());
+            let branch = ValTree::from_branches(tys, &[leaf]);
+            let agg = Const::new_value(tys, branch, tup);
+            assert!(agg.is_scratch());
+
+            // ParamEnv referencing Infer(0) stays in scratch.
+            let pred = Predicate::dummy(PredicateKind::Clause(ClauseKind::TypeOutlives(tv0, re_static)));
+            let env_id = tcx.intern_param_env(ParamEnv { clauses: vec![pred.clone()].into() });
+            assert!(env_id.is_scratch());
+            assert_eq!(tcx.param_env_by_id(env_id).clauses.as_ref(), &[pred]);
+            assert!(tcx.param_env_flags(env_id) & TypeFlags::HAS_NON_REGION_INFER.bits() != 0);
+        }
+
+        // Exact zero growth in global Types, Lists, RegionArgs, and ConstInterner.
+        assert_eq!(tys.len(), before_tys);
+        assert_eq!(tys.region_counts().1, before_rargs);
+        assert_eq!(tys.list_const_counts(), (before_words, before_consts));
+    }
+
+    #[test]
+    fn scratch_non_region_infer_queries_do_not_pollute_permanent_caches() {
+        let src = r#"#![no_std]
+            struct Wrap<T>(T);
+            struct DropWrap<T>(T);
+            impl<T> Drop for DropWrap<T> { fn drop(&mut self) {} }
+            fn id<T>(x: T) -> T { x }
+        "#;
+        let (prog, tcx, user) = crate::borrowck::mir_source_tests::load_source(src, 2021, "scratch_m3b_queries");
+        let find_def = |name: &str| (0..prog.defs.len()).map(|i| DefId(i as u32)).find(|&d| prog.def(d).krate == user && prog.name(d) == name).unwrap();
+        let wrap_def = find_def("Wrap");
+        let drop_wrap_def = find_def("DropWrap");
+        let id_def = find_def("id");
+
+        let env = TypingEnv::fully_monomorphized(&prog);
+        let layouts = Layouts::new();
+        let lcx = LayoutCx::new(&prog);
+
+        {
+            let _g = tcx.tys.enter_scratch();
+            let tv0 = tcx.tys.intern(TyKind::Infer(0));
+            let iv0 = tcx.tys.intern(TyKind::IntVar(0));
+            let fv0 = tcx.tys.intern(TyKind::FloatVar(0));
+
+            let wrap_inf = tcx.tys.intern(TyKind::Adt(wrap_def, tcx.tys.mk_list(&[tv0]), RegionArgsId::EMPTY));
+            let drop_inf = tcx.tys.intern(TyKind::Adt(drop_wrap_def, tcx.tys.mk_list(&[tv0]), RegionArgsId::EMPTY));
+            let num_tup = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[iv0, fv0])));
+            let unsized_tup = tcx.tys.intern(TyKind::Tuple(tcx.tys.mk_list(&[tv0, tcx.tys.intern(TyKind::Slice(tv0))])));
+            assert!(wrap_inf.is_scratch() && drop_inf.is_scratch() && num_tup.is_scratch() && unsized_tup.is_scratch());
+
+            let re_static = tcx.tys.intern_region(RegionKind::ReStatic);
+            let pred = Predicate::dummy(PredicateKind::Clause(ClauseKind::TypeOutlives(tv0, re_static)));
+            let scratch_env = TypingEnv {
+                param_env: tcx.intern_param_env(ParamEnv { clauses: vec![pred].into() }),
+                ..env
+            };
+            assert!(scratch_env.param_env.is_scratch());
+
+            // Type queries bypass permanent caches cleanly on scratch types and scratch ParamEnvIds.
+            assert!(!tcx.is_freeze(&prog, env, wrap_inf));
+            assert!(tcx.is_freeze(&prog, scratch_env, tcx.tys.u32_));
+            assert!(tcx.needs_drop(&prog, env, drop_inf));
+            assert!(tcx.needs_drop(&prog, env, wrap_inf));
+            assert!(!tcx.needs_drop(&prog, env, num_tup));
+            assert!(!tcx.needs_drop(&prog, scratch_env, tcx.tys.u32_));
+            assert_eq!(tcx.try_normalize_erasing_regions(&prog, env, wrap_inf), Ok(wrap_inf));
+            let _ = tcx.resolve_instance_raw(&prog, env, id_def, &[tv0]);
+
+            // Layout queries compute without touching LTable::slot for scratch TyIds.
+            let _ = layouts.of(&lcx, &tcx, wrap_inf);
+            let _ = layouts.of(&lcx, &tcx, num_tup);
+            assert!(!layouts.is_unsized(&lcx, &tcx, wrap_inf));
+            assert!(layouts.is_unsized(&lcx, &tcx, unsized_tup));
+            assert!(!layouts.is_too_big(wrap_inf));
+            assert!(!layouts.size_overflows(&lcx, &tcx, wrap_inf));
+            assert!(layouts.laid_out().iter().all(|(t, _)| !t.is_scratch()));
+        }
+
+        // Permanent queries after scratch drop work cleanly with zero leaked scratch entries.
+        let wrap_u32 = tcx.tys.intern(TyKind::Adt(wrap_def, tcx.tys.mk_list(&[tcx.tys.u32_]), RegionArgsId::EMPTY));
+        let drop_u32 = tcx.tys.intern(TyKind::Adt(drop_wrap_def, tcx.tys.mk_list(&[tcx.tys.u32_]), RegionArgsId::EMPTY));
+        assert!(!wrap_u32.is_scratch() && !drop_u32.is_scratch());
+        assert!(tcx.is_freeze(&prog, env, wrap_u32));
+        assert!(!tcx.needs_drop(&prog, env, wrap_u32));
+        assert!(tcx.needs_drop(&prog, env, drop_u32));
+        assert_eq!(layouts.of(&lcx, &tcx, wrap_u32).size, 4);
+        assert!(!layouts.is_unsized(&lcx, &tcx, wrap_u32));
+        assert!(layouts.laid_out().iter().all(|(t, _)| !t.is_scratch()));
+    }
+
+    #[test]
+    #[should_panic(expected = "escaped its scope")]
+    fn escaped_non_region_infer_ty_panics_on_read() {
+        let tys = Types::new();
+        let leaked = {
+            let _g = tys.enter_scratch();
+            let tv0 = tys.intern(TyKind::Infer(0));
+            tys.intern(TyKind::Tuple(tys.mk_list(&[tv0, tys.u32_])))
+        };
+        let _ = tys.kind(leaked);
+    }
+
+    #[test]
+    #[should_panic(expected = "escaped its scope")]
+    fn escaped_non_region_infer_list_panics_on_read() {
+        let tys = Types::new();
+        let leaked = {
+            let _g = tys.enter_scratch();
+            let tv0 = tys.intern(TyKind::Infer(0));
+            tys.mk_list(&[tv0, tys.u32_])
+        };
+        let _ = tys.list(leaked);
+    }
+
+    #[test]
+    #[should_panic(expected = "escaped its scope")]
+    fn escaped_non_region_infer_const_panics_on_read() {
+        let tys = Types::new();
+        let leaked = {
+            let _g = tys.enter_scratch();
+            tys.intern_const(ConstKind::Infer(InferConst::Var(ConstVid(0))))
+        };
+        let _ = tys.const_kind(leaked);
+    }
+
+    #[test]
+    #[should_panic(expected = "escaped its scope")]
+    fn escaped_non_region_infer_env_panics_on_read() {
+        let tcx = Tcx::new();
+        let leaked = {
+            let _g = tcx.tys.enter_scratch();
+            let tv0 = tcx.tys.intern(TyKind::Infer(0));
+            let re_static = tcx.tys.intern_region(RegionKind::ReStatic);
+            let pred = Predicate::dummy(PredicateKind::Clause(ClauseKind::TypeOutlives(tv0, re_static)));
+            tcx.intern_param_env(ParamEnv { clauses: vec![pred].into() })
+        };
+        let _ = tcx.param_env_by_id(leaked);
+    }
+
+    #[test]
+    fn typeck_and_borrowck_leave_only_pre_ty_vars_in_global_tcx() {
+        let src = r#"#![no_std]
+            struct Pair<A, B>(A, B);
+            trait Map<T> { type Out; fn map(&self, x: T) -> Self::Out; }
+            impl<T> Map<T> for u32 {
+                type Out = Pair<u32, T>;
+                fn map(&self, x: T) -> Self::Out { Pair(*self, x) }
+            }
+            fn infer_heavy<T: Copy>(x: T, flag: bool) -> (u32, f64, Pair<u32, T>) {
+                let n = if flag { 1 } else { 2 };
+                let f = if flag { 1.5 } else { 2.5 };
+                let p = n.map(x);
+                let arr = [n, 3, 4];
+                let clos = |v| v + arr[0];
+                (clos(n), f, p)
+            }
+        "#;
+        let (prog, tcx, user) = crate::borrowck::mir_source_tests::load_source(src, 2021, "scratch_m3b_e2e");
+        let defs: Vec<DefId> = (0..prog.defs.len())
+            .map(|i| DefId(i as u32))
+            .filter(|&d| prog.def(d).krate == user && matches!(prog.def(d).kind, crate::program::DefKind::Fn | crate::program::DefKind::AssocFn))
+            .collect();
+        let state = EvalState::new();
+        for def in defs {
+            let body = tcx.typeck(&prog, def);
+            assert!(body.errors.is_empty(), "{:?}", body.errors);
+            body.assert_no_scratch();
+            if body.body.is_none() { continue; }
+            let env = TypingEnv {
+                limit: crate::tcx::RecursionLimit::for_item(&prog, def),
+                param_env: body.param_env.unwrap_or_default(),
+                mode: crate::tcx::TypingMode::borrowck(&tcx, &prog, def),
+            };
+            let cx = EvalCx::new(&prog, &tcx, env, &state);
+            let verdict = crate::borrowck::check_body(&cx, &prog, &tcx, &body);
+            assert!(verdict.errors.is_empty() && verdict.unchecked.is_empty(), "errors={:?} unchecked={:?}", verdict.errors, verdict.unchecked);
+        }
+
+        let mut re_infer_global = 0usize;
+        let mut non_pre_infer_global = 0usize;
+        for i in 0..tcx.tys.len() {
+            let t = TyId(i as u32);
+            let fl = tcx.tys.flags(t);
+            if fl.intersects(TypeFlags::HAS_RE_INFER) {
+                re_infer_global += 1;
+            }
+            if fl.intersects(TypeFlags::HAS_NON_REGION_INFER) {
+                if !matches!(tcx.tys.kind(t), TyKind::Infer(v) if (*v as usize) < 100) {
+                    non_pre_infer_global += 1;
+                }
+            }
+        }
+        assert_eq!(re_infer_global, 0, "global Types retained {re_infer_global} HAS_RE_INFER entries");
+        assert_eq!(non_pre_infer_global, 0, "global Types retained {non_pre_infer_global} non-pre-interned HAS_NON_REGION_INFER entries");
     }
 }

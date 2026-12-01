@@ -1145,7 +1145,8 @@ impl<'a> Fcx<'a> {
             self.b.errors.push(self.prog.record_error(self.file, self.last_lo, "typeck", message));
         }
         if self.b.ret.is_scratch() {
-            self.b.ret = self.tcx.tys.erase_regions(self.b.ret);
+            let r = self.tcx.tys.erase_regions(self.b.ret);
+            self.b.ret = if r.is_scratch() { self.tcx.tys.error } else { r };
         }
         self.b.freeze();
         #[cfg(debug_assertions)]
@@ -8707,7 +8708,9 @@ impl<'a> Fcx<'a> {
         let mut goals = Vec::new();
         for obligation in std::mem::take(&mut self.stalled_coroutine_goals) {
             let predicate = crate::next_solver::fold::fold_predicate(&self.tcx.tys, &obligation.goal.predicate, &mut resolver);
+            if predicate.flags(&self.tcx.tys) & crate::types::TypeFlags::HAS_NON_REGION_INFER.bits() != 0 { continue; }
             let predicate = crate::next_solver::fold::fold_predicate(&self.tcx.tys, &predicate, &mut EraseFreeRegions);
+            debug_assert!(!obligation.goal.param_env.is_scratch(), "relax: scratch ParamEnvId in stalled coroutine goal");
             goals.push((Goal { param_env: obligation.goal.param_env, predicate }, obligation.cause.span));
         }
         self.tcx.coroutine_stalled_predicates.lock().unwrap_or_else(|e| e.into_inner()).insert(self.b.def, goals);

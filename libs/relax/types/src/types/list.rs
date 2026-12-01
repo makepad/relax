@@ -39,18 +39,32 @@ pub unsafe trait ListElem: Copy + 'static {
     const WORDS: usize;
     #[inline(always)]
     fn is_scratch(self) -> bool { false }
+    #[inline(always)]
+    fn has_infer(self, _tys: &Types) -> bool { false }
 }
 unsafe impl ListElem for TyId {
     const WORDS: usize = 1;
     #[inline(always)]
     fn is_scratch(self) -> bool { super::scratch::is_scratch_raw(self.0) }
+    #[inline(always)]
+    fn has_infer(self, tys: &Types) -> bool {
+        tys.fl(self) & TypeFlags::HAS_ANY_INFER.bits() != 0
+    }
 }
 unsafe impl ListElem for DefId { const WORDS: usize = 1; }
-unsafe impl ListElem for super::RegionId { const WORDS: usize = 1; }
+unsafe impl ListElem for super::RegionId {
+    const WORDS: usize = 1;
+    #[inline(always)]
+    fn has_infer(self, tys: &Types) -> bool { tys.is_re_var(self) }
+}
 unsafe impl ListElem for (DefId, TyId, u32) {
     const WORDS: usize = 3;
     #[inline(always)]
     fn is_scratch(self) -> bool { super::scratch::is_scratch_raw(self.1.0) }
+    #[inline(always)]
+    fn has_infer(self, tys: &Types) -> bool {
+        tys.fl(self.1) & TypeFlags::HAS_ANY_INFER.bits() != 0
+    }
 }
 const _: () = {
     assert!(std::mem::size_of::<TyId>() == 4 && std::mem::align_of::<TyId>() == 4);
@@ -188,7 +202,16 @@ impl Lists {
     }
 
     #[inline]
-    fn find(&self, h: u32, w: &[u32]) -> Option<u32> {
+    pub(super) fn hash_words(w: &[u32]) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = crate::fxhash::FxHasher::default();
+        w.hash(&mut hasher);
+        // the high half: the high bits of the multiplicative hash mix best
+        (hasher.finish() >> 32) as u32
+    }
+
+    #[inline]
+    pub(super) fn find(&self, h: u32, w: &[u32]) -> Option<u32> {
         let s = self.index.find(h, |s| (s >> 32) as u32 == h && self.words(s as u32) == w)?;
         Some(s as u32)
     }
@@ -199,11 +222,7 @@ impl Lists {
         if w.is_empty() {
             return 0;
         }
-        use std::hash::{Hash, Hasher};
-        let mut hasher = crate::fxhash::FxHasher::default();
-        w.hash(&mut hasher);
-        // the high half: the high bits of the multiplicative hash mix best
-        let h = (hasher.finish() >> 32) as u32;
+        let h = Self::hash_words(w);
         if let Some(id) = self.find(h, w) {
             return id;
         }
@@ -337,6 +356,13 @@ impl Types {
         let w = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u32, v.len() * T::WORDS) };
         if v.iter().any(|e| e.is_scratch()) {
             return List(super::scratch::intern_list(self.instance_id, w), std::marker::PhantomData);
+        }
+        if self.scratch_active() && v.iter().any(|e| e.has_infer(self)) {
+            let h = Lists::hash_words(w);
+            if let Some(id) = self.lists.find(h, w) {
+                return List(id, std::marker::PhantomData);
+            }
+            return List(super::scratch::intern_list_hashed(self.instance_id, h, w), std::marker::PhantomData);
         }
         List(self.lists.intern(w), std::marker::PhantomData)
     }

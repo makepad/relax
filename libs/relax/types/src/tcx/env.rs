@@ -151,7 +151,7 @@ impl Tcx {
         crate::solver_work::count(crate::solver_work::ENV_INTERNS);
         if env.clauses.is_empty() { return ParamEnvId::EMPTY; }
         let flags = env.clauses.iter().fold(0u32, |flags, p| flags | p.flags(&self.tys));
-        if flags & crate::types::TypeFlags::HAS_RE_INFER.bits() != 0 && self.tys.scratch_active() {
+        if flags & crate::types::TypeFlags::HAS_ANY_INFER.bits() != 0 && self.tys.scratch_active() {
             return crate::types::scratch::intern_env(self.tys.instance_id(), env, flags);
         }
         ParamEnvId(self.envs.intern_with_flags(Data::Predicates(env), flags))

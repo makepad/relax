@@ -179,7 +179,7 @@ impl Tcx {
                         GenericArg::Const(self.tys.expect_const(t))
                     }
                 };
-                let unresolved = match *arg { GenericArg::Type(t) => self.tys.has_infer(t), GenericArg::Const(c) => c.has_non_region_infer(&self.tys), GenericArg::Lifetime(_) => false };
+                let unresolved = match *arg { GenericArg::Type(t) => self.tys.flags(t).intersects(crate::types::TypeFlags::HAS_NON_REGION_INFER), GenericArg::Const(c) => c.has_non_region_infer(&self.tys), GenericArg::Lifetime(_) => false };
                 if unresolved { return Err(CodegenObligationError::UnconstrainedParam); }
             }
         }
@@ -195,7 +195,7 @@ impl Tcx {
         // rustc_middle::ty::normalize_erasing_regions: alias-free values need only erasure.
         if !self.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ALIAS) {
             crate::solver_work::count(crate::solver_work::NORMALIZE_SKIPPED);
-            return if self.tys.has_infer(ty) { Err(NoSolution) } else { Ok(self.tys.erase_regions(ty)) };
+            return if self.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_NON_REGION_INFER) { Err(NoSolution) } else { Ok(self.tys.erase_regions(ty)) };
         }
         let ty = self.tys.erase_regions(self.tys.set_aliases_to_non_rigid(ty));
         let _scratch = self.tys.enter_scratch_if_none();
@@ -203,7 +203,7 @@ impl Tcx {
 
         let mut ocx = ObligationCtxt::new(&infcx, prog);
         let ty = ocx.deeply_normalize_ty(&typing_env.param_env, ty)?;
-        if self.tys.has_infer(ty) { return Err(NoSolution); }
+        if self.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_NON_REGION_INFER) { return Err(NoSolution); }
         Ok(self.tys.erase_regions(ty))
     }
 }

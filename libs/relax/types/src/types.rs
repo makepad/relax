@@ -795,7 +795,11 @@ impl Types {
         if erased.is_some() {
             self.free_regions.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        debug_assert!(erased.is_some_and(|e| !e.is_scratch()), "relax: scratch type erased to scratch");
+        debug_assert!(
+            (binder_flags & TypeFlags::HAS_NON_REGION_INFER.bits() != 0)
+                || erased.is_some_and(|e| !e.is_scratch()),
+            "relax: region-only scratch type erased to scratch"
+        );
         let entry = Entry { kind: k, hash: h, erased: erased.unwrap_or(TyId(0)), meta: m };
         scratch::insert_ty(self.instance_id, entry, erased.is_none())
     }
@@ -817,7 +821,7 @@ impl Types {
             }
         }
         let (binder_flags, outer_exclusive_binder) = self.binder_flags_of(&k);
-        if scratch_active && (binder_flags & TypeFlags::HAS_RE_INFER.bits() != 0) {
+        if scratch_active && (binder_flags & TypeFlags::HAS_ANY_INFER.bits() != 0) {
             return self.intern_scratch_with_flags(h, k, binder_flags, outer_exclusive_binder);
         }
         let m = meta(self.flags_of(&k) | binder_flags, self.depth_of(&k), outer_exclusive_binder);

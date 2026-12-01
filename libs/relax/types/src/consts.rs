@@ -209,47 +209,50 @@ impl Types {
     }
 
     fn const_kind_scratch(&self, kind: &ConstKind) -> (bool, bool) {
-        let (mut has_scratch_id, mut has_re_var) = (false, false);
+        let (mut has_scratch_id, mut has_infer) = (false, false);
         match kind {
+            ConstKind::Infer(_) => {
+                has_infer = true;
+            }
             ConstKind::Alias(_, alias) => {
                 for arg in &*alias.args {
                     match *arg {
                         GenericArg::Type(t) => {
                             has_scratch_id |= t.is_scratch();
-                            has_re_var |= self.flags(t).intersects(crate::types::TypeFlags::HAS_RE_INFER);
+                            has_infer |= self.flags(t).intersects(crate::types::TypeFlags::HAS_ANY_INFER);
                         }
                         GenericArg::Const(c) => {
                             has_scratch_id |= c.is_scratch();
-                            if !has_re_var && !has_scratch_id {
-                                has_re_var |= self.const_flags(c).0 & crate::types::TypeFlags::HAS_RE_INFER.bits() != 0;
+                            if !has_infer && !has_scratch_id {
+                                has_infer |= self.const_flags(c).0 & crate::types::TypeFlags::HAS_ANY_INFER.bits() != 0;
                             }
                         }
                         GenericArg::Lifetime(r) => {
-                            has_re_var |= self.is_re_var(r);
+                            has_infer |= self.is_re_var(r);
                         }
                     }
                 }
             }
             ConstKind::Value(value) => {
                 has_scratch_id |= value.ty.is_scratch();
-                has_re_var |= self.flags(value.ty).intersects(crate::types::TypeFlags::HAS_RE_INFER);
+                has_infer |= self.flags(value.ty).intersects(crate::types::TypeFlags::HAS_ANY_INFER);
                 if let Some(branches) = value.valtree.try_to_branch() {
                     for &c in branches {
                         has_scratch_id |= c.is_scratch();
-                        if !has_re_var && !has_scratch_id {
-                            has_re_var |= self.const_flags(c).0 & crate::types::TypeFlags::HAS_RE_INFER.bits() != 0;
+                        if !has_infer && !has_scratch_id {
+                            has_infer |= self.const_flags(c).0 & crate::types::TypeFlags::HAS_ANY_INFER.bits() != 0;
                         }
                     }
                 }
             }
             _ => {}
         }
-        (has_scratch_id, has_re_var)
+        (has_scratch_id, has_infer)
     }
 
     pub fn intern_const(&self, kind: ConstKind) -> Const {
-        let (has_scratch_id, has_re_var) = self.const_kind_scratch(&kind);
-        if has_scratch_id || (has_re_var && self.scratch_active()) {
+        let (has_scratch_id, has_infer) = self.const_kind_scratch(&kind);
+        if has_scratch_id || (has_infer && self.scratch_active()) {
             return crate::types::scratch::intern_const(self.instance_id(), kind);
         }
         self.consts.intern(kind)
@@ -263,7 +266,7 @@ impl Types {
     }
 
     fn intern_valtree(&self, kind: ValTreeKind) -> ValTree {
-        if matches!(&kind, ValTreeKind::Branch(b) if b.iter().any(|c| c.is_scratch())) {
+        if matches!(&kind, ValTreeKind::Branch(b) if b.iter().any(|c| c.is_scratch() || (self.scratch_active() && c.has_non_region_infer(self)))) {
             return ValTree(Arc::new(kind));
         }
         let mut table = self.consts.valtrees.lock().unwrap_or_else(|e| e.into_inner());

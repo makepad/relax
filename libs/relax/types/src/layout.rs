@@ -433,17 +433,23 @@ impl Layouts {
     /// and a check of it now resolves against names the edit took away).
     pub fn closure_storage(&self, prog: &crate::program::Program, tcx: &Tcx, ty: TyId) -> ClosureStorage {
         let ty = tcx.tys.erase_regions(ty);
-        if let Some(storage) = self.closure_storage.get(&ty) { return storage; }
+        if !ty.is_scratch() {
+            if let Some(storage) = self.closure_storage.get(&ty) { return storage; }
+        }
         let TyKind::Closure(file, ce, crate::types::ClosureArgs { parent_args: owner, .. }) = tcx.tys.kind(ty) else { panic!("closure storage for non-closure") };
         let TyKind::FnDef(def, args, _) = tcx.tys.kind(*owner) else { panic!("closure owner") };
         if !prog.is_current_version(*file) {
-            if let Some(storage) = self.version_storage.get(&ty) { return storage; }
+            if !ty.is_scratch() {
+                if let Some(storage) = self.version_storage.get(&ty) { return storage; }
+            }
             panic!("the environment of a closure of a replaced version of {} (expression {}) is unknown: no body of that version was lowered in this process",
                 prog.file_paths.get(*file as usize).map_or("?", |p| p.as_str()), ce & !crate::tcx::ASYNC_FN_BODY);
         }
         let body = crate::typeck::codegen_body(prog, tcx, *def, tcx.tys.list(*args));
         let storage = ClosureStorage::for_codegen(prog, tcx, &body, *ce);
-        self.closure_storage.insert(ty, storage.clone());
+        if !ty.is_scratch() {
+            self.closure_storage.insert(ty, storage.clone());
+        }
         storage
     }
 
@@ -462,7 +468,7 @@ impl Layouts {
                 continue;
             };
             let ty = tcx.tys.erase_regions(tcx.normalize_erasing_regions(prog, crate::tcx::TypingEnv::fully_monomorphized(prog), ty));
-            if !matches!(tcx.tys.kind(ty), TyKind::Closure(f, e, _) if *f == body.file && *e == ce) {
+            if ty.is_scratch() || !matches!(tcx.tys.kind(ty), TyKind::Closure(f, e, _) if *f == body.file && *e == ce) {
                 continue;
             }
             if self.closure_storage.get(&ty).as_ref() != Some(storage) {
@@ -633,14 +639,16 @@ impl Layouts {
         let t = tcx.tys.erase_regions(t);
         let _mem = crate::memstat::tag(crate::memstat::Tag::Layout);
         use std::sync::atomic::Ordering;
-        let slot = self.table().slot(t);
-        let w = slot.load(Ordering::Acquire);
-        if w & SLOT_IDX != 0 {
-            let e = self.entry(w);
-            if e.too_big {
-                lcx.overflowed.set(true);
+        let slot = (!t.is_scratch()).then(|| self.table().slot(t));
+        if let Some(slot) = slot {
+            let w = slot.load(Ordering::Acquire);
+            if w & SLOT_IDX != 0 {
+                let e = self.entry(w);
+                if e.too_big {
+                    lcx.overflowed.set(true);
+                }
+                return &e.layout;
             }
-            return &e.layout;
         }
         // a type whose layout needs itself (`struct Foo<T: A>(T::Assoc)` with `Assoc = Foo<()>`): rustc's
         // layout query cycle, E0391, not unbounded recursion
@@ -668,6 +676,9 @@ impl Layouts {
             return Box::leak(Box::new(l));
         }
         let idx = self.intern(l, ov);
+        let Some(slot) = slot else {
+            return &self.entry(idx).layout;
+        };
         // publish; another thread may have computed the same type meanwhile (same layout, same entry)
         let mut cur = slot.load(Ordering::Acquire);
         loop {
@@ -683,6 +694,7 @@ impl Layouts {
 
     /// Is `t` 4 GiB or larger (its layout saturated)?
     pub fn is_too_big(&self, t: TyId) -> bool {
+        if t.is_scratch() { return false; }
         let w = self.table().slot(t).load(std::sync::atomic::Ordering::Acquire);
         w & SLOT_IDX != 0 && self.entry(w).too_big
     }
@@ -692,8 +704,11 @@ impl Layouts {
     /// saturated can be (`is_too_big`); its exact size is `wide_size`.
     pub fn size_overflows(&self, lcx: &LayoutCx<'_>, tcx: &Tcx, t: TyId) -> bool {
         let t = tcx.tys.erase_regions(t);
+        let saved = lcx.overflowed.replace(false);
         let _ = self.of(lcx, tcx, t);
-        if !self.is_too_big(t) { return false; }
+        let ov = lcx.overflowed.get();
+        lcx.overflowed.set(saved || ov);
+        if !(ov || self.is_too_big(t)) { return false; }
         let bound: u128 = if tcx.tys.ptr_bytes == 4 { 1 << 31 } else { 1 << 61 };
         self.wide_size(lcx, tcx, t, &mut Default::default()) >= bound
     }
@@ -702,8 +717,11 @@ impl Layouts {
     /// SizeOverflow: its exact size (rustc lays it out; only Relax's u32 layout cannot hold it).
     pub fn saturated_size(&self, lcx: &LayoutCx<'_>, tcx: &Tcx, t: TyId) -> Option<u64> {
         let t = tcx.tys.erase_regions(t);
+        let saved = lcx.overflowed.replace(false);
         let _ = self.of(lcx, tcx, t);
-        if !self.is_too_big(t) || self.size_overflows(lcx, tcx, t) { return None; }
+        let ov = lcx.overflowed.get();
+        lcx.overflowed.set(saved || ov);
+        if !(ov || self.is_too_big(t)) || self.size_overflows(lcx, tcx, t) { return None; }
         u64::try_from(self.wide_size(lcx, tcx, t, &mut Default::default())).ok()
     }
 
@@ -1381,11 +1399,13 @@ impl Layouts {
     pub fn is_unsized(&self, lcx: &LayoutCx<'_>, tcx: &Tcx, t: TyId) -> bool {
         let t = tcx.tys.erase_regions(t);
         use std::sync::atomic::Ordering;
-        let slot = self.table().slot(t);
-        match slot.load(Ordering::Relaxed) >> SLOT_UNSZ_SHIFT {
-            1 => return false,
-            2 => return true,
-            _ => {}
+        let slot = (!t.is_scratch()).then(|| self.table().slot(t));
+        if let Some(slot) = slot {
+            match slot.load(Ordering::Relaxed) >> SLOT_UNSZ_SHIFT {
+                1 => return false,
+                2 => return true,
+                _ => {}
+            }
         }
         // `struct Foo(<&'static Foo as Deref>::Target)`: the tail is the struct itself through a
         // projection -- rustc's layout query cycle (E0391)
@@ -1422,7 +1442,9 @@ impl Layouts {
             },
             _ => false,
         };
-        slot.fetch_or((if r { 2 } else { 1 }) << SLOT_UNSZ_SHIFT, Ordering::Relaxed);
+        if let Some(slot) = slot {
+            slot.fetch_or((if r { 2 } else { 1 }) << SLOT_UNSZ_SHIFT, Ordering::Relaxed);
+        }
         r
     }
 

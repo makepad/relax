@@ -125,6 +125,7 @@ struct RootOutcome {
 }
 
 fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck::Body) -> RootOutcome {
+    let _scratch = tcx.tys.enter_scratch();
     let mut out = RootOutcome::default();
     let path = prog.def_path(owner.owner);
     let env = TypingEnv { limit: RecursionLimit::for_item(prog, tb.def), param_env: tb.param_env.unwrap_or_default(), mode: TypingMode::borrowck(tcx, prog, tb.def) };

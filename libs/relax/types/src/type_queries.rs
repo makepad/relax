@@ -894,7 +894,7 @@ impl Tcx {
             let infer = match *arg {
                 GenericArg::Type(ty) => {
                     has_re_infer |= ty.is_scratch() || self.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_RE_INFER);
-                    self.tys.has_infer(ty)
+                    self.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_NON_REGION_INFER)
                 }
                 GenericArg::Const(ct) => {
                     has_re_infer |= ct.is_scratch();
@@ -916,6 +916,12 @@ impl Tcx {
         } else {
             args.into()
         };
+        debug_assert!(!typing_env.param_env.is_scratch(), "relax: scratch ParamEnvId passed to const_eval_resolve");
+        debug_assert!(args.iter().all(|a| match *a {
+            GenericArg::Type(t) => !t.is_scratch(),
+            GenericArg::Const(c) => !c.is_scratch(),
+            GenericArg::Lifetime(_) => true,
+        }), "relax: scratch arg passed to const_eval_resolve");
         match (Providers { tcx: self, prog }).const_eval_resolve(ConstEvalKey { typing_env, def, args }) {
             Ok(value) => value,
             // a constant that needs its own value: E0391 (rustc report_cycle); the caller goes on
@@ -939,6 +945,9 @@ impl Tcx {
         if self.needs_drop_components(ty, &mut parts).is_err() { return true; }
         let query_ty = match parts { (0, _) => return false, (1, c) => c, _ => ty };
         let query_ty = self.try_normalize_erasing_regions(prog, env, query_ty).unwrap_or_else(|_| self.tys.erase_regions(query_ty));
+        if query_ty.is_scratch() || env.param_env.is_scratch() || self.tys.flags(query_ty).intersects(crate::types::TypeFlags::HAS_ANY_INFER) {
+            return Providers { tcx: self, prog }.needs_drop_raw(TypeKey { env, ty: query_ty }).expect("needs_drop query");
+        }
         Providers { tcx: self, prog }.needs_drop(TypeKey { env, ty: query_ty }).expect("needs_drop query")
     }
 
@@ -971,8 +980,10 @@ impl Tcx {
     }
 
     pub fn is_freeze(&self, prog: &Program, env: TypingEnv, ty: TyId) -> bool {
-        debug_assert!(!env.param_env.is_scratch(), "relax: scratch ParamEnvId passed to is_freeze");
         let ty = self.tys.erase_regions(ty);
+        if ty.is_scratch() || env.param_env.is_scratch() || self.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ANY_INFER) {
+            return Providers { tcx: self, prog }.is_freeze_raw(TypeKey { env, ty }).expect("is_freeze query");
+        }
         Providers { tcx: self, prog }.is_freeze(TypeKey { env, ty }).expect("is_freeze query")
     }
 
@@ -1016,6 +1027,9 @@ impl Tcx {
     pub fn try_normalize_erasing_regions(&self, prog: &Program, env: TypingEnv, ty: TyId) -> Result<TyId, crate::next_solver::NoSolution> {
         if !self.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ALIAS) { return Ok(self.tys.erase_regions(ty)); }
         let ty = self.tys.erase_regions(self.tys.set_aliases_to_non_rigid(ty));
+        if ty.is_scratch() || env.param_env.is_scratch() || self.tys.flags(ty).intersects(crate::types::TypeFlags::HAS_ANY_INFER) {
+            return self.try_normalize_after_erasing_regions(prog, env, ty);
+        }
         Providers { tcx: self, prog }.try_normalize_generic_arg_after_erasing_regions(TypeKey { env, ty }).expect("normalize_erasing_regions query")
     }
 
@@ -1439,24 +1453,40 @@ impl Tcx {
     pub fn first_method_vtable_slot(&self, prog: &Program, key: &crate::next_solver::TraitRef) -> usize {
         let mut key = key.clone();
         self.erase_re_infer_args(&mut key.args);
+        if self.args_have_infer_or_scratch(&key.args) {
+            return self.first_method_vtable_slot_uncached(prog, &key);
+        }
         Providers { tcx: self, prog }.first_method_vtable_slot(key).expect("first_method_vtable_slot query")
     }
     /// The codegen_select_candidate query (provider: codegen_select_candidate_uncached).
     pub fn codegen_select_candidate(&self, prog: &Program, typing_env: TypingEnv, mut trait_ref: crate::next_solver::TraitRef) -> Result<crate::next_solver::select::ImplSource, crate::next_solver::codegen::CodegenObligationError> {
-        debug_assert!(!typing_env.param_env.is_scratch(), "relax: scratch ParamEnvId passed to codegen_select_candidate");
         self.erase_re_infer_args(&mut trait_ref.args);
+        if typing_env.param_env.is_scratch() || self.args_have_infer_or_scratch(&trait_ref.args) {
+            return self.codegen_select_candidate_uncached(prog, typing_env, trait_ref);
+        }
         Providers { tcx: self, prog }.codegen_select_candidate((typing_env, trait_ref)).expect("codegen_select_candidate query")
     }
     /// The resolve_instance_raw query (provider: resolve_instance_raw_uncached).
     pub fn resolve_instance_raw(&self, prog: &Program, typing_env: TypingEnv, def: DefId, args: &[TyId]) -> Result<crate::instance::Instance, crate::next_solver::codegen::CodegenObligationError> {
-        debug_assert!(!typing_env.param_env.is_scratch(), "relax: scratch ParamEnvId passed to resolve_instance_raw");
         let list = if args.iter().all(|&t| self.tys.erase_regions(t) == t) {
             self.tys.mk_list(args)
         } else {
             let erased: Vec<TyId> = args.iter().map(|&t| self.tys.erase_regions(t)).collect();
             self.tys.mk_list(&erased)
         };
+        if typing_env.param_env.is_scratch() || list.is_scratch()
+            || self.tys.list(list).iter().any(|&t| self.tys.flags(t).intersects(crate::types::TypeFlags::HAS_ANY_INFER))
+        {
+            return self.resolve_instance_raw_uncached(prog, typing_env, def, self.tys.list(list));
+        }
         Providers { tcx: self, prog }.resolve_instance_raw((typing_env, def, list)).expect("resolve_instance_raw query")
+    }
+    fn args_have_infer_or_scratch(&self, args: &[GenericArg]) -> bool {
+        args.iter().any(|arg| match *arg {
+            GenericArg::Type(t) => t.is_scratch() || self.tys.flags(t).intersects(crate::types::TypeFlags::HAS_ANY_INFER),
+            GenericArg::Const(c) => c.is_scratch() || c.has_non_region_infer(&self.tys),
+            GenericArg::Lifetime(r) => self.tys.is_re_var(r),
+        })
     }
     fn erase_re_infer_args(&self, args: &mut [GenericArg]) {
         for arg in args {
