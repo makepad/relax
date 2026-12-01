@@ -429,7 +429,7 @@ fn decode_bodies(tables: &[Option<FactResolver>], bodies: &[Stored]) -> Vec<(Def
 /// One blob to encode: the stored table it extends, if any, and the facts to add.
 struct Encode<'r, 'i, 'a> {
     extends: Option<FactResolver<'i, 'a>>,
-    facts: &'r [(DefId, BodyFacts)],
+    facts: &'r [(DefId, &'r BodyFacts)],
     /// The crate's item verdict, encoded after the bodies.
     items: Option<&'r BodyFacts>,
 }
@@ -444,7 +444,7 @@ struct Encoded<'i, 'a> {
 /// Encodes the blobs on the pool, the keys first (`WarmKeys`, in slices across all of them),
 /// then each blob's table by one thread in its bodies' order.
 fn encode_blobs<'i, 'a>(index: &'i DefIndex<'a>, blobs: &[Encode<'_, 'i, 'a>]) -> Vec<Encoded<'i, 'a>> {
-    let warm: Vec<Vec<&BodyFacts>> = blobs.iter().flat_map(|b| slices(b.facts).map(|s| s.iter().map(|x| &x.1).collect()).chain(b.items.map(|f| vec![f]))).collect();
+    let warm: Vec<Vec<&BodyFacts>> = blobs.iter().flat_map(|b| slices(b.facts).map(|s| s.iter().map(|x| x.1).collect()).chain(b.items.map(|f| vec![f]))).collect();
     par_each(&warm, |facts| {
         let mut keys = WarmKeys { index, memo: Memo::default(), seen: HashSet::new() };
         let mut scratch = Vec::new();
@@ -671,6 +671,16 @@ fn items_key(base: u128) -> u128 {
     h.str("relax-check-items");
     h.u128(base);
     h.finish128()
+}
+
+/// A check's body verdict blobs encoded: the new ones and those kept, how many bodies the new
+/// ones hold, and what they were encoded of (the fresh and replayed owners, the late inputs read).
+pub(crate) struct Encoding {
+    new: Vec<(u128, Vec<u8>)>,
+    keep: Vec<(u128, Vec<u8>)>,
+    stored: usize,
+    of: (usize, usize),
+    late: Vec<(String, u8, String, u128)>,
 }
 
 /// What `Bodies` counted.
@@ -937,27 +947,47 @@ impl Bodies {
     /// At the end of the check: the blob of each fresh crate with a body checked and stored anew,
     /// its replayed bodies' facts as they were (`blocked`: the check met a failure no body is
     /// charged with -- nothing stored), handed to `reuse` to store. What was counted.
-    pub(crate) fn store(mut self, reuse: &mut crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, blocked: bool) -> Stats {
+    /// Writes the blobs: those `ahead` encoded while the crate lints ran, when they are still
+    /// this check's (nothing checked after all since, no new late input, the check not blocked),
+    /// else encoded now.
+    pub(crate) fn store(mut self, reuse: &mut crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, blocked: bool, ahead: Option<Encoding>) -> Stats {
         if !self.write || self.verify { return self.stats; }
         let t0 = std::time::Instant::now();
+        let ahead = ahead.filter(|a| !blocked && a.of == (self.fresh.len(), self.replayed.len()) && a.late == crate::sip::late_inputs());
+        let encoding = ahead.unwrap_or_else(|| self.encoding(reuse, prog, tcx, blocked));
+        self.stats.stored += encoding.stored;
+        reuse.put_bodies(encoding.new, encoding.keep);
+        self.stats.store = t0.elapsed();
+        self.stats
+    }
+
+    /// The blobs as `store` would write them now for a check that is not blocked, encoded ahead
+    /// of its end; None: the check stores none.
+    pub(crate) fn encode_ahead(&self, reuse: &crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx) -> Option<Encoding> {
+        (self.write && !self.verify).then(|| self.encoding(reuse, prog, tcx, false))
+    }
+
+    /// The blobs this check stores (`blocked`: no verdict it made) and those it keeps as they are.
+    fn encoding(&self, reuse: &crate::check_reuse::Reuse, prog: &Program, tcx: &Tcx, blocked: bool) -> Encoding {
+        let late = crate::sip::late_inputs();
         let idents = reuse.idents().to_vec();
-        let mut fresh: Vec<Vec<(DefId, BodyFacts)>> = (0..self.blobs.len()).map(|_| Vec::new()).collect();
+        let mut fresh: Vec<Vec<(DefId, &BodyFacts)>> = (0..self.blobs.len()).map(|_| Vec::new()).collect();
         if !blocked {
-            for (d, f) in std::mem::take(&mut self.fresh) { fresh[self.owners[&d].0].push((d, f)); }
+            for (d, f) in &self.fresh { fresh[self.owners[d].0].push((*d, f)); }
         }
         let mut replayed: Vec<Vec<u128>> = vec![Vec::new(); self.blobs.len()];
         for d in &self.replayed { let (bi, key) = self.owners[d]; replayed[bi].push(key); }
         let (mut new, mut keep) = (Vec::new(), Vec::new());
         let index = DefIndex::new(prog, tcx, &idents);
         let (mut which, mut jobs) = (Vec::new(), Vec::new());
-        let found: Vec<Option<BodyFacts>> = std::mem::take(&mut self.items_found).into_iter().map(|f| f.filter(|_| !blocked)).collect();
+        let found: Vec<Option<&BodyFacts>> = self.items_found.iter().map(|f| f.as_ref().filter(|_| !blocked)).collect();
         for (bi, blob) in self.blobs.iter().enumerate() {
-            if fresh[bi].is_empty() && found.get(bi).is_none_or(Option::is_none) {
+            if fresh[bi].is_empty() && found.get(bi).copied().flatten().is_none() {
                 if !blob.raw.is_empty() { keep.push((blob.key, blob.raw.clone())); }
                 continue;
             }
             // (a stored item verdict replayed stays with the replayed bodies)
-            if self.items_stored.get(bi).is_some_and(Option::is_some) && found.get(bi).is_none_or(Option::is_none) { replayed[bi].push(items_key(blob.key)); }
+            if self.items_stored.get(bi).is_some_and(Option::is_some) && found.get(bi).copied().flatten().is_none() { replayed[bi].push(items_key(blob.key)); }
             // the stored table, extended, while its entries are carried (their facts name its
             // indices: carried only with it); else a new one
             let extends = if replayed[bi].is_empty() { None } else {
@@ -965,13 +995,13 @@ impl Bodies {
                 FactResolver::read(&index, &mut t)
             };
             which.push(bi);
-            jobs.push(Encode { extends, facts: &fresh[bi], items: found.get(bi).and_then(Option::as_ref) });
+            jobs.push(Encode { extends, facts: &fresh[bi], items: found.get(bi).copied().flatten() });
         }
-        let late = crate::sip::late_inputs();
+        let mut stored = 0;
         for ((&bi, job), encoded) in which.iter().zip(&jobs).zip(encode_blobs(&index, &jobs)) {
             let blob = &self.blobs[bi];
             let carried: &[u128] = if job.extends.is_some() { &replayed[bi] } else { &[] };
-            self.stats.stored += encoded.bodies.len();
+            stored += encoded.bodies.len();
             let mut entries: Vec<(u128, &[u8])> = carried.iter().map(|key| { let (lo, hi) = blob.entries[key]; (*key, &blob.raw[lo..hi]) }).collect();
             entries.extend(encoded.bodies.iter().map(|(d, v)| (self.owners[d].1, v.as_slice())));
             entries.extend(encoded.items.iter().map(|v| (items_key(blob.key), v.as_slice())));
@@ -979,9 +1009,7 @@ impl Bodies {
             entries.dedup_by_key(|e| e.0);
             new.push((blob.key, write_blob(reuse.stow_late(reuse.late_inputs_of(prog, blob.krate, &late)), &encoded.table, &entries)));
         }
-        reuse.put_bodies(new, keep);
-        self.stats.store = t0.elapsed();
-        self.stats
+        Encoding { new, keep, stored, of: (self.fresh.len(), self.replayed.len()), late }
     }
 }
 
@@ -1114,7 +1142,8 @@ pub(crate) fn assert_round_trip(prog: &Program, tcx: &Tcx, own_all: &[bool], fac
     // the pool's encoding, from keys nothing computed yet, writes the bytes one thread writes:
     // two blobs of the same bodies side by side
     let cold = DefIndex::new(prog, tcx, &idents);
-    let jobs = [Encode { extends: None, facts: &storable, items: None }, Encode { extends: None, facts: &storable, items: None }];
+    let refs: Vec<(DefId, &relax_types::body_facts::BodyFacts)> = storable.iter().map(|(d, f)| (*d, f)).collect();
+    let jobs = [Encode { extends: None, facts: &refs, items: None }, Encode { extends: None, facts: &refs, items: None }];
     for pooled in encode_blobs(&cold, &jobs) {
         let mut pooled_table = Vec::new();
         pooled.table.write(&mut pooled_table);
@@ -1125,7 +1154,7 @@ pub(crate) fn assert_round_trip(prog: &Program, tcx: &Tcx, own_all: &[bool], fac
     let mut tail = bytes.as_slice();
     let read = FactResolver::read(&cold, &mut tail).expect("body-fact table did not decode");
     assert!(tail.is_empty(), "body-fact table left trailing bytes");
-    let again = encode_blobs(&cold, &[Encode { extends: Some(read.fork()), facts: &storable, items: None }]).remove(0);
+    let again = encode_blobs(&cold, &[Encode { extends: Some(read.fork()), facts: &refs, items: None }]).remove(0);
     let mut extended = Vec::new();
     again.table.write(&mut extended);
     assert!(extended == bytes && again.bodies == encoded, "a stored table extended by its own bodies changed");

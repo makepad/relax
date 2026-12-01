@@ -2456,6 +2456,20 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     let t_par = t_check.elapsed();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut outcomes: Vec<(usize, Outcome)> = Vec::new();
+    // the constants and statics eval_items will evaluate are interpreted beside the bodies, each
+    // as soon as its own check is clean (eval_items evaluates only those), and checked first: one
+    // initializer can take longer than all the others (a large table), and after the bodies it
+    // was the check's whole wait. A check that loaded every file of the program only: what the
+    // interpreter finds does not depend on what is loaded then
+    let early = !compile && unsafe { (&*up).prog.skipped_files.is_empty() };
+    let early_eval = |prog: &Program, owner: &crate::borrowck::body::CheckedBody| {
+        let d = owner.owner;
+        early && interpreted_ahead(prog, unsafe { &(&*(upn as *const Unit)).tcx }, d) && fresh[prog.def(d).krate as usize] && !stood.holds(prog, d, replayed)
+    };
+    let (mut order, rest): (Vec<usize>, Vec<usize>) = (0..fns.len()).partition(|&i| early_eval(unsafe { &(*up).prog }, &fns[i].0));
+    let first_evals = order.len();
+    order.extend(rest);
+    let interpreted = relax_session::sync::Mutex::new(Vec::new());
     // a crate's stored type checks go with its last body (release_checked_bodies): everything after
     // the bodies reads their facts, and a workspace check held every crate's to its end. Not where
     // something compiles or collects from them afterwards.
@@ -2464,14 +2478,23 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     {
         let results = relax_session::sync::Mutex::new(Vec::with_capacity(fns.len()));
         let (fns, next, results, check_one, release) = (&fns, &next, &results, &check_one, &release);
+        let (order, interpreted) = (&order, &interpreted);
         std::thread::scope(|sc| {
             for w in 0..jobs {
                 std::thread::Builder::new().name(format!("run-check-ty-{}", w)).stack_size(256 << 20).spawn_scoped(sc, move || { let _z = crate::zone_alloc::compiler_thread();
                     let mut local = Vec::new();
                     loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((owner, generic)) = fns.get(i) else { break };
-                        local.push((i, check_one(owner, *generic, true)));
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&i) = order.get(k) else { break };
+                        let (owner, generic) = &fns[i];
+                        let outcome = check_one(owner, *generic, true);
+                        if k < first_evals && outcome.errors.is_empty() && outcome.diags.is_empty() && !outcome.needs_load {
+                            let uu = unsafe { &*(upn as *const Unit) };
+                            if let Some(checked) = interpret_ahead(&uu.prog, &uu.tcx, owner.owner) {
+                                interpreted.lock().unwrap().push((owner.owner, checked));
+                            }
+                        }
+                        local.push((i, outcome));
                         if let Some(release) = release {
                             let uu = unsafe { &*(upn as *const Unit) };
                             release.body_checked(&uu.prog, &uu.tcx, owner.owner);
@@ -2486,6 +2509,8 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
         });
         outcomes.extend(results.lock().unwrap().drain(..));
     }
+    // (eval_items takes them; it interprets the ones left)
+    for (d, checked) in interpreted.into_inner().unwrap_or_else(|e| e.into_inner()) { unsafe { (*up).interp_ahead.insert(d, checked); } }
     if std::env::var_os("RELAX_CHECK_TIMES").is_some() { stderr_line!("relax check: owners {:.2} s, anon consts {:.2} s, bodies {:.2} s ({} jobs)", t_owners.as_secs_f64(), (t_par - t_owners).as_secs_f64(), (t_check.elapsed() - t_par).as_secs_f64(), jobs); }
     body_times_report();
     outcomes.sort_by_key(|(i, _)| *i);
@@ -2597,11 +2622,6 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     st.mark("body anon consts");
     relax_types::lint_early::finish(&u.prog, &own); st.mark("lint_early::finish");
     errors.extend(staged(Stage::new(Phase::Typeck, 0), static_self_access(up, &own))); st.mark("static_self_access");
-    // the feature gates (E0658 and friends): items and signatures, then the loaded bodies
-    for v in relax_types::feature_gate::check_crates(unsafe { &(*up).prog }, unsafe { &(*up).tcx }, &fresh_crates) {
-        errors.extend(staged(Stage::new(Phase::Early, 1), v));
-    }
-    st.mark("feature gates");
     // rustc_hir_analysis check_crate: every static and every non-generic, non-associated const
     // item of the checked crates is evaluated, used or not; one that cannot be evaluated is an
     // E0080 (the unit notes it, reported below with the builds' other notes)
@@ -2621,9 +2641,35 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     // and the late lint pass never run: a body that failed its check reported nothing it uses as
     // dead, and no late lint is reported. Nor does check_expectations
     // (unfulfilled_lint_expectations). misc_checking_3's own errors (privacy) do not count.
-    let analyses_ok = !errors.iter().any(|(s, _)| s.required()) && borrow_diagnostics.is_empty() && !relax_types::lint::has_hard_error()
-        && unsafe { (&*up).errors.iter().all(|e| e.starts_with("compile error in ")) };
-    let deferred = relax_types::lint_dead::finish(&u.prog, &u.tcx, &own, root, analyses_ok, &erroneous_imports, &replayed_crates); st.mark("lint_dead::finish");
+    // beside the dead code pass's first part (what is reachable, which reads no error): the
+    // feature gates (E0658 and friends: items and signatures, then the loaded bodies), whose
+    // errors decide with the others whether its late lints run; and beside the whole pass the
+    // body verdicts, encoded ahead of their store
+    let (prog, tcx) = (unsafe { &(*up).prog }, unsafe { &(*up).tcx });
+    let mut analyses_ok = false;
+    let (deferred, encoded) = std::thread::scope(|sc| {
+        let gates = std::thread::Builder::new().name("run-check-gates".into()).stack_size(256 << 20).spawn_scoped(sc, || {
+            let _z = crate::zone_alloc::compiler_thread();
+            relax_types::feature_gate::check_crates(prog, tcx, &fresh_crates)
+        }).expect("check gates");
+        let encoding = match (bodies.as_ref(), reuse.as_deref()) {
+            (Some(b), Some(r)) => Some(std::thread::Builder::new().name("run-check-encode".into()).stack_size(256 << 20).spawn_scoped(sc, move || {
+                let _z = crate::zone_alloc::compiler_thread();
+                b.encode_ahead(r, prog, tcx)
+            }).expect("check encoding")),
+            _ => None,
+        };
+        let deferred = relax_types::lint_dead::finish(prog, tcx, &own, root, || {
+            for v in gates.join().unwrap_or_else(|p| std::panic::resume_unwind(p)) {
+                errors.extend(staged(Stage::new(Phase::Early, 1), v));
+            }
+            analyses_ok = !errors.iter().any(|(s, _)| s.required()) && borrow_diagnostics.is_empty() && !relax_types::lint::has_hard_error()
+                && unsafe { (&*up).errors.iter().all(|e| e.starts_with("compile error in ")) };
+            analyses_ok
+        }, &erroneous_imports, &replayed_crates);
+        (deferred, encoding.and_then(|e| e.join().unwrap_or_else(|p| std::panic::resume_unwind(p))))
+    });
+    st.mark("lint_dead::finish");
     // a crate with replayed bodies held its import reports back: one the recorded uses decide
     // would say something (lint_imports::Judge), and a stored verdict that lacks a use would make
     // it false. Its replayed bodies are checked now, in a second round, their facts published, and
@@ -2851,7 +2897,7 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
             if let Some(why) = bodies_blocked.as_deref().filter(|_| options.verbose) {
                 eprintln!("relax check: body verdicts not stored: {why}");
             }
-            let stats = b.store(r, unsafe { &(*up).prog }, unsafe { &(*up).tcx }, bodies_blocked.is_some());
+            let stats = b.store(r, unsafe { &(*up).prog }, unsafe { &(*up).tcx }, bodies_blocked.is_some(), encoded);
             if std::env::var_os("RELAX_CHECK_TIMES").is_some() {
                 eprintln!("relax check: body verdicts: {} owners, {} replayed, {} stored anew; keys and decoding {:.1} ms, encoding {:.1} ms",
                     stats.owners, stats.replayed, stats.stored, stats.open.as_secs_f64() * 1e3, stats.store.as_secs_f64() * 1e3);
@@ -3162,6 +3208,23 @@ pub(crate) fn is_follow_on(e: &str) -> bool {
         || first.contains("has unresolved types in its signature -- fix its signature errors first")
 }
 
+/// Whether `eval_items` would have the check-mode interpreter judge `d`'s initializer: a static
+/// or non-generic const item with a body, of a validated crate.
+fn interpreted_ahead(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId) -> bool {
+    prog.session.options.const_fuel && prog.crates[prog.def(d).krate as usize].validate && match prog.def(d).kind {
+        DefKind::Static => true,
+        DefKind::Const => tcx.generic_indices_of(prog, d).types_consts.is_empty(),
+        _ => false,
+    } && relax_types::const_eval::const_body(prog, d).is_some()
+}
+
+/// The check-mode interpreter's verdict (relax_types const_eval interp: rustc's CTFE checks of an
+/// initializer) of `d`, which reads only the program and the type context. None: `d` has type
+/// errors, or its interpretation unwound.
+fn interpret_ahead(prog: &crate::program::Program, tcx: &crate::tcx::Tcx, d: crate::program::DefId) -> Option<relax_types::const_eval::interp::Checked> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tcx.typeck(prog, d).errors.is_empty().then(|| relax_types::const_eval::interp::check_item(prog, tcx, d)))).ok().flatten()
+}
+
 /// Evaluates the statics and non-generic const items of the crates `own` marks that `which` takes
 /// (rustc evaluates every one in `cargo check`, used or not); returns how many `which` left out. A
 /// body with type errors is skipped: those errors are reported.
@@ -3179,25 +3242,23 @@ fn eval_items(up: *mut Unit, own: &[bool], tainted: &std::collections::HashSet<c
         .filter(|&(d, _)| { let taken = which(d); left_out += usize::from(!taken); taken })
         .filter(|(d, _)| relax_types::const_eval::const_body(&u.prog, *d).is_some())
         .collect();
-    // the check-mode interpreter (relax_types const_eval interp: rustc's CTFE checks of each
-    // initializer) reads only the program and the type context: its verdicts on the items not yet
-    // evaluated are computed on the pool here, and the evaluations below take them
-    // (check_initializer) instead of interpreting on the owner thread
+    // the check-mode interpreter's verdicts (`interpret_ahead`) on the items not yet evaluated
+    // and not interpreted beside the bodies are computed on the pool here, and the evaluations
+    // below take them (check_initializer) instead of interpreting on the owner thread
     let t_ahead = std::time::Instant::now();
-    let mut n_ahead = 0;
-    if u.prog.session.options.const_fuel {
+    let n_ahead = {
         let ahead: Vec<crate::program::DefId> = items.iter().map(|&(d, _)| d)
-            .filter(|&d| u.prog.crates[u.prog.def(d).krate as usize].validate && !tainted.contains(&d))
+            .filter(|&d| interpreted_ahead(&u.prog, &u.tcx, d) && !tainted.contains(&d) && !u.interp_ahead.contains_key(&d))
             .filter(|&d| if u.prog.def(d).kind == DefKind::Static { !u.statics.contains_key(&d) } else { u.consts.get(&(d, Vec::new())).is_none() })
-            .filter(|&d| u.tcx.typeck(&u.prog, d).errors.is_empty())
             .collect();
-        n_ahead = ahead.len();
+        let n = ahead.len();
         let (prog, tcx) = (&u.prog, &u.tcx);
-        let outs = par_map(&ahead, jobs(), |&d| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| relax_types::const_eval::interp::check_item(prog, tcx, d))).ok());
+        let outs = par_map(&ahead, jobs(), |&d| interpret_ahead(prog, tcx, d));
         for (d, o) in ahead.into_iter().zip(outs) {
             if let Some(o) = o { u.interp_ahead.insert(d, o); }
         }
-    }
+        n
+    };
     let t_ahead = t_ahead.elapsed();
     let _job = jit::compile_job();
     // RELAX_CHECK_TIMES: where the time goes (typeck lookups, owner-call queueing, statics, consts)

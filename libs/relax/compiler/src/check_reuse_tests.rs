@@ -1475,6 +1475,52 @@ pub fn body() -> u32 { 1 }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Constants and statics are interpreted beside the body checks, each once its own check is
+/// clean: what a check prints (an evaluation's errors, a type error's, an import only an
+/// initializer uses) is the same on one thread and on many, and a body edit's stored verdicts
+/// hold in Verify mode.
+#[test]
+fn constants_interpreted_beside_the_bodies_report_alike_on_any_thread_count() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let mut lib = String::from("pub mod kit { pub const fn half(x: u32) -> u32 { x / 2 } pub const ONE: u32 = 1; }\npub mod uses { use crate::kit::{half, ONE}; pub const TWO: u32 = half(4) * ONE; }\n");
+    for i in 0..24 {
+        lib.push_str(&format!("pub const SUM{i}: u32 = {{ let mut n = 0; let mut k = 0; while k < {i} {{ n += crate::kit::half(k); k += 1; }} n }};\npub static ROW{i}: [u32; 64] = [SUM{i}; 64];\npub fn row{i}() -> u32 {{ ROW{i}[0] + uses::TWO }}\n"));
+    }
+    let broken = format!("{lib}pub const ZERO: u32 = 1 / (kit::ONE - 1);\npub static OVER: u8 = 255u8 + kit::ONE as u8;\npub const READS: u32 = ZERO + 1;\npub const ILL: u32 = true;\npub const PAST: u32 = [1u32; 2][kit::ONE as usize + 1];\n");
+    let bin = "fn main() { pkg::row0(); pkg::row23(); }\n";
+    let dir = package("interpreted-beside", &[("lib.rs", &broken), ("bin.rs", bin)]);
+    let one = check_in_child(&dir, false, &[("RELAX_JOBS", "1")]);
+    for _ in 0..3 {
+        let many = check_in_child(&dir, false, &[("RELAX_JOBS", "8")]);
+        assert_eq!((&one.diags, one.code), (&many.diags, many.code), "one job, then eight");
+    }
+    assert!(one.code != 0 && one.diags.iter().filter(|d| d.contains("E0080")).count() >= 3 && one.diags.iter().any(|d| d.contains("E0308")), "{one:?}");
+    // clean: the stored verdicts of a check on eight threads hold what one thread's records
+    std::fs::write(dir.join("lib.rs"), &lib).unwrap();
+    let first = check_in_child(&dir, true, &[("RELAX_JOBS", "8")]);
+    assert_eq!(first.code, 0, "{first:?}");
+    std::fs::write(dir.join("lib.rs"), lib.replace("ROW0[0] + uses::TWO", "ROW0[1] + uses::TWO")).unwrap();
+    let verify = check_in_child(&dir, true, &[("RELAX_JOBS", "1"), ("RELAX_CACHE", "verify")]);
+    assert!(verify.code == 0 && verify.verified > 0 && !verify.diags.iter().any(|d| d.contains("internal: ")), "{verify:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The feature gates run beside the dead code pass's reachability: an error of theirs still keeps
+/// every late lint from being reported, and without one the dead code is.
+#[test]
+fn a_feature_gate_error_keeps_the_late_lints_back() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let lib = "fn dead() {}\npub fn live() -> u32 { 1 }\n";
+    let dir = package("gates-beside", &[("lib.rs", lib), ("bin.rs", "fn main() { pkg::live(); }\n")]);
+    let clean = check_in_child(&dir, false, &[]);
+    assert!(clean.code == 0 && clean.diags.iter().any(|d| d.contains("never used")), "{clean:?}");
+    std::fs::write(dir.join("lib.rs"), format!("{lib}pub auto trait Gated {{}}\n")).unwrap();
+    let gated = check_in_child(&dir, false, &[]);
+    assert!(gated.code != 0 && gated.diags.iter().any(|d| d.contains("E0658")), "{gated:?}");
+    assert!(!gated.diags.iter().any(|d| d.contains("never used")), "{gated:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The import uses a name lookup records are its own, whichever lookups came before it: a body's
 /// stored verdict holds what its lookups record, and which body asks first depends on the
 /// threads. Constants: a value is evaluated once, by whichever body asks first -- `first` in the

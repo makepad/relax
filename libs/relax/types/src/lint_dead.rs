@@ -1408,8 +1408,9 @@ pub struct CrateItems<'p> {
 /// candidate (lint_imports::Judge): those crates come back, for `finish_imports`.
 /// The ADT late lints reuse this call's layout and Copy memos across crates, matching rustc's
 /// `layout_of` and `is_copy_raw` queries instead of rebuilding their answers per item.
-pub fn finish(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: bool, erroneous: &[usize], replayed: &[bool]) -> Vec<Deferred> {
-    if !lint::enabled() { return Vec::new(); }
+/// `late`: whether the late lints run, asked (once) when what is reachable is computed.
+pub fn finish(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: impl FnOnce() -> bool, erroneous: &[usize], replayed: &[bool]) -> Vec<Deferred> {
+    if !lint::enabled() { late(); return Vec::new(); }
     let mut pt = PartTimes::new("lint_dead::finish");
     let refs = BODY_REFS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut traits = crate::lint_imports::take_method_traits();
@@ -1426,11 +1427,15 @@ pub fn finish(prog: &Program, tcx: &Tcx, own: &[bool], root: u32, late: bool, er
     // later items/lints; fresh per-item tables could report the same cycle again.
     let lay = crate::layout::Layouts::new();
     let copy_memo = crate::conc::MemoMap::default();
-    let parts = crate::lint::par_each(&order, |&i| {
+    let reaches = crate::lint::par_each(&order, |&i| Reach::compute(prog, tcx, &crates[i]));
+    pt.mark("Reach::compute");
+    let late = late();
+    let ordered: Vec<(usize, &Reach)> = order.iter().copied().zip(&reaches).collect();
+    let parts = crate::lint::par_each(&ordered, |&(i, reach)| {
         let mut pt = PartTimes::new("lint_dead::finish");
         let c = &crates[i];
         let judge = if replayed.get(c.krate as usize).copied().unwrap_or(false) { Judge::Defer } else { Judge::Report };
-        let candidates = finish_crate(&CrateCx { prog, tcx, c, root, refs: &refs, children: &children, lay: &lay, copy_memo: &copy_memo }, &traits[i], late, judge, &mut pt);
+        let candidates = finish_crate(&CrateCx { prog, tcx, c, root, refs: &refs, children: &children, lay: &lay, copy_memo: &copy_memo }, reach, &traits[i], late, judge, &mut pt);
         (pt, (judge == Judge::Defer && !candidates.is_empty()).then_some((i, candidates)))
     });
     let mut deferred = Vec::new();
@@ -1525,18 +1530,16 @@ struct CrateCx<'a> {
 
 /// One checked crate's dead code and reachability lints (`late`), and its unused imports as
 /// `judge` says: the candidates judged.
-fn finish_crate(cx: &CrateCx<'_>, traits: &HashSet<DefId>, late: bool, judge: Judge, pt: &mut PartTimes) -> Vec<String> {
+fn finish_crate(cx: &CrateCx<'_>, reach: &Reach, traits: &HashSet<DefId>, late: bool, judge: Judge, pt: &mut PartTimes) -> Vec<String> {
     let CrateCx { prog, tcx, c, .. } = *cx;
-    let reach = Reach::compute(prog, tcx, c);
-    pt.mark("Reach::compute");
     // what the import lint reads of the text alone (the scopes and the names written in them) on
     // the pool beside the late lints; its judgement, which reads the recorded import uses, after
     let written = crate::pool::scope(|sc| {
         let written = sc.spawn(|| crate::lint_imports::written(prog, c));
-        if late { late_lints(cx, &reach, pt); }
+        if late { late_lints(cx, reach, pt); }
         written.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
     });
-    let candidates = written.map_or_else(Vec::new, |w| crate::lint_imports::check(prog, tcx, c, &reach, traits, judge, w));
+    let candidates = written.map_or_else(Vec::new, |w| crate::lint_imports::check(prog, tcx, c, reach, traits, judge, w));
     pt.mark("lint_imports::check");
     candidates
 }
