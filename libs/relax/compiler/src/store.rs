@@ -756,6 +756,7 @@ pub(crate) unsafe fn reset_statics() {
     relax_session::reset_static(&SUSPECTS, relax_session::sync::Mutex::new(Vec::new()));
     relax_session::reset_static(&EPOCHS, relax_session::sync::Mutex::new(None));
     relax_session::reset_static(&CHECKS, Checks::new());
+    relax_session::reset_static(&ACTIVE_RUNS, relax_session::sync::Mutex::new(None));
 }
 
 fn encode_index(ix: &[Ix]) -> Vec<u8> {
@@ -794,17 +795,19 @@ static LIVE: relax_session::sync::Mutex<Option<std::collections::HashSet<PathBuf
 /// store a cross-build lookup reads (a crate's front images, cache.rs candidate_of) ages as that
 /// build's use leaves it, so the stores of a build no run uses any more go (cache.rs prune,
 /// OTHER_UNUSED_FOR) however often later builds read them.
-fn mark_live(base: &Path, file: &Path, stamp: bool) {
+fn mark_live(base: &Path, opened: Option<&Path>, stamp: Option<&Path>) {
     let _k = crate::zone_alloc::kept();
-    OPEN_FILES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(file.to_path_buf());
+    if let Some(file) = opened {
+        OPEN_FILES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(file.to_path_buf());
+    }
     let new = LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(base.to_path_buf());
     if new {
         if let (Some(dir), Some(name)) = (base.parent(), base.file_name()) {
             note_in_pass(dir, Some(&name.to_string_lossy()));
         }
-    }
-    if new && stamp {
-        let _ = std::fs::File::options().write(true).open(file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        if let Some(file) = stamp {
+            let _ = std::fs::File::options().write(true).open(file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
     }
 }
 
@@ -814,8 +817,14 @@ fn mark_live(base: &Path, file: &Path, stamp: bool) {
 pub fn stamp_used(path: &Path) {
     let base = base_path(path);
     let file = current(&base);
-    if file.exists() { mark_live(&base, &file, build_of(&file) == Some(this_build())); }
+    if file.exists() {
+        let stamp = (build_of(&file) == Some(this_build())).then_some(file.as_path());
+        mark_live(&base, None, stamp);
+    }
 }
+
+/// Active `RunStore` writers currently alive in this process (protected from self-reclamation).
+static ACTIVE_RUNS: relax_session::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = relax_session::sync::Mutex::new(None);
 
 /// The generation files this process opened (a stale generation it still reads is not deleted).
 static OPEN_FILES: relax_session::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = relax_session::sync::Mutex::new(None);
@@ -996,7 +1005,8 @@ impl Store {
     /// retirement keep it, other runs see it stamped -- a store of this build; another build's
     /// keeps its own build's stamp.
     pub fn mark_used(&self) {
-        mark_live(&self.path, &self.file, self.build == this_build());
+        let stamp = (self.build == this_build()).then_some(self.file.as_path());
+        mark_live(&self.path, Some(&self.file), stamp);
     }
 
     /// When the current generation's file was last written or stamped used (mark_live)
@@ -1312,7 +1322,7 @@ pub fn append<T: Entry>(path: &Path, entries: Vec<T>, drop_all: bool) -> std::io
     let base = base_path(path);
     let r = append_inner(&base, entries, drop_all, None).map(|_| ());
     match &r {
-        Ok(()) => mark_live(&base, &base, false),
+        Ok(()) => mark_live(&base, None, None),
         Err(e) => write_failed(&base, e),
     }
     r
@@ -1341,7 +1351,7 @@ pub fn append_ledgered<T: Entry>(path: &Path, entries: Vec<T>, ledger_key: u128,
     let base = base_path(path);
     let r = append_inner(&base, entries, false, Some((ledger_key, merge)));
     match &r {
-        Ok(None) => mark_live(&base, &base, false),
+        Ok(None) => mark_live(&base, None, None),
         Ok(Some(_)) => {}
         Err(e) => write_failed(&base, e),
     }
@@ -1683,6 +1693,9 @@ impl RunStore {
 
     fn create_at(dir: &Path, name: String, path: PathBuf, cap: u32, images: std::sync::Arc<RunImages>) -> std::io::Result<RunStore> {
         hold_build(dir);
+        // Register this run store in our pass list before the file exists on disk so a concurrent
+        // sibling process of the same build never mistakes it for an abandoned orphan.
+        note_in_pass(dir, Some(&name));
         let mut o = std::fs::OpenOptions::new();
         o.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -1699,7 +1712,10 @@ impl RunStore {
             if still_at(&file, &path) { let _ = std::fs::remove_file(&path); }
             return Err(e);
         }
-        mark_live(&path, &path, false);
+        mark_live(&path, Some(&path), None);
+        crate::zone_alloc::kept_with(|| {
+            ACTIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(path.clone());
+        });
         Ok(RunStore { name: name.into(), path, file, cap, epoch, images,
             state: relax_session::sync::Mutex::new(RunState { end: start, written: start, ..Default::default() }),
             commit: relax_session::sync::Mutex::new(()) })
@@ -1847,6 +1863,9 @@ impl RunStore {
 
 impl Drop for RunStore {
     fn drop(&mut self) {
+        if let Some(active) = ACTIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            active.remove(&self.path);
+        }
         // Exclusive by ownership. Unlinking the name leaves existing views
         // valid. A store with a published reference must keep its name.
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -1871,6 +1890,9 @@ pub(crate) fn delete_retired_run(path: &Path) -> bool {
 }
 
 fn reclaim_retired_run(path: &Path, delete: bool) -> Option<u64> {
+    if ACTIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(path)) {
+        return None;
+    }
     let name = path.file_name()?.to_str()?;
     if !name.starts_with("front_run-") || !name.ends_with(".rcs") || !name_ours(name)
         || !std::fs::symlink_metadata(path).ok()?.is_file() { return None; }
@@ -1880,43 +1902,40 @@ fn reclaim_retired_run(path: &Path, delete: bool) -> Option<u64> {
     read_at(&f, &mut hb, 0).ok()?;
     let build = u64_at(&hb, BUILD_AT);
     if build == 0 { return None; }
-    std::fs::create_dir_all(dir.join("live")).ok()?;
-    let lock_path = live_lock(dir, build);
-    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
-    lock.try_lock().ok()?;
-    if !still_at(&lock, &lock_path) { return None; }
-    f.try_lock().ok()?;
-    if !still_at(&f, path) { return None; }
-    read_at(&f, &mut hb, 0).ok()?;
-    let h = Header::parse(&hb)?;
-    if u64_at(&hb, BUILD_AT) != build { return None; }
-    let len = f.metadata().ok()?.len();
-    let active = h.slots[h.active as usize];
-    if delete || active.n == 0 && h.slots.iter().all(|s| s.n == 0 && s.end == h.data_start() && s.sum == sum64(&[])) {
-        std::fs::remove_file(path).ok()?;
-        return Some(len);
-    }
-    if active.n == 0 || active.end >= len || h.slots.iter().any(|s| s.end > active.end || s.n > h.cap as u64) {
-        return None;
-    }
-    slot_index(&mut f, &h, h.active, len)?;
-    // Copy both index slots and the committed payloads. Leave unused index
-    // capacity sparse, as the original writer does.
-    crate::pack::write_atomic_with(dir, name, |out| {
-        out.write_all(&hb)?;
-        for (at, count) in [(h.slot_off(0), h.slots[0].n * INDEX_ENTRY as u64),
-            (h.slot_off(1), h.slots[1].n * INDEX_ENTRY as u64),
-            (h.data_start(), active.end - h.data_start())] {
-            f.seek(SeekFrom::Start(at))?;
-            out.seek(SeekFrom::Start(at))?;
-            if std::io::copy(&mut (&mut f).take(count), out)? != count {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
+    with_build_exclusive(dir, build, || {
+        f.try_lock().ok()?;
+        if !still_at(&f, path) { return None; }
+        read_at(&f, &mut hb, 0).ok()?;
+        let h = Header::parse(&hb)?;
+        if u64_at(&hb, BUILD_AT) != build { return None; }
+        let len = f.metadata().ok()?.len();
+        let active = h.slots[h.active as usize];
+        if delete || active.n == 0 && h.slots.iter().all(|s| s.n == 0 && s.end == h.data_start() && s.sum == sum64(&[])) {
+            std::fs::remove_file(path).ok()?;
+            return Some(len);
         }
-        out.set_len(active.end)?;
-        out.sync_all()
-    }).ok()?;
-    Some(len - active.end)
+        if active.n == 0 || active.end >= len || h.slots.iter().any(|s| s.end > active.end || s.n > h.cap as u64) {
+            return None;
+        }
+        slot_index(&mut f, &h, h.active, len)?;
+        // Copy both index slots and the committed payloads. Leave unused index
+        // capacity sparse, as the original writer does.
+        crate::pack::write_atomic_with(dir, name, |out| {
+            out.write_all(&hb)?;
+            for (at, count) in [(h.slot_off(0), h.slots[0].n * INDEX_ENTRY as u64),
+                (h.slot_off(1), h.slots[1].n * INDEX_ENTRY as u64),
+                (h.data_start(), active.end - h.data_start())] {
+                f.seek(SeekFrom::Start(at))?;
+                out.seek(SeekFrom::Start(at))?;
+                if std::io::copy(&mut (&mut f).take(count), out)? != count {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            out.set_len(active.end)?;
+            out.sync_all()
+        }).ok()?;
+        Some(len - active.end)
+    })?
 }
 
 /// Buffers small writes; large slices go to the file directly (positioned, no seek).
@@ -2134,6 +2153,68 @@ pub fn build_runs(dir: &Path, build: u64) -> bool {
     let held = f.try_lock().is_err();
     let _ = f.unlock();
     held
+}
+
+/// Whether *another* process of this build is running in `dir` (excluding this process's own
+/// shared lock held in `HELD`). Used so this process can reclaim unreferenced retired `front_run`
+/// stores of its own build instead of deadlocking against its own `hold_build` lock.
+pub fn other_process_of_this_build_runs(dir: &Path) -> bool {
+    let guard = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(held) = guard.as_ref().and_then(|m| m.get(dir)) {
+        #[cfg(unix)]
+        {
+            if held.try_lock().is_ok() {
+                let _ = held.lock_shared();
+                return false;
+            }
+            return true;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = held;
+            return true;
+        }
+    }
+    drop(guard);
+    build_runs(dir, this_build())
+}
+
+/// Runs `f` while holding `dir`'s live lock for `build` exclusively, upgrading this process's own
+/// shared lock in place on Unix when `build == this_build()` so a sole running process can safely
+/// reclaim retired `front_run` stores of its own build.
+fn with_build_exclusive<R>(dir: &Path, build: u64, f: impl FnOnce() -> R) -> Option<R> {
+    let lock_path = live_lock(dir, build);
+    if build == this_build() {
+        let guard = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = guard.as_ref().and_then(|m| m.get(dir)) {
+            #[cfg(unix)]
+            {
+                held.try_lock().ok()?;
+                if !still_at(held, &lock_path) {
+                    let _ = held.lock_shared();
+                    return None;
+                }
+                let r = f();
+                let _ = held.lock_shared();
+                return Some(r);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = held;
+                return None;
+            }
+        }
+    }
+    std::fs::create_dir_all(dir.join("live")).ok()?;
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
+    lock.try_lock().ok()?;
+    if !still_at(&lock, &lock_path) {
+        let _ = lock.unlock();
+        return None;
+    }
+    let r = f();
+    let _ = lock.unlock();
+    Some(r)
 }
 
 /// When no process of `build` is running (its live lock in `dir` is free), runs `retire` under

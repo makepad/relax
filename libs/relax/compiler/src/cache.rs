@@ -65,6 +65,8 @@ pub(super) const KIND_LEDGER: u32 = 27;
 const STORE_FORMAT: u32 = 5;
 /// borrowck lane: a clean borrow-check verdict (empty payload)
 const KIND_BORROWCK: u32 = 28;
+/// per-crate `#[link]` libraries and `#[global_allocator]` static locations (in each crate's front store)
+const KIND_LINK_META: u32 = 29;
 /// the checker's own version: bump when its rules change (old verdicts are then ignored)
 pub const BORROWCK_VERSION: u32 = 2;
 /// the coherence check's own version: bump when its rules change
@@ -1163,6 +1165,9 @@ pub struct Cache {
     mapped_definitions: Option<collected::MappedDefinitions>,
     /// Frozen before the first run-time crate mutates the boot's front end.
     collected_boot: Option<collected::CollectedBoot<'static>>,
+    /// Boot-time `Tcx` snapshot for cold `makepad run`, preventing post-boot interned types from
+    /// bloating `collected_graph`.
+    collected_boot_types: Option<collected::CollectedBootTypes>,
     collected_committed: bool,
     file_ids: HashMap<u128, u32>,
     file_ids_n: usize,
@@ -1491,7 +1496,13 @@ impl<'a> OpenFrom<'a> {
     /// `u`'s settings with program `prog` and types `tcx` (the same program: a settle rebuild's
     /// new state)
     pub fn with(u: &Unit, prog: &'a crate::program::Program, tcx: &'a crate::tcx::Tcx) -> Self {
-        OpenFrom { prog, tcx, opt: u.opt.clone(), tier1: u.tier1.is_some(), global_allocator: crate::jit::global_allocator_static_of(prog, u.aux),
+        Self::with_collected(u, prog, tcx, None)
+    }
+    /// `with`, consulting cached `KIND_LINK_META` (via `collected` front stores and the in-process
+    /// memo) to resolve `global_allocator` without faulting in AST/token/attr pages across all files.
+    pub fn with_collected(u: &Unit, prog: &'a crate::program::Program, tcx: &'a crate::tcx::Tcx, collected: Option<&CollectedCache>) -> Self {
+        let global_allocator = if u.aux { None } else { cached_global_allocator(prog, crate::layout::root_crate(), collected) };
+        OpenFrom { prog, tcx, opt: u.opt.clone(), tier1: u.tier1.is_some(), global_allocator,
             provided: u.provided.iter().map(|(k, pc)| (*k, pc.binding)).collect(), anchors: None, shared: process_shared_code() }
     }
 }
@@ -1515,7 +1526,7 @@ impl Cache {
 
     /// The one opener: cache root `root`, optionally with the restored collected graph.
     pub fn open_in_collected(u: &Unit, mode: Mode, root: PathBuf, collected: Option<&CollectedCache>) -> Result<Cache, String> {
-        Self::open_from(&OpenFrom::of(u), mode, root, collected)
+        Self::open_from(&OpenFrom::with_collected(u, &u.prog, &u.tcx, collected), mode, root, collected)
     }
 
     /// The one opener, from what it reads of a unit (`from`): also off the owner thread, for a
@@ -1683,6 +1694,7 @@ impl Cache {
             def_keys: HashMap::new(),
             mapped_definitions: None,
             collected_boot: None,
+            collected_boot_types: None,
             collected_committed: false,
             file_ids: HashMap::new(),
             file_ids_n: 0,
@@ -1918,7 +1930,7 @@ impl Cache {
             replay_store_ledger(&st, &present, &late);
             let si = c.stores.len() as u32;
             if mapped_index.is_none() { for (e, ix) in st.index.iter().enumerate() {
-                if matches!(ix.logical_kind(), KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) {
+                if matches!(ix.logical_kind(), KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE | KIND_LINK_META) {
                     c.index.insert(ix.key, (si, e as u32));
                 }
             }
@@ -1974,7 +1986,7 @@ impl Cache {
             } else {
                 for (si, st) in c.stores.iter().enumerate() {
                     for (ei, e) in st.index.iter().enumerate() {
-                        if matches!(e.logical_kind(), KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) { c.index.insert(e.key, (si as u32, ei as u32)); }
+                        if matches!(e.logical_kind(), KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE | KIND_LINK_META) { c.index.insert(e.key, (si as u32, ei as u32)); }
                     }
                 }
             }
@@ -1991,7 +2003,7 @@ impl Cache {
             replay_store_ledger(&st, &present, &late);
             let si = c.stores.len() as u32;
             for (e, ix) in st.index.iter().enumerate() {
-                if !matches!(ix.logical_kind(), KIND_LEDGER | KIND_MANIFEST | KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) {
+                if !matches!(ix.logical_kind(), KIND_LEDGER | KIND_MANIFEST | KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE | KIND_LINK_META) {
                     c.index.insert(ix.key, (si, e as u32));
                 }
             }
@@ -2016,7 +2028,7 @@ impl Cache {
             replay_store_ledger_named(&st, &name_of, &late);
             let si = c.stores.len() as u32;
             for (e, ix) in st.index.iter().enumerate() {
-                if matches!(ix.logical_kind(), KIND_LEDGER | KIND_MANIFEST | KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) { continue; }
+                if matches!(ix.logical_kind(), KIND_LEDGER | KIND_MANIFEST | KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE | KIND_LINK_META) { continue; }
                 let key = ix.key;
                 if c.index.contains_key(&key) {
                     let shared_tier = stored_tier(&st, e, key);
@@ -6041,7 +6053,7 @@ fn by_store(pending: Vec<(u32, NewEntry)>) -> HashMap<(u32, bool), Vec<NewEntry>
     // Records arrive oldest first; store::append keeps the first entry for a duplicate key.
     // A later O3/retier must win over O1/O2 recorded in the same spill or exit flush.
     for (c, e) in pending.into_iter().rev() {
-        let front = e.kind == KIND_FRONT || e.kind == KIND_FRONT_REF || e.kind == KIND_FRONT_CRATE;
+        let front = matches!(e.kind, KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE | KIND_LINK_META);
         by.entry((c, front)).or_default().push(e);
     }
     by
@@ -6856,6 +6868,12 @@ const UNUSED_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 
 /// gone (a build box held 49 builds' stores, 205 GB, all from the last three days, 11-18). A
 /// build still in use stamps its own stores (store::mark_live); other builds' reads do not.
 const OTHER_UNUSED_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// Maximum number of inactive *other* Relax builds retained for up to `OTHER_UNUSED_FOR` (e.g., an
+/// A/B benchmark pair or a recently stopped app from an earlier binary). Older inactive builds
+/// beyond this count whose newest store is older than `UNNAMED_KEPT` are retired promptly so a day
+/// of rapid compiler rebuilds does not pile up 30+ GB of dead build caches. Running builds are
+/// always protected by their live locks.
+const MAX_OTHER_BUILDS: usize = 2;
 /// A build script's output folder or a `--allow-c` build's that no root names stays this long
 /// after its last use (native.rs, unitgraph.rs prune_build: a run that started meanwhile may be
 /// about to name it), as does a store of an older store format (prune: a run of a build from
@@ -6934,6 +6952,18 @@ fn below_floor(dir: &std::path::Path) -> (u64, u64, u64) {
 /// start's prune). Without this the generation a run's write replaced would stay on disk until
 /// the next start (a whole copy of each rewritten store). `dir`: the cache folder.
 pub fn retire_replaced_generations(dir: &std::path::Path) {
+    retire_replaced_generations_except(dir, None);
+}
+
+/// Like `retire_replaced_generations`, but keeps generation files this running process itself still
+/// has mapped (`open_files`): safe to call mid-run after a spill so long-running sessions do not
+/// accumulate 1+ GB of superseded `.rcs.<g>` generations.
+pub fn retire_replaced_unused(dir: &std::path::Path) {
+    let open = crate::store::open_files();
+    retire_replaced_generations_except(dir, Some(&open));
+}
+
+fn retire_replaced_generations_except(dir: &std::path::Path, keep_open: Option<&HashSet<PathBuf>>) {
     let names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten()
         .filter_map(|e| e.file_name().into_string().ok()).filter(|n| crate::store::name_ours(n)).collect();
     let mut newest: HashMap<String, u32> = HashMap::new();
@@ -6945,7 +6975,9 @@ pub fn retire_replaced_generations(dir: &std::path::Path) {
     for n in &names {
         let (base, g) = crate::store::split_gen(n);
         if g < newest[base] {
-            crate::store::delete_checked(&dir.join(n));
+            let p = dir.join(n);
+            if keep_open.is_some_and(|open| open.contains(&p)) { continue; }
+            crate::store::delete_checked(&p);
         }
     }
 }
@@ -6954,6 +6986,12 @@ pub fn retire_replaced_generations(dir: &std::path::Path) {
 pub fn retire_replaced_in_use() {
     let dirs: HashSet<PathBuf> = crate::store::live().iter().filter_map(|p| p.parent().map(|d| d.to_path_buf())).collect();
     for d in dirs { retire_replaced_generations(&d); }
+}
+
+/// Mid-run generation cleanup across all folders this process writes stores to.
+pub fn retire_replaced_unused_in_use() {
+    let dirs: HashSet<PathBuf> = crate::store::live().iter().filter_map(|p| p.parent().map(|d| d.to_path_buf())).collect();
+    for d in dirs { retire_replaced_unused(&d); }
 }
 
 /// prune_root with this run's stores `live` (generation 0 paths), the generation files it opened
@@ -7062,12 +7100,21 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
     let protected = |p: &PathBuf, n: &str| live.contains(&crate::store::base_path(p)) || open.contains(p) || running.contains(p) || in_pass(n);
     let run_build_idle = |p: &PathBuf| match builds[p] {
         Some(0) | None => false,
-        Some(b) if b == me => !*current_runs.get_or_init(|| crate::store::build_runs(&dir, me)),
+        Some(b) if b == me => !*current_runs.get_or_init(|| crate::store::other_process_of_this_build_runs(&dir)),
         Some(_) => !running.contains(p),
     };
     let idle_run = |f: &(std::time::SystemTime, PathBuf, u64)| {
         let n = name(&f.1);
         family(&n) == RUN_STORE_FAMILY && run_build_idle(&f.1) && !protected(&f.1, &n)
+    };
+    // Even while a sibling process of this build stays running (e.g. a long-lived app), an
+    // unreferenced `front_run` of this build older than `UNNAMED_KEPT` and listed by no running
+    // pass cannot belong to a live writer (`RunStore::create_at` registers in `passes/` before
+    // creating the file) and can be reclaimed safely under the file lock (`delete_checked`).
+    let aged_mine_run = |f: &(std::time::SystemTime, PathBuf, u64)| {
+        let n = name(&f.1);
+        family(&n) == RUN_STORE_FAMILY && builds[&f.1] == Some(me) && !run_build_idle(&f.1)
+            && now.duration_since(f.0).unwrap_or_default() >= UNNAMED_KEPT && !protected(&f.1, &n)
     };
     // Keep references grouped by owner. An age or pressure eviction below can remove the
     // last owner of a run, or the only unreadable store, after the first sweep made room.
@@ -7080,7 +7127,7 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
         Some(referenced)
     }
     let mut owners = RunOwners::new();
-    if files.iter().any(idle_run) {
+    if files.iter().any(|f| idle_run(f) || aged_mine_run(f)) {
         for (_, p, _) in files.iter().filter(|f| family(&name(&f.1)) != RUN_STORE_FAMILY) {
             let names: Option<HashSet<String>> = crate::store::peek(p, KIND_FRONT_REF).map(|refs| refs.iter()
                 .filter_map(|entry| front_run::decode_ref(entry).map(|(n, _)| n.to_owned())).collect());
@@ -7090,11 +7137,14 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
         }
         let referenced = referenced_runs(&owners);
         files.retain_mut(|f| {
-            if !idle_run(f) { return true; }
+            let is_idle = idle_run(f);
+            let is_aged_mine = !is_idle && aged_mine_run(f);
+            if !is_idle && !is_aged_mine { return true; }
             let n = name(&f.1);
             if referenced.as_ref().is_some_and(|r| !r.contains(n.as_str())) {
-                if crate::store::delete_retired_run(&f.1) { return false; }
-            } else {
+                let removed = if is_idle { crate::store::delete_retired_run(&f.1) } else { crate::store::delete_checked(&f.1) };
+                if removed { return false; }
+            } else if is_idle {
                 // Even when a writer prevented the reference scan, nothing published can refer to
                 // bytes past a run's committed end. The helper also unlinks a wholly uncommitted run.
                 crate::store::trim_uncommitted_tail(&f.1);
@@ -7107,8 +7157,26 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
         });
     }
     let mut total: u64 = files.iter().map(|f| f.2).sum();
+    // Inactive other builds beyond the `MAX_OTHER_BUILDS` most recently used ones (and idle for at
+    // least `UNNAMED_KEPT`) are retired promptly instead of waiting 24 h.
+    let superseded_builds: HashSet<u64> = {
+        let mut by_build: HashMap<u64, std::time::SystemTime> = HashMap::new();
+        for (t, p, _) in &files {
+            if let Some(b) = builds[p].filter(|&b| b != 0 && b != me) {
+                if !running.contains(p) {
+                    by_build.entry(b).and_modify(|m| { if *t > *m { *m = *t; } }).or_insert(*t);
+                }
+            }
+        }
+        let mut ranked: Vec<(std::time::SystemTime, u64)> = by_build.into_iter().map(|(b, t)| (t, b)).collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.into_iter().skip(MAX_OTHER_BUILDS)
+            .filter(|(t, _)| now.duration_since(*t).unwrap_or_default() >= UNNAMED_KEPT)
+            .map(|(_, b)| b)
+            .collect()
+    };
     // whole stores: the ones no run used for UNUSED_FOR, another build's for OTHER_UNUSED_FOR
-    // (run stores go by reference, above), and
+    // (or superseded beyond MAX_OTHER_BUILDS; run stores go by reference, above), and
     // while the volume lacks room the least recently used -- never one in use
     let (lack, free, floor) = match need {
         Some(n) => (n, 0, 0),
@@ -7140,9 +7208,10 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
     for (t, p, len) in &files {
         let age = now.duration_since(*t).unwrap_or_default();
         let other = builds.get(p).copied().flatten().is_some_and(|b| b != me);
-        let old = age >= if other { OTHER_UNUSED_FOR } else { UNUSED_FOR };
+        let superseded = builds.get(p).copied().flatten().is_some_and(|b| superseded_builds.contains(&b));
+        let old = superseded || age >= if other { OTHER_UNUSED_FOR } else { UNUSED_FOR };
         // stamps ascend: once neither rule applies to any build's store, none applies to a later one
-        if age < OTHER_UNUSED_FOR && freed >= lack {
+        if age < OTHER_UNUSED_FOR && freed >= lack && superseded_builds.is_empty() {
             break;
         }
         let n = name(p);
@@ -7161,7 +7230,9 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
         let why = if aged {
             unused.0 += 1;
             unused.1 += len;
-            if other { format!("another build's, no run used it for {} h", age.as_secs() / 3600) } else { format!("no run used it for {} days", age.as_secs() / 86400) }
+            if superseded { format!("another superseded build's, last used {} h ago", age.as_secs() / 3600) }
+            else if other { format!("another build's, no run used it for {} h", age.as_secs() / 3600) }
+            else { format!("no run used it for {} days", age.as_secs() / 86400) }
         } else {
             pressed.0 += 1;
             pressed.1 += len;
@@ -7175,10 +7246,15 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
     if owner_evicted {
         if let Some(referenced) = referenced_runs(&owners) {
             for f in &files {
-                if !evicted.contains(&f.1) && idle_run(f) && !referenced.contains(name(&f.1).as_str()) && crate::store::delete_retired_run(&f.1) {
-                    total -= f.2;
-                    freed += f.2;
-                    evicted.insert(&f.1);
+                if !evicted.contains(&f.1) && !referenced.contains(name(&f.1).as_str()) {
+                    let removed = if idle_run(f) { crate::store::delete_retired_run(&f.1) }
+                        else if aged_mine_run(f) { crate::store::delete_checked(&f.1) }
+                        else { false };
+                    if removed {
+                        total -= f.2;
+                        freed += f.2;
+                        evicted.insert(&f.1);
+                    }
                 }
             }
         }
@@ -9258,6 +9334,233 @@ impl Cache {
         }
         true
     }
+
+    /// Records per-crate `#[link]` attributes and `#[global_allocator]` static locations into each
+    /// crate's front store (`KIND_LINK_META`).
+    pub fn record_link_meta(&mut self, prog: &crate::program::Program) {
+        self.record_link_meta_until(prog, &|| false);
+    }
+
+    /// `record_link_meta` in a mid-run write: `stop` is asked before each crate still to record.
+    pub fn record_link_meta_until(&mut self, prog: &crate::program::Program, stop: &dyn Fn() -> bool) -> bool {
+        if self.mode == Mode::ReadOnly || prog.has_edit_versions() || !file_crates_monotonic(prog) {
+            return true;
+        }
+        for ci in 0..self.crate_path.len() {
+            let Some(c) = prog.crates.get(ci) else { continue };
+            let key = link_meta_key(prog.syms.str(c.name), c.root_path());
+            if self.has_index(&key) || self.pending_keys.contains(&key) {
+                continue;
+            }
+            if stop() { return false; }
+            let meta = get_or_scan_crate_link_meta(prog, ci, None);
+            self.pending_keys.insert(key);
+            self.push_pending(ci as u32, NewEntry { key, kind: KIND_LINK_META, payload: encode_link_meta(&meta) });
+        }
+        true
+    }
+}
+
+/// Cached per-crate `#[link]` attributes and `#[global_allocator]` static locations stored under
+/// `KIND_LINK_META` in each crate's front store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CrateLinkMeta {
+    pub(crate) file_count: u32,
+    pub(crate) link_libs: Vec<(String, bool)>,
+    pub(crate) allocators: Vec<(u32, u32)>,
+}
+
+const LINK_META_VERSION: u8 = 1;
+
+/// In-process memo of per-crate `CrateLinkMeta`, keyed by `(front_graph.identity, crate_index)`.
+/// Avoids repeating the scan across boot `link_libraries`, `Cache::open_collected`'s
+/// `global_allocator`, domain startup `link_libraries`, and `record_link_meta`.
+static LINK_META_MEMO: relax_session::sync::Mutex<Option<HashMap<(u128, u32), CrateLinkMeta>>> = relax_session::sync::Mutex::new(None);
+
+fn link_meta_key(name: &str, root: &str) -> u128 {
+    let mut h = Sip128::new();
+    h.str("front-link-meta-v1");
+    h.u128(crate::dirs::anchors_key());
+    h.u32(crate::crate_image::VERSION);
+    h.u128(crate::codegen_id::front_id());
+    h.str(name);
+    h.str(&crate::dirs::anchored(root));
+    h.finish128()
+}
+
+fn encode_link_meta(meta: &CrateLinkMeta) -> Vec<u8> {
+    use crate::crate_image::Codec;
+    let mut w = Vec::new();
+    LINK_META_VERSION.put(&mut w);
+    meta.file_count.put(&mut w);
+    (meta.link_libs.len() as u32).put(&mut w);
+    for (name, fw) in &meta.link_libs {
+        name.put(&mut w);
+        (*fw as u8).put(&mut w);
+    }
+    (meta.allocators.len() as u32).put(&mut w);
+    for &(local_ord, item_id) in &meta.allocators {
+        local_ord.put(&mut w);
+        item_id.put(&mut w);
+    }
+    w
+}
+
+fn decode_link_meta(bytes: &[u8]) -> Option<CrateLinkMeta> {
+    use crate::crate_image::{Codec, Decode};
+    let mut r = Decode::new(bytes);
+    if u8::get(&mut r)? != LINK_META_VERSION { return None; }
+    let file_count = u32::get(&mut r)?;
+    let n_libs = u32::get(&mut r)? as usize;
+    let mut link_libs = Vec::with_capacity(n_libs.min(1024));
+    for _ in 0..n_libs {
+        let name = String::get(&mut r)?;
+        let fw = match u8::get(&mut r)? { 0 => false, 1 => true, _ => return None };
+        link_libs.push((name, fw));
+    }
+    let n_allocs = u32::get(&mut r)? as usize;
+    let mut allocators = Vec::with_capacity(n_allocs.min(64));
+    for _ in 0..n_allocs {
+        let local_ord = u32::get(&mut r)?;
+        let item_id = u32::get(&mut r)?;
+        allocators.push((local_ord, item_id));
+    }
+    r.bytes.is_empty().then_some(CrateLinkMeta { file_count, link_libs, allocators })
+}
+
+fn file_crates_monotonic(prog: &crate::program::Program) -> bool {
+    prog.file_crate.len() == prog.files.len() && prog.file_crate.windows(2).all(|w| w[0] <= w[1])
+}
+
+fn crate_file_range(prog: &crate::program::Program, ci: usize) -> std::ops::Range<usize> {
+    let fc = &prog.file_crate;
+    let start = fc.partition_point(|&k| (k as usize) < ci);
+    let end = start + fc[start..].partition_point(|&k| (k as usize) == ci);
+    start..end
+}
+
+fn scan_crate_link_meta(prog: &crate::program::Program, ci: usize) -> CrateLinkMeta {
+    let range = crate_file_range(prog, ci);
+    let file_count = (range.end - range.start) as u32;
+    let mut link_libs = Vec::new();
+    let mut allocators = Vec::new();
+    let cfg = prog.crates.get(ci).map(|c| &c.cfg);
+    for (local_ord, fi) in range.enumerate() {
+        let Some(f) = prog.files.get(fi) else { continue };
+        if let Some(cfg) = cfg {
+            crate::run::scan_file_link_attrs(prog, fi, f, cfg, &mut link_libs);
+        }
+        for (item_idx, it) in f.ast.items.iter().enumerate() {
+            if !matches!(it.kind, crate::ast::ItemKind::Static(..)) { continue; }
+            let item_id = item_idx as u32;
+            let Some(&d) = prog.item_defs.get(&(fi as u32, item_id)) else { continue };
+            let def = prog.def(d);
+            if def.kind == DefKind::Static && def.krate == ci as u32
+                && crate::lang_items::has_attr(prog, fi as u32, f.ast.list(it.attrs), "global_allocator")
+            {
+                allocators.push((local_ord as u32, item_id));
+            }
+        }
+    }
+    CrateLinkMeta { file_count, link_libs, allocators }
+}
+
+fn get_or_scan_crate_link_meta(prog: &crate::program::Program, ci: usize, collected: Option<&CollectedCache>) -> CrateLinkMeta {
+    let range = crate_file_range(prog, ci);
+    let expected_files = (range.end - range.start) as u32;
+    let graph_id = prog.front_graph.as_ref().map(|g| g.identity);
+    if let Some(gid) = graph_id {
+        if let Some(hit) = LINK_META_MEMO.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .and_then(|m| m.get(&(gid, ci as u32)))
+            .filter(|meta| meta.file_count == expected_files)
+            .cloned()
+        {
+            return hit;
+        }
+    }
+    let from_disk = collected.and_then(|cc| cc.front_store(ci)).and_then(|st| {
+        let c = prog.crates.get(ci)?;
+        let key = link_meta_key(prog.syms.str(c.name), c.root_path());
+        match st.get(key) {
+            Some((KIND_LINK_META, bytes)) => decode_link_meta(&bytes).filter(|m| m.file_count == expected_files),
+            _ => None,
+        }
+    });
+    let meta = match from_disk {
+        Some(meta) => {
+            if crate::preload::VERIFY.get().is_some() {
+                let live = scan_crate_link_meta(prog, ci);
+                assert_eq!(meta, live, "KIND_LINK_META mismatch for crate {}", prog.crates.get(ci).map_or("?", |c| prog.syms.str(c.name)));
+            }
+            meta
+        }
+        None => scan_crate_link_meta(prog, ci),
+    };
+    if let Some(gid) = graph_id {
+        crate::zone_alloc::kept_with(|| {
+            let mut guard = LINK_META_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get_or_insert_with(HashMap::new).insert((gid, ci as u32), meta.clone());
+        });
+    }
+    meta
+}
+
+/// Cached `#[link]` libraries across `crates` (None: every crate), reading `KIND_LINK_META` from
+/// `collected` front stores and `LINK_META_MEMO` so warm launches avoid faulting AST item pages.
+/// Returns `None` when a live scan is required (`prog` edited or non-monotonic file order).
+pub(crate) fn cached_link_attr_libs(
+    prog: &crate::program::Program,
+    crates: Option<&std::collections::HashSet<u32>>,
+    collected: Option<&CollectedCache>,
+) -> Option<Vec<(String, bool)>> {
+    if prog.has_edit_versions() || !file_crates_monotonic(prog) {
+        return None;
+    }
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for ci in 0..prog.crates.len() {
+        if crates.is_some_and(|sel| !sel.contains(&(ci as u32))) { continue; }
+        let meta = get_or_scan_crate_link_meta(prog, ci, collected);
+        for (name, fw) in meta.link_libs {
+            if !out.iter().any(|l| l.0 == name && l.1 == fw) {
+                out.push((name, fw));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Cached `#[global_allocator]` static linked by `root_crate`, matching
+/// `crate::jit::global_allocator_linked_by` without touching AST/token/attr arrays on cache hits.
+pub(crate) fn cached_global_allocator(
+    prog: &crate::program::Program,
+    root_crate: u32,
+    collected: Option<&CollectedCache>,
+) -> Option<DefId> {
+    if prog.has_edit_versions() || !file_crates_monotonic(prog) {
+        return crate::jit::global_allocator_linked_by(prog, root_crate);
+    }
+    let mut best: Option<DefId> = None;
+    for ci in 0..prog.crates.len() {
+        if !prog.crate_sees(root_crate, ci as u32) { continue; }
+        let meta = get_or_scan_crate_link_meta(prog, ci, collected);
+        if meta.allocators.is_empty() { continue; }
+        let range = crate_file_range(prog, ci);
+        for &(local_ord, item_id) in &meta.allocators {
+            let fi = range.start + local_ord as usize;
+            if fi >= range.end {
+                return crate::jit::global_allocator_linked_by(prog, root_crate);
+            }
+            let Some(&d) = prog.item_defs.get(&(fi as u32, item_id)) else {
+                return crate::jit::global_allocator_linked_by(prog, root_crate);
+            };
+            let def = prog.def(d);
+            if def.kind != DefKind::Static || def.krate != ci as u32 {
+                return crate::jit::global_allocator_linked_by(prog, root_crate);
+            }
+            best = Some(best.map_or(d, |b| b.min(d)));
+        }
+    }
+    best
 }
 
 /// Shared record validation for load-time writes and later cache flushes.
@@ -11495,6 +11798,7 @@ mod data_tests {
             def_keys: HashMap::new(),
             mapped_definitions: None,
             collected_boot: None,
+            collected_boot_types: None,
             collected_committed: false,
             file_ids: HashMap::new(),
             file_ids_n: 0,
@@ -14978,6 +15282,9 @@ mod prune_tests {
         std::fs::copy(&seed_owner, &owner).unwrap();
         crate::store::set_build_for_test(&owner, other);
         crate::store::hold_build(&dir);
+        // Simulate a sibling process of this same build holding its own shared lock on live/<me>.
+        let me_sibling = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("live").join(format!("{me:016x}"))).unwrap();
+        me_sibling.lock_shared().unwrap();
         let other_lock = std::fs::File::create(dir.join("live").join(format!("{other:016x}"))).unwrap();
         other_lock.lock_shared().unwrap();
         let pass_lock = other_pass(&dir, "4245", &[pass.file_name().unwrap().to_str().unwrap()]);
@@ -15013,6 +15320,16 @@ mod prune_tests {
         assert!(!locked.exists() && !pass.exists() && !running.exists(), "released guards permit reclamation");
         assert!(!owner.exists() && !kept.exists(), "the final owner ages out and its image goes in the same prune");
         assert_eq!(before - after, 3 * len + owner_len + end);
+        assert!(mine.exists(), "while a sibling process of this build holds live/<me>, mine stays");
+        drop(me_sibling);
+        #[cfg(unix)]
+        {
+            // Even while this process still holds its own `hold_build(&dir)`, once no sibling
+            // process runs it reclaims unreferenced `front_run` stores of its own build.
+            let (before_mine, after_mine) = prune_runs();
+            assert!(!mine.exists(), "sole process of this build reclaims its own unreferenced front_run");
+            assert_eq!(before_mine - after_mine, len);
+        }
         drop(source);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -15182,6 +15499,197 @@ mod prune_tests {
         assert!(!dir.join("live").join(format!("{alive:016x}")).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn superseded_inactive_builds_aged_mine_runs_and_stale_generations_are_reclaimed() {
+        isolated_test!(superseded_inactive_builds_aged_mine_runs_and_stale_generations_are_reclaimed);
+        use crate::store::RunStore;
+        let root = std::env::temp_dir().join(format!("relax-prune-superseded-{}-{}", std::process::id(), pack::nonce()));
+        let (dir, seed) = (root.join("cache"), root.join("seed"));
+        for d in [&dir, &seed] { pack::ensure_private_dir(d).unwrap(); }
+        let stamp = |p: &PathBuf, age_s: u64| {
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age_s);
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        let mk_store = |name: &str, age_s: u64, build: u64, entries: Vec<NewEntry>| -> PathBuf {
+            let p = dir.join(name);
+            crate::store::append(&p, entries, true).unwrap();
+            crate::store::set_build_for_test(&p, build);
+            stamp(&p, age_s);
+            p
+        };
+        let data = || vec![NewEntry { key: 1, kind: KIND_DATA, payload: vec![7; 4096] }];
+        let me = crate::store::this_build();
+        let (b_fresh, b1, b2, b3, b4, alive) = (me ^ 0x101, me ^ 0x102, me ^ 0x103, me ^ 0x104, me ^ 0x105, me ^ 0x106);
+
+        // Create a committed front_run seed so snapshots look like real RunStores.
+        let run_seed = RunStore::create(&seed, RUN_STORE_FAMILY, 2).unwrap();
+        let img_key = match run_seed.append(1, KIND_FRONT, 9, &|out| out.write_all(b"committed")) {
+            crate::store::Appended::Done(k, _) => k,
+            _ => panic!("write run image"),
+        };
+        run_seed.commit().unwrap();
+        let mk_run = |name: &str, age_s: u64, build: u64| -> PathBuf {
+            let p = dir.join(name);
+            std::fs::copy(&run_seed.path, &p).unwrap();
+            crate::store::set_build_for_test(&p, build);
+            stamp(&p, age_s);
+            p
+        };
+
+        let s_fresh = mk_store("core-0000000000000101.rcs", 60, b_fresh, data());
+        let s_b1 = mk_store("core-0000000000000102.rcs", 1200, b1, data());
+        let s_b2 = mk_store("core-0000000000000103.rcs", 1800, b2, data());
+        let s_b3 = mk_store("core-0000000000000104.rcs", 2400, b3, data());
+        let b4_run = mk_run("front_run-0000000000000105.rcs", 3000, b4);
+        let loc = crate::parser::ImageLoc { store: b4_run.file_name().unwrap().to_str().unwrap().into(), key: img_key };
+        let s_b4 = mk_store("core-0000000000000105.rcs", 3000, b4, vec![
+            NewEntry { key: 2, kind: KIND_FRONT_REF, payload: front_run::encode_ref(&loc) },
+        ]);
+        let s_alive = mk_store("core-0000000000000106.rcs", 4000, alive, data());
+
+        // Sets and live lock files for superseded build b4, plus running lock for alive.
+        let sets = dir.join("sets");
+        pack::ensure_private_dir(&sets).unwrap();
+        let b4_set = sets.join(format!("{b4:016x}-0000000000000001"));
+        std::fs::write(&b4_set, "").unwrap();
+        std::fs::create_dir_all(dir.join("live")).unwrap();
+        let b4_live = dir.join("live").join(format!("{b4:016x}"));
+        std::fs::File::create(&b4_live).unwrap();
+        let alive_lock = std::fs::File::create(dir.join("live").join(format!("{alive:016x}"))).unwrap();
+        alive_lock.lock_shared().unwrap();
+
+        // Simulate a sibling process of `me` running while `me` has an aged unreferenced front_run
+        // (> UNNAMED_KEPT) and a fresh unreferenced front_run (< UNNAMED_KEPT).
+        crate::store::hold_build(&dir);
+        let me_sibling = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("live").join(format!("{me:016x}"))).unwrap();
+        me_sibling.lock_shared().unwrap();
+        let mine_aged = mk_run("front_run-0000000000000201.rcs", 1200, me);
+        let mine_fresh = mk_run("front_run-0000000000000202.rcs", 30, me);
+
+        prune(&root, &HashSet::new(), &HashSet::new(), &[], Some(0));
+
+        assert!(s_fresh.exists() && s_b1.exists(), "newest MAX_OTHER_BUILDS (2) inactive other builds stay");
+        assert!(s_alive.exists(), "running other build stays regardless of age");
+        assert!(!s_b2.exists() && !s_b3.exists() && !s_b4.exists(), "superseded inactive builds beyond MAX_OTHER_BUILDS go");
+        assert!(!b4_run.exists(), "front_run owned only by a superseded build goes in the same prune");
+        assert!(!b4_set.exists(), "superseded build's sets go with its last store");
+        #[cfg(unix)]
+        assert!(!b4_live.exists(), "superseded build's live lock file goes with its last store");
+        assert!(std::fs::read_to_string(dir.join("evicted.log")).unwrap().contains("another superseded build's"));
+        assert!(!mine_aged.exists(), "unreferenced aged front_run of this build goes even while a sibling runs");
+        assert!(mine_fresh.exists(), "fresh front_run of this build stays while a sibling runs");
+
+        // Mid-run generation retirement: retire_replaced_unused removes older generations while
+        // keeping the latest generation and any older generation currently open in this process.
+        let gen0 = dir.join("genpkg-0000000000000001.rcs");
+        let gen1 = dir.join("genpkg-0000000000000001.rcs.1");
+        let gen2 = dir.join("genpkg-0000000000000001.rcs.2");
+        crate::store::append(&gen0, data(), true).unwrap();
+        std::fs::copy(&gen0, &gen1).unwrap();
+        std::fs::copy(&gen0, &gen2).unwrap();
+        // A separate store whose gen 0 IS opened/mapped in this process must keep gen 0.
+        let open0 = dir.join("openpkg-0000000000000002.rcs");
+        let open1 = dir.join("openpkg-0000000000000002.rcs.1");
+        let open2 = dir.join("openpkg-0000000000000002.rcs.2");
+        crate::store::append(&open0, data(), true).unwrap();
+        let _mapped_open0 = Store::open(&open0).unwrap();
+        std::fs::copy(&open0, &open1).unwrap();
+        std::fs::copy(&open0, &open2).unwrap();
+        retire_replaced_unused(&dir);
+        assert!(!gen0.exists() && !gen1.exists() && gen2.exists(), "older unused generations go while latest stays");
+        assert!(open0.exists() && !open1.exists() && open2.exists(), "mapped older generation stays while unmapped middle generation goes");
+
+        drop((me_sibling, alive_lock, run_seed));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn link_meta_cache_matches_live_scan_and_allocators() {
+        isolated_test!(link_meta_cache_matches_live_scan_and_allocators);
+        let mut session = crate::Session::default();
+        session.options.tier1 = false;
+        session.options.tyck_ahead = false;
+        let session = std::sync::Arc::new(session);
+        let top = std::env::temp_dir().join(format!("relax-link-meta-{}-{}", std::process::id(), pack::nonce()));
+        let write = |p: &std::path::Path, text: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write(&top.join("dep/src/lib.rs"), concat!(
+            "#![no_std]\n",
+            "#[link(name = \"dep_c_lib\")]\n",
+            "extern \"C\" { pub fn dep_sym(); }\n",
+            "#[link(name = \"dep_empty_fw\", kind = \"framework\")]\n",
+            "extern \"C\" {}\n",
+            "#[cfg(never_true_cfg)]\n",
+            "#[link(name = \"inactive_lib\")]\n",
+            "extern \"C\" { pub fn inactive_sym(); }\n",
+        ));
+        write(&top.join("app/src/lib.rs"), concat!(
+            "#![no_std]\n",
+            "pub struct MyAlloc;\n",
+            "#[global_allocator]\n",
+            "static ALLOC: MyAlloc = MyAlloc;\n",
+            "#[link(name = \"app_c_lib\")]\n",
+            "extern \"C\" { pub fn app_sym(); }\n",
+            "pub fn main() {}\n",
+        ));
+        let mut prog = crate::program::Program::new(&session);
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        let dep = prog.load_crate("dep", top.join("dep/src/lib.rs").to_str().unwrap(), 2021, cfg.clone(), vec![]).unwrap();
+        let deps = vec![(prog.syms.intern("dep"), dep)];
+        let app = prog.load_crate("app", top.join("app/src/lib.rs").to_str().unwrap(), 2021, cfg, deps).unwrap();
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        let u = Unit::new(prog, tcx, 0);
+
+        // Live ground truth
+        let live_all = crate::run::link_attr_libs_live(&u.prog, None);
+        assert_eq!(live_all, vec![
+            ("dep_c_lib".to_string(), false),
+            ("dep_empty_fw".to_string(), true),
+            ("app_c_lib".to_string(), false),
+        ]);
+        let live_alloc = crate::jit::global_allocator_linked_by(&u.prog, app);
+        assert!(live_alloc.is_some(), "expected #[global_allocator] static in app");
+        assert_eq!(crate::jit::global_allocator_linked_by(&u.prog, dep), None);
+
+        // Record KIND_LINK_META into front stores and flush to disk
+        let cache_root = top.join("cache_root");
+        let mut c = Cache::open_in(&u, Mode::On, cache_root.clone()).unwrap();
+        c.record_link_meta(&u.prog);
+        c.flush().unwrap();
+        let store_paths = c.crate_path.clone();
+        drop(c);
+
+        // Verify KIND_LINK_META round-trip from disk front stores matches live scan 100%
+        let stores: Vec<std::sync::Arc<Store>> = store_paths.iter().map(|p| std::sync::Arc::new(Store::open(p).expect("front store exists"))).collect();
+        let cc = CollectedCache {
+            indexes: None,
+            stores,
+            definitions: &[],
+            fps: vec![0; u.prog.crates.len()],
+            ifaces: vec![0; u.prog.crates.len()],
+            defs: u.prog.defs.len(),
+            files: u.prog.files.len(),
+            kept: None,
+        };
+        assert_eq!(cached_link_attr_libs(&u.prog, None, Some(&cc)), Some(live_all.clone()));
+        let only_dep: std::collections::HashSet<u32> = [dep].into_iter().collect();
+        assert_eq!(cached_link_attr_libs(&u.prog, Some(&only_dep), Some(&cc)), Some(vec![
+            ("dep_c_lib".to_string(), false),
+            ("dep_empty_fw".to_string(), true),
+        ]));
+        assert_eq!(cached_global_allocator(&u.prog, app, Some(&cc)), live_alloc);
+        assert_eq!(cached_global_allocator(&u.prog, dep, Some(&cc)), None);
+        // Re-opening cache must see KIND_LINK_META already indexed and queue nothing new
+        let mut c2 = Cache::open_in(&u, Mode::On, cache_root).unwrap();
+        c2.record_link_meta(&u.prog);
+        assert!(c2.pending.is_empty(), "warm record_link_meta must be a no-op");
+        drop((c2, cc, u));
+        std::fs::remove_dir_all(&top).unwrap();
+    }
 }
 
 /// (trace) thunk symbols whose fn key was not an image key: decoded, and the time
@@ -15207,6 +15715,7 @@ pub(crate) unsafe fn reset_statics() {
     // the next run's entry sets it again (run.rs cmd_run_inner); the stores this one found stale
     // go with it
     reset(&SHARED_CODE, relax_session::sync::Mutex::new(None));
+    reset(&LINK_META_MEMO, relax_session::sync::Mutex::new(None));
 }
 
 /// The mappings of the stores: last of what a run held, since what the run's tables are views of

@@ -12,6 +12,10 @@ const KIND_COLLECTED: u32 = 24;
 /// Proof passed from a boot certificate to Cache::open. Fingerprints cover the cache's crates.
 pub struct CollectedCache {
     pub(super) indexes: Option<MappedIndexes>,
+    /// Front stores already opened while restoring `collected_graph` (truncated to the retained
+    /// prefix on a partial restore), so boot-time per-crate metadata lookups (`KIND_LINK_META`)
+    /// read straight from the mapped store with zero extra opens or AST scans.
+    pub(super) stores: Vec<Arc<Store>>,
     pub(super) definitions: &'static [u8],
     pub(super) fps: Vec<u128>,
     /// the crates' interface fingerprints the recording run's code was keyed with (its inputs
@@ -32,7 +36,13 @@ impl CollectedCache {
     pub(crate) fn boot_crates(&mut self, n: usize) {
         self.fps.truncate(n);
         self.ifaces.truncate(n);
+        self.stores.truncate(n);
         if let Some(ix) = &mut self.indexes { ix.stores.truncate(n); }
+    }
+
+    /// Already-opened front store for crate `ci`, if certified and retained by this restore.
+    pub(crate) fn front_store(&self, ci: usize) -> Option<&Arc<Store>> {
+        self.stores.get(ci)
     }
 }
 
@@ -604,8 +614,10 @@ impl FrontImages {
             if extras.len() != prog.crates.len() { return None; }
             let _ = prog.boot_check_extras.set(extras);
         }
+        let mut front_stores = stores;
+        if let Some((prefix, _)) = kept { front_stores.truncate(prefix); }
         let cache = Some(CollectedCache {
-            indexes: indexes.filter(|_| kept.is_none()), definitions, fps: graph.crates.iter().map(|(_, fp)| *fp).collect(),
+            indexes: indexes.filter(|_| kept.is_none()), stores: front_stores, definitions, fps: graph.crates.iter().map(|(_, fp)| *fp).collect(),
             ifaces: ifaces.iter().map(|k| k.get()).collect(),
             defs: if kept.is_some() { image_defs } else { prog.defs.len() }, files: prog.files.len(), kept,
         });
@@ -629,6 +641,17 @@ impl FrontImages {
 
 }
 
+/// Boot-time `Tcx` snapshot captured right after cold load (before body compilation interns
+/// millions of post-boot inference/monomorphization types into `tcx.tys`). Reused by
+/// `Encoder::capture_boot` whenever the program's declaration tables have not grown since boot,
+/// keeping `collected_graph` compact (~235 MB instead of 1.2+ GB) while `settle_rebuild` and
+/// `adopt_collected` top up any post-boot types in place.
+#[derive(Clone)]
+pub(super) struct CollectedBootTypes {
+    shape: Shape,
+    types: Arc<crate::image::Writer<'static>>,
+}
+
 /// What the collected encode reads of a Cache: `Cache::encoder` borrows the cache's own fields
 /// (the owner's records), `CollectedInputs::encoder` an owned copy of them.
 struct Encoder<'a> {
@@ -639,6 +662,7 @@ struct Encoder<'a> {
     crate_path: &'a [PathBuf],
     crate_ident: &'a [u128],
     boot: Option<&'a CollectedBoot<'static>>,
+    boot_types: Option<&'a CollectedBootTypes>,
     committed: bool,
     /// the definition tables the cache restored, with the definition count they were restored for
     mapped: Option<(&'a MappedDefinitions, usize)>,
@@ -664,6 +688,7 @@ pub(crate) struct CollectedInputs {
     /// the run's record as the cache holds it (collected_record_inputs): its frozen boot
     /// snapshot, and whether this program's image is committed already
     boot: Option<CollectedBoot<'static>>,
+    boot_types: Option<CollectedBootTypes>,
     committed: bool,
 }
 
@@ -674,7 +699,7 @@ impl CollectedInputs {
     /// captured now. The image owns its arrays: its store write needs no lock.
     pub(crate) fn encode_record(&self, prog: &Program, tcx: &Tcx, stop: &dyn Fn() -> bool) -> CollectedRecord<'static> {
         Encoder { mode: self.mode, dir: &self.dir, fps: &self.fps, iface_plain: &self.iface_plain,
-            crate_path: &self.crate_path, crate_ident: &self.crate_ident, boot: self.boot.as_ref(), committed: self.committed,
+            crate_path: &self.crate_path, crate_ident: &self.crate_ident, boot: self.boot.as_ref(), boot_types: self.boot_types.as_ref(), committed: self.committed,
             mapped: self.mapped.as_ref().map(|(m, n)| (m, *n)), recipe: None }
             .encode_as(prog, tcx, stop, false, |boot| boot.into_owned(stop))
     }
@@ -714,7 +739,7 @@ thread_local! {
 /// The table counts a capture compares (CollectedInputs::capture): definitions, files, crates,
 /// modules, imports, impls, traits, variants, symbols; the type context's ADTs, impl selves, impl
 /// traits and trait impls.
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, Debug, Clone)]
 struct Shape([usize; 13]);
 
 impl Shape {
@@ -733,7 +758,7 @@ impl CollectedInputs {
     /// It borrows the program's arrays: commit it while the caller's front read holds them.
     pub(crate) fn encode_now<'p>(&self, prog: &'p Program, tcx: &'p Tcx, stop: &dyn Fn() -> bool) -> CollectedRecord<'p> {
         Encoder { mode: self.mode, dir: &self.dir, fps: &self.fps, iface_plain: &self.iface_plain,
-            crate_path: &self.crate_path, crate_ident: &self.crate_ident, boot: None, committed: false,
+            crate_path: &self.crate_path, crate_ident: &self.crate_ident, boot: None, boot_types: None, committed: false,
             mapped: self.mapped.as_ref().map(|(m, n)| (m, *n)), recipe: self.recipe.as_ref() }
             .encode_as(prog, tcx, stop, true, Some)
     }
@@ -758,7 +783,7 @@ impl CollectedInputs {
         let crate_path = self.crate_path.iter().cloned().chain((boot..pre.len())
             .map(|ci| self.dir.join(front_store_name(&prog.session.options, &pre[ci].name, fps[ci])))).collect();
         Ok(CollectedInputs { mode: self.mode, dir: self.dir.clone(), fps, iface_plain, crate_path, crate_ident: self.crate_ident.clone(),
-            mapped: self.mapped.clone(), recipe: Some(recipe), boot: None, committed: false })
+            mapped: self.mapped.clone(), recipe: Some(recipe), boot: None, boot_types: None, committed: false })
     }
 }
 
@@ -766,19 +791,37 @@ impl Cache {
     pub(crate) fn collected_inputs(&self) -> CollectedInputs {
         CollectedInputs { mode: self.mode, dir: self.dir.clone(), fps: self.fps.clone(), iface_plain: self.iface_plain.clone(),
             crate_path: self.crate_path.clone(), crate_ident: self.crate_ident.clone(),
-            mapped: self.mapped_definitions.clone().map(|m| (m, self.crate_defs_n)), recipe: None, boot: None, committed: false }
+            mapped: self.mapped_definitions.clone().map(|m| (m, self.crate_defs_n)), recipe: None, boot: None, boot_types: None, committed: false }
     }
 
     /// `collected_inputs` with the run's record state (its frozen boot snapshot, its commit), for
     /// the collected record made off the owner thread (CollectedInputs::encode_record).
     pub(crate) fn collected_record_inputs(&self) -> CollectedInputs {
-        CollectedInputs { boot: self.collected_boot.clone(), committed: self.collected_committed, ..self.collected_inputs() }
+        CollectedInputs { boot: self.collected_boot.clone(), boot_types: self.collected_boot_types.clone(), committed: self.collected_committed, ..self.collected_inputs() }
     }
 
     fn encoder(&self) -> Encoder<'_> {
         Encoder { mode: self.mode, dir: &self.dir, fps: &self.fps, iface_plain: &self.iface_plain,
             crate_path: &self.crate_path, crate_ident: &self.crate_ident, boot: self.collected_boot.as_ref(),
+            boot_types: self.collected_boot_types.as_ref(),
             committed: self.collected_committed, mapped: self.mapped_definitions.as_ref().map(|m| (m, self.crate_defs_n)), recipe: None }
+    }
+
+    /// Captures the boot-time `Tcx` right after a cold load, before body compilation populates
+    /// `tcx.tys` with millions of post-boot inference/monomorphization types. Kept until
+    /// `finish_collected` drops it off the owner thread.
+    pub(crate) fn preserve_collected_boot_types(&mut self, prog: &Program, tcx: &Tcx) {
+        if self.collected_committed || self.collected_boot.is_some() || self.collected_boot_types.is_some()
+            || self.mode == Mode::ReadOnly || prog.has_edit_versions() { return; }
+        let started = std::time::Instant::now();
+        let Some(mut w) = tcx.collected_writer_with(&|| false) else { return };
+        if w.share_equal_sections(&|| false).is_none() { return; }
+        let Some(owned) = w.into_owned(&|| false) else { return };
+        let len = owned.len();
+        self.collected_boot_types = Some(CollectedBootTypes { shape: Shape::of(prog, tcx), types: Arc::new(owned) });
+        if crate::preload::trace() {
+            eprintln!("relax collected: boot Tcx snapshot {} types, {} bytes in {:.1} ms", tcx.tys.len(), len, started.elapsed().as_secs_f64() * 1e3);
+        }
     }
 
 
@@ -837,7 +880,7 @@ impl Cache {
     /// its boot-only state to be recaptured. The caller drops these bytes outside locks.
     pub(crate) fn finish_collected(&mut self) -> impl Send + 'static {
         self.collected_committed = true;
-        self.collected_boot.take()
+        (self.collected_boot.take(), self.collected_boot_types.take())
     }
 
     /// The collected program's image, encoded under the unit and front-end locks (the caller's).
@@ -870,9 +913,14 @@ impl Encoder<'_> {
         if stop() { return None; }
         *why = "Tcx";
         crate::run::yield_section("collected Tcx");
-        let mut types = tcx.collected_writer_with(stop)?;
-        types.share_equal_sections(stop)?;
-        let types = Arc::new(types);
+        let types = match self.boot_types.filter(|bt| bt.shape == Shape::of(prog, tcx)) {
+            Some(bt) => bt.types.clone(),
+            None => {
+                let mut types = tcx.collected_writer_with(stop)?;
+                types.share_equal_sections(stop)?;
+                Arc::new(types)
+            }
+        };
         parts.lap("Tcx", &types);
         if stop() { return None; }
         *why = "definitions";
@@ -1039,7 +1087,7 @@ impl Cache {
         pin_front(&st);
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
         let image = crate::image::Reader::new(bytes)?;
-        if image.len() != 7 { return None; }
+        if !matches!(image.len(), 7 | 8) { return None; }
         let (program, types) = (image.bytes(1, 1)?, image.bytes(2, 2)?);
         prog.adopt_collected(program, retired, &mut note)?;
         tcx.adopt_collected(types, retired, &mut note)?;

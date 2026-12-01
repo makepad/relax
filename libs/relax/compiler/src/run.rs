@@ -1119,15 +1119,17 @@ pub fn canonical_std_env() {
     }
 }
 
-/// Whether this check loads every file of its crates (Options::source_eager) instead of the demand
-/// plan's selection. A one-shot check does: it reads every body of the crates it checks, and
-/// planning what to leave out of the others costs more than loading it (a large app: a fifth of
-/// the cold wall and several hundred MB at its peak). A watch session (and the check server's)
-/// keeps the selection. `env` is RELAX_CHECK_EAGER: `0` plans a one-shot check as a run does,
-/// `1` loads a watch session eagerly too (a sweep's crate images then do not depend on the
-/// checked crate). A run (`check` false) is not this choice's.
-fn check_loads_eagerly(check: bool, watch: bool, env: Option<&str>) -> bool {
-    check && match env {
+/// Whether this load parses every file of its crates (`Options::source_eager`) instead of building
+/// a demand plan, so `makepad check` and `makepad run` share one set of `front_run` images and one
+/// `collected_graph` instead of writing two ~1.4 GB copies. A watch session (`watch`),
+/// `RELAX_LAZY_VERIFY=1` (`lazy_verify`), an explicit `RELAX_LAZY_DEFER` list (`lazy_defer`), or
+/// `RELAX_CHECK_EAGER=0` keeps the demand plan. `RELAX_CHECK_EAGER=1` loads a watch session eagerly
+/// too unless `lazy_verify` or `lazy_defer` is active.
+fn loads_eagerly(watch: bool, env: Option<&str>, lazy_verify: bool, lazy_defer: bool) -> bool {
+    if lazy_verify || lazy_defer {
+        return false;
+    }
+    match env {
         Some("0") => false,
         Some("1") => true,
         _ => !watch,
@@ -1486,7 +1488,12 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
     // RELAX_CHECK_BUILD=1 (check only, internal): the check of a build, with rustc's
     // post-monomorphization errors (the UI suite's build-fail cases); `makepad check` is cargo check's
     driver_options.post_mono = check && std::env::var("RELAX_CHECK_BUILD").is_ok_and(|v| v == "1");
-    driver_options.source_eager = check_loads_eagerly(check, watch, std::env::var("RELAX_CHECK_EAGER").ok().as_deref());
+    driver_options.source_eager = loads_eagerly(
+        watch,
+        std::env::var("RELAX_CHECK_EAGER").ok().as_deref(),
+        sess.runtime.lazy_verify,
+        std::env::var("RELAX_LAZY_DEFER").is_ok_and(|v| !v.trim().is_empty()),
+    );
     // kept: the session is process state (the program's threads hold it)
     let frozen = crate::zone_alloc::kept_with(|| std::sync::Arc::new(crate::Session { options: driver_options.clone(), runtime: sess.runtime.clone() }));
     let sess = &frozen;
@@ -1754,9 +1761,12 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         also_graph.extend(crates);
     }
     let mem_g = crate::memstat::tag(crate::memstat::Tag::Load);
-    // fn bodies a later parse can do alone are parsed on their first need (a warm run needs
-    // few: their code comes from the disk cache); --check reads every body. RELAX_LAZY_BODIES=0: off
-    if !check && options.lazy_bodies {
+    // fn bodies a later parse can do alone are parsed lazily only when requested explicitly
+    // (`RELAX_LAZY_BODIES=1`) or when the demand plan is active (`!options.source_eager`); unifying
+    // ordinary `makepad check` and `makepad run` on eager parsing lets both share one `front_run`
+    // and one `collected_graph` instead of duplicating ~1.4 GB on disk.
+    let lazy_bodies_explicit = std::env::var("RELAX_LAZY_BODIES").ok().as_deref() == Some("1");
+    if !check && options.lazy_bodies && (lazy_bodies_explicit || !options.source_eager) {
         crate::parser::LAZY_AUTO.store(true, Ordering::Relaxed);
     }
     // ---- load + parse + collect items, crate by crate in dependency order
@@ -2472,7 +2482,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // static failed ("foreign static not found in the loaded libraries", relax#75) where the
         // run binds it.
         if selftest {
-            match link_libraries(&u.prog, &g.link_libs, &g.link_search, g.native.as_ref(), None) {
+            match link_libraries_collected(&u.prog, &g.link_libs, &g.link_search, g.native.as_ref(), None, collected_definitions.as_ref()) {
                 Ok((_, missing, _)) => if !missing.is_empty() { verbose!("relax: libraries not found: {:?}", missing); },
                 Err(error) => {
                     eprintln!("relax: {error}");
@@ -2487,7 +2497,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // check_crate does. A cache opened without it keys std's verdicts under another
         // configuration than the one later checks open, which then check std again.
         crate::layout::set_root_crate(root);
-        let mut boot_cache = if selftest { None } else { check_boot_cache(&mut u, options) };
+        let mut boot_cache = if selftest { None } else { check_boot_cache(&mut u, options, collected_definitions.as_ref()) };
         let (code, check_foreign) = match reuse.as_mut() {
             Some(r) => crate::check::check_crate_reusing(&mut u, root, &checked, pre, r),
             None => crate::check::check_crate(&mut u, root, &checked, pre, selftest),
@@ -2521,7 +2531,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
             // cache this check writes its front images with (opened here when it records no
             // collected image), whose verdicts are written right after (record_check_front may
             // write nothing); else every check that repeats no passing one checks all of std again.
-            let lent = u.cache.is_none() && match boot_cache.take().map(Ok).or_else(|| crate::cache::mode_from_env(options).map(|m| crate::cache::Cache::open_collected(&*u, m, None))) {
+            let lent = u.cache.is_none() && match boot_cache.take().map(Ok).or_else(|| crate::cache::mode_from_env(options).map(|m| crate::cache::Cache::open_collected(&*u, m, collected_definitions.as_ref()))) {
                 Some(Ok(c)) => { u.set_cache(c); true }
                 Some(Err(e)) => { verbose!("relax check: std's verdicts not looked up: {e}"); false }
                 None => false,
@@ -2550,7 +2560,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
         // `makepad run`): the next check (or run) of the package maps them instead of parsing
         // every file again (a large app: 6 s of a warm check was parsing)
         let t = Instant::now();
-        if !selftest { record_check_front(&mut u, options, boot_cache); }
+        if !selftest { record_check_front(&mut u, options, boot_cache, collected_definitions.as_ref()); }
         phase("record check front", t);
         // (a failed check records nothing for the next: its std errors, say, are no app crate's
         // verdict, and the next check would replay a pass)
@@ -2622,7 +2632,7 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
 
     // ---- the libraries the build scripts link (#[link] blocks load on the first miss)
     let t = Instant::now();
-    let (n_link, missing, callbacks) = match link_libraries(&prog, &g.link_libs, &g.link_search, g.native.as_ref(), None) {
+    let (n_link, missing, callbacks) = match link_libraries_collected(&prog, &g.link_libs, &g.link_search, g.native.as_ref(), None, collected_definitions.as_ref()) {
         Ok(linked) => linked,
         Err(error) => {
             eprintln!("relax: {error}");
@@ -2724,6 +2734,9 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 // (build scripts, the proc-macro host) do not make a first run warm
                 unsafe { std::env::set_var("RELAX_CACHE_STATE", if c.has_startup_manifest() { "warm" } else { "cold" }) };
                 crate::first_frame::classified(c.has_startup_manifest());
+                if !collected_restored && front_recordable() {
+                    c.preserve_collected_boot_types(&u.prog, &u.tcx);
+                }
                 u.set_cache(c);
             }
             Err(e) => verbose!("relax cache: off ({})", e),
@@ -3542,6 +3555,10 @@ pub(crate) fn bind_native_callbacks(u: &Unit, cb: &NativeCallbacks, owner: Optio
 /// diagnostic and the crates it carries, and so is a callback the program does not define.
 /// The native library's callbacks are the fns of `crates` (a domain's; None: any).
 pub(crate) fn link_libraries(prog: &crate::program::Program, link_libs: &[(String, bool, bool)], link_search: &[String], native: Option<&crate::native::NativeLib>, crates: Option<&std::collections::HashSet<u32>>) -> Result<(usize, Vec<String>, NativeCallbacks), String> {
+    link_libraries_collected(prog, link_libs, link_search, native, crates, None)
+}
+
+pub(crate) fn link_libraries_collected(prog: &crate::program::Program, link_libs: &[(String, bool, bool)], link_search: &[String], native: Option<&crate::native::NativeLib>, crates: Option<&std::collections::HashSet<u32>>, collected: Option<&crate::cache::CollectedCache>) -> Result<(usize, Vec<String>, NativeCallbacks), String> {
     let mut missing = Vec::new();
     // no-codegen mode: nothing is linked at run time -- native code is the host binary's, and
     // the program reaches only the symbols the host exports (jit.rs foreign_addr)
@@ -3573,7 +3590,7 @@ pub(crate) fn link_libraries(prog: &crate::program::Program, link_libs: &[(Strin
     // the program looks those up by name at run time)
     let mut n_link = link_libs.len();
     let t_scan = Instant::now();
-    let attr_libs = link_attr_libs(prog, crates);
+    let attr_libs = link_attr_libs_collected(prog, crates, collected);
     if crate::preload::trace() {
         eprintln!("boot-trace: link scan of {} crate(s) {:.2} ms ({} libraries)", crates.map_or(prog.crates.len(), |c| c.len()), t_scan.elapsed().as_secs_f64() * 1e3, attr_libs.len());
     }
@@ -3788,70 +3805,88 @@ fn link_trace() -> bool {
 /// selected crates (None: every crate). A domain selects all of its crates, the ones another load
 /// recorded included: a load stopped before its link leaves its recorded crates unlinked, and a
 /// library loaded twice is the one already loaded.
+#[cfg(test)]
 pub(crate) fn link_attr_libs(prog: &crate::program::Program, crates: Option<&std::collections::HashSet<u32>>) -> Vec<(String, bool)> {
+    link_attr_libs_collected(prog, crates, None)
+}
+
+pub(crate) fn link_attr_libs_collected(prog: &crate::program::Program, crates: Option<&std::collections::HashSet<u32>>, collected: Option<&crate::cache::CollectedCache>) -> Vec<(String, bool)> {
+    if !link_trace() {
+        if let Some(libs) = crate::cache::cached_link_attr_libs(prog, crates, collected) {
+            return libs;
+        }
+    }
+    link_attr_libs_live(prog, crates)
+}
+
+pub(crate) fn link_attr_libs_live(prog: &crate::program::Program, crates: Option<&std::collections::HashSet<u32>>) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     for (fi, f) in prog.files.iter().enumerate() {
         let Some(&k) = prog.file_crate.get(fi) else { continue };
         if crates.is_some_and(|selected| !selected.contains(&k)) { continue; }
         let Some(cfg) = prog.crates.get(k as usize).map(|c| &c.cfg) else { continue };
-        let src = f.src_view();
-        // Every item of the file's arena, as before: it also holds the items of macro expansions
-        // the collector dropped (libc's cfg_if! branches for other targets carry no #[cfg] of
-        // their own), so an empty `#[link] extern "C" {}` of another target's branch still
-        // reaches here (root, network, bsd, rt); the collector would have to record the extern
-        // blocks it keeps to tell them apart. The `cfg(..)` of `#[link(.., cfg(..))]` is honoured.
-        for it in &f.ast.items {
-            let active = match &it.kind {
-                // an extern block without items: its own #[cfg]s decide, as for any item
-                crate::ast::ItemKind::ForeignMod(r) if f.ast.row(*r).items.is_empty() => crate::cfg::active(src, f.ast.list(it.attrs), cfg),
-                crate::ast::ItemKind::ForeignMod(r) => f.ast.list(f.ast.row(*r).items).iter().any(|si| prog.item_defs.contains_key(&(fi as u32, si.0))),
-                _ => false,
-            };
-            if !active {
+        scan_file_link_attrs(prog, fi, f, cfg, &mut out);
+    }
+    out
+}
+
+pub(crate) fn scan_file_link_attrs(prog: &crate::program::Program, fi: usize, f: &crate::parser::ParsedFile, cfg: &crate::cfg::CfgSet, out: &mut Vec<(String, bool)>) {
+    let src = f.src_view();
+    // Every item of the file's arena, as before: it also holds the items of macro expansions
+    // the collector dropped (libc's cfg_if! branches for other targets carry no #[cfg] of
+    // their own), so an empty `#[link] extern "C" {}` of another target's branch still
+    // reaches here (root, network, bsd, rt); the collector would have to record the extern
+    // blocks it keeps to tell them apart. The `cfg(..)` of `#[link(.., cfg(..))]` is honoured.
+    for it in &f.ast.items {
+        let active = match &it.kind {
+            // an extern block without items: its own #[cfg]s decide, as for any item
+            crate::ast::ItemKind::ForeignMod(r) if f.ast.row(*r).items.is_empty() => crate::cfg::active(src, f.ast.list(it.attrs), cfg),
+            crate::ast::ItemKind::ForeignMod(r) => f.ast.list(f.ast.row(*r).items).iter().any(|si| prog.item_defs.contains_key(&(fi as u32, si.0))),
+            _ => false,
+        };
+        if !active {
+            continue;
+        }
+        for a in crate::cfg::expand_cfg_attr_list(src, f.ast.list(it.attrs), cfg) {
+            if a.toks.hi <= a.toks.lo || f.tok_text(a.toks.lo) != "link" {
                 continue;
             }
-            for a in crate::cfg::expand_cfg_attr_list(src, f.ast.list(it.attrs), cfg) {
-                if a.toks.hi <= a.toks.lo || f.tok_text(a.toks.lo) != "link" {
+            let mut name = String::new();
+            let mut fw = false;
+            let mut holds = true;
+            let mut k = a.toks.lo;
+            while k + 2 < a.toks.hi {
+                if f.tok_text(k + 1) == "=" {
+                    let v = f.tok_text(k + 2).trim_matches('"').to_string();
+                    match f.tok_text(k) {
+                        "name" => name = v,
+                        "kind" => fw = v == "framework",
+                        _ => {}
+                    }
+                } else if f.tok_text(k) == "cfg" && f.tok_text(k + 1) == "(" {
+                    // `#[link(name = "x", cfg(pred))]` (link_cfg): the library only when
+                    // the predicate holds (libc's crt-static variants)
+                    let mut depth = 0;
+                    let mut end = k + 1;
+                    while end < a.toks.hi {
+                        match f.tok_text(end) { "(" => depth += 1, ")" => { depth -= 1; if depth == 0 { break; } } _ => {} }
+                        end += 1;
+                    }
+                    holds &= crate::cfg::eval_tokens(src, k as usize + 2, end as usize, cfg);
+                    k = end;
                     continue;
                 }
-                let mut name = String::new();
-                let mut fw = false;
-                let mut holds = true;
-                let mut k = a.toks.lo;
-                while k + 2 < a.toks.hi {
-                    if f.tok_text(k + 1) == "=" {
-                        let v = f.tok_text(k + 2).trim_matches('"').to_string();
-                        match f.tok_text(k) {
-                            "name" => name = v,
-                            "kind" => fw = v == "framework",
-                            _ => {}
-                        }
-                    } else if f.tok_text(k) == "cfg" && f.tok_text(k + 1) == "(" {
-                        // `#[link(name = "x", cfg(pred))]` (link_cfg): the library only when
-                        // the predicate holds (libc's crt-static variants)
-                        let mut depth = 0;
-                        let mut end = k + 1;
-                        while end < a.toks.hi {
-                            match f.tok_text(end) { "(" => depth += 1, ")" => { depth -= 1; if depth == 0 { break; } } _ => {} }
-                            end += 1;
-                        }
-                        holds &= crate::cfg::eval_tokens(src, k as usize + 2, end as usize, cfg);
-                        k = end;
-                        continue;
-                    }
-                    k += 1;
-                }
-                if link_trace() {
-                    let item_attrs: Vec<String> = f.ast.list(it.attrs).iter().map(|x| (x.toks.lo..x.toks.hi).map(|t| f.tok_text(t)).collect::<Vec<_>>().join(" ")).collect();
-                    eprintln!("relax link: {} holds={} in {} (item attrs {:?})", name, holds, prog.file_paths[fi], item_attrs);
-                }
-                if holds && !name.is_empty() && !out.iter().any(|l| l.0 == name && l.1 == fw) {
-                    out.push((name, fw));
-                }
+                k += 1;
+            }
+            if link_trace() {
+                let item_attrs: Vec<String> = f.ast.list(it.attrs).iter().map(|x| (x.toks.lo..x.toks.hi).map(|t| f.tok_text(t)).collect::<Vec<_>>().join(" ")).collect();
+                eprintln!("relax link: {} holds={} in {} (item attrs {:?})", name, holds, prog.file_paths[fi], item_attrs);
+            }
+            if holds && !name.is_empty() && !out.iter().any(|l| l.0 == name && l.1 == fw) {
+                out.push((name, fw));
             }
         }
     }
-    out
 }
 
 /// The shortest `lib<name>.so.<N>` in the usual library dirs.
@@ -5441,16 +5476,16 @@ pub(crate) extern "C" fn relax_self_spawn() {
 /// The cache of a check that records its collected image, opened before the bodies with the
 /// program's snapshot taken then (Cache::preserve_collected_boot): record_check_front encodes it, so
 /// the image holds no type the bodies made (the next check makes the ones it needs again).
-fn check_boot_cache(u: &mut Unit, options: &crate::options::Options) -> Option<crate::cache::Cache> {
+fn check_boot_cache(u: &mut Unit, options: &crate::options::Options, collected: Option<&crate::cache::CollectedCache>) -> Option<crate::cache::Cache> {
     if !front_recordable() || !CHECK_RECORDS_COLLECTED.load(Ordering::Relaxed) { return None; }
     let mode = crate::cache::mode_from_env(options)?;
-    let mut c = crate::cache::Cache::open_collected(u, mode, None).ok()?;
+    let mut c = crate::cache::Cache::open_collected(u, mode, collected).ok()?;
     c.preserve_collected_boot(&u.prog, &u.tcx);
     verbose!("relax check: boot snapshot of {} types for the collected image", u.tcx.tys.len());
     Some(c)
 }
 
-fn record_check_front(u: &mut Unit, options: &crate::options::Options, boot: Option<crate::cache::Cache>) {
+fn record_check_front(u: &mut Unit, options: &crate::options::Options, boot: Option<crate::cache::Cache>, collected_cache: Option<&crate::cache::CollectedCache>) {
     if !front_recordable() { return; }
     // the loader's front graph write runs on its own thread from load finish: a check ends
     // sooner than a run's first present, so it waits for that write here (else the process
@@ -5464,12 +5499,13 @@ fn record_check_front(u: &mut Unit, options: &crate::options::Options, boot: Opt
     }
     let Some(mode) = crate::cache::mode_from_env(options) else { return };
     let t = Instant::now();
-    let mut c = match boot.map(Ok).unwrap_or_else(|| crate::cache::Cache::open_collected(u, mode, None)) {
+    let mut c = match boot.map(Ok).unwrap_or_else(|| crate::cache::Cache::open_collected(u, mode, collected_cache)) {
         Ok(c) => c,
         Err(e) => { verbose!("relax check: front images not written: {}", e); return; }
     };
     let (n, _) = push_front_images(&u.prog, &mut c, &|| false);
     c.record_front_crates(&u.prog);
+    c.record_link_meta(&u.prog);
     let written = match c.spill_take() {
         Some(s) => s.write().map(|_| ()),
         None => Ok(()),
@@ -5674,7 +5710,7 @@ fn record_collected(up: *mut Unit, wait: bool, imaged_files: usize, crates_left:
             let stop = || crate::owner::request_waiting();
             if let Some(c) = u.cache.as_mut() {
                 let (_, all_taken) = push_front_images(&u.prog, c, &stop);
-                left = !(all_taken && c.record_front_crates_until(&u.prog, &stop));
+                left = !(all_taken && c.record_front_crates_until(&u.prog, &stop) && c.record_link_meta_until(&u.prog, &stop));
                 late_spill = c.spill_take();
                 if !left { imaged = u.prog.files.len(); }
             }
@@ -5735,11 +5771,28 @@ fn record_collected(up: *mut Unit, wait: bool, imaged_files: usize, crates_left:
             let Some(written) = crate::cache::Cache::commit_collected(report, dest, payload, &|| false) else { return };
             COLLECTED_CURRENT.store(true, Ordering::Relaxed);
             crate::zone_alloc::kept_with(|| *COLLECTED_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(written.clone())));
+            // Tell settle_rebuild that the collected store already holds this program (only
+            // interners may grow later, which replace() tops up in place), so settle_rebuild does
+            // not re-encode and overwrite the compact boot graph with post-boot interned types.
+            if jit::front_epoch() == epoch {
+                let read = jit::front_read("cache collected remember");
+                if jit::front_epoch() == epoch {
+                    let (prog, tcx) = read.unit(up);
+                    jit::settle_rebuild::remember_restored(prog, tcx);
+                }
+            }
             true
         }
         crate::cache::CollectedRecord::Current => {
             MID_COLLECTED_TRIED.store(true, Ordering::Relaxed);
             COLLECTED_CURRENT.store(true, Ordering::Relaxed);
+            if jit::front_epoch() == epoch {
+                let read = jit::front_read("cache collected remember");
+                if jit::front_epoch() == epoch {
+                    let (prog, tcx) = read.unit(up);
+                    jit::settle_rebuild::remember_restored(prog, tcx);
+                }
+            }
             true
         }
         crate::cache::CollectedRecord::Yielded => {
@@ -5893,7 +5946,7 @@ fn mid_flush(wait: bool) -> Option<(usize, usize)> {
             probe.tick("front images");
             let stop = || { probe.tick("crate records"); quit_write_gives_way() };
             // (front images left for a later write: a request waits, the crate records wait too)
-            let complete = all_taken && c.record_front_crates_until(&u.prog, &stop);
+            let complete = all_taken && c.record_front_crates_until(&u.prog, &stop) && c.record_link_meta_until(&u.prog, &stop);
             parts[2] = held.elapsed().as_secs_f64() * 1e3;
             yield_section("spill take");
             probe.tick("crate records");
@@ -5917,6 +5970,7 @@ fn mid_flush(wait: bool) -> Option<(usize, usize)> {
         Some(s) => s.write().ok()?,
         None => 0,
     };
+    if n > 0 { crate::cache::retire_replaced_unused_in_use(); }
     let spill_ms = t_spill.elapsed().as_secs_f64() * 1e3;
     if jit::FIRST_PRESENT.load(Ordering::Acquire) && !FRONT_REPORTED.swap(true, Ordering::Relaxed) {
         if let Some(s) = crate::front::summary() { verbose!("{} (after the first present)", s); }
@@ -6039,6 +6093,7 @@ fn summary_inner(why: &str) {
                 if front_recordable() {
                     push_front_images(&u.prog, c, &|| false);
                     c.record_front_crates(&u.prog);
+                    c.record_link_meta(&u.prog);
                 }
                 exit_mark("front images");
                 let t = std::time::Instant::now();
@@ -6517,13 +6572,14 @@ pub fn workspace_dir() -> String {
 #[cfg(test)]
 mod check_eager_tests {
     #[test]
-    fn a_one_shot_check_loads_eagerly_a_watch_session_and_a_run_plan() {
-        let eager = super::check_loads_eagerly;
-        assert!(eager(true, false, None), "a one-shot check");
-        assert!(!eager(true, false, Some("0")), "the opt-out");
-        assert!(!eager(true, true, None) && !eager(true, true, Some("0")), "a watch session plans");
-        assert!(eager(true, true, Some("1")), "a watch session asked to load eagerly");
-        assert!(!eager(false, false, None) && !eager(false, false, Some("1")), "a run plans");
+    fn one_shot_check_and_run_load_eagerly_while_watch_and_lazy_opt_ins_plan() {
+        let eager = super::loads_eagerly;
+        assert!(eager(false, None, false, false), "ordinary check and run unify on eager parsing");
+        assert!(!eager(false, Some("0"), false, false), "RELAX_CHECK_EAGER=0 opts out to planning");
+        assert!(!eager(true, None, false, false) && !eager(true, Some("0"), false, false), "a watch session plans");
+        assert!(eager(true, Some("1"), false, false), "a watch session asked to load eagerly");
+        assert!(!eager(false, None, true, false) && !eager(false, Some("1"), true, false), "RELAX_LAZY_VERIFY keeps planning");
+        assert!(!eager(false, None, false, true) && !eager(false, Some("1"), false, true), "RELAX_LAZY_DEFER keeps planning");
     }
 }
 
