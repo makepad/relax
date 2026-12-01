@@ -76,6 +76,9 @@ pub fn ahead_o3_line() -> Option<String> {
     })
 }
 
+/// Minimum interval between pressure-triggered memo/settle reclamations when `ahead_o3_ram_full` trips.
+pub(super) const AHEAD_O3_RECLAIM_NS: u64 = 3_000_000_000;
+
 /// What run-ahead O3 has found and done in one unit.
 #[derive(Default)]
 pub(super) struct AheadO3 {
@@ -84,6 +87,8 @@ pub(super) struct AheadO3 {
     /// application's other reachable fns (a loop or AHEAD_O3_BIG_INSTS), [2] its small ones
     pub(super) queues: [std::collections::VecDeque<u32>; 3],
     pub(super) seen: std::collections::HashSet<u32>,
+    /// slots currently popped and being built by run-ahead O3 threads
+    pub(super) working: std::collections::HashSet<u32>,
     /// slots whose first code its threads are building
     pub(super) first_code: std::collections::HashSet<u32>,
     /// stand-ins no call has taken yet: the code, and the patch epoch it was built in
@@ -92,12 +97,42 @@ pub(super) struct AheadO3 {
     pub(super) later: Vec<(u32, usize)>,
     /// the next slot the scan looks at
     pub(super) scan: usize,
-    /// the resident set when it began
+    /// the resident set when it began (ratchets downward after settles)
     pub(super) rss_base: u64,
+    /// the resident set after the most recent settle (re-anchors after each settle completes)
+    pub(super) settled_rss: u64,
+    /// last observed `crate::run::settle_completed()` sequence number
+    pub(super) last_settle_seq: u64,
+    /// wall_ns of the last RAM-pressure reclamation trigger
+    pub(super) last_reclaim_ns: u64,
+    /// `AO_COMPILED + AO_CACHED` at the last idle reclamation trigger
+    pub(super) idle_settled: u64,
+    /// `(ahead_done, demand_and_tier_done, borrowck_checked, patch_epoch)` at the last `later` retry
+    pub(super) later_state: Option<(u64, u64, u64, u64)>,
     /// its thread runs
     pub(super) started: bool,
     /// stand-ins built, linked and used at the last report of them
     pub(super) reported: u64,
+}
+
+/// Slots currently queued or actively being compiled by run-ahead O3 for `up`, so `SettleSweep`
+/// keeps their RIR (and transitive `rir_refs`) pinned until their batch completes.
+pub(super) fn ahead_o3_pinned_slots(up: *mut Unit) -> Vec<u32> {
+    if !ahead_o3_found_work() {
+        return Vec::new();
+    }
+    let g = AHEAD_O3.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = g.as_ref().filter(|a| a.unit == up as usize) else {
+        return Vec::new();
+    };
+    let cap = a.working.len() + a.first_code.len() + a.queues.iter().map(|q| q.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(cap);
+    out.extend(a.working.iter().copied());
+    out.extend(a.first_code.iter().copied());
+    for q in &a.queues {
+        out.extend(q.iter().copied());
+    }
+    out
 }
 
 pub(super) fn with_ahead_o3<R>(up: *mut Unit, f: impl FnOnce(&mut AheadO3) -> R) -> R {
@@ -126,23 +161,62 @@ pub(super) fn ahead_o3_busy(mine: usize) -> bool {
         || queue::counts()[2] != 0 || TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).len() > mine
 }
 
+/// Race-free version of [`ahead_o3_busy`] for `ahead_o3_thread`: reads `AHEAD_O3_ACTIVE` while
+/// holding `TIER_ACTIVE`, so another ahead worker incrementing `AHEAD_O3_ACTIVE` and pushing to
+/// `TIER_ACTIVE` cannot cause a spurious yield.
+pub(super) fn ahead_o3_busy_now() -> bool {
+    if startup_phase() && !past_startup() || DEMAND_COMPILES.load(Ordering::SeqCst) != 0
+        || wall_ns().saturating_sub(DEMAND_LAST.load(Ordering::SeqCst)) < AHEAD_O3_IDLE_NS
+        || PATCH_OPEN.load(Ordering::SeqCst) || RELOADING.load(Ordering::SeqCst) != 0
+        || queue::counts()[2] != 0
+    {
+        return true;
+    }
+    let active = TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    active > AHEAD_O3_ACTIVE.load(Ordering::SeqCst)
+}
+
 /// How long a look at the process's CPU time spans at least.
 pub(super) const AHEAD_O3_LOAD_NS: u64 = 20_000_000;
 
-/// Whether the rest of the process is using the processor: its CPU time without that of run-ahead
-/// O3's threads and of the compiler's owner (`own`), over the last span of at least
+/// Thread names owned by Relax's own compiler/runtime background machinery (not foreground app
+/// UI/render/worker threads): matches `inspect::instrument::runtime_name` plus check/restart helpers.
+pub(super) fn is_runtime_thread_name(name: &str) -> bool {
+    name.starts_with("run-")
+        || name.starts_with("gandalf")
+        || name.starts_with("makepad-remote")
+        || name == "test-deps-check"
+        || name == "resume-restart"
+}
+
+/// Per-thread classification and last observed CPU time (ns) for [`AheadLoad`].
+#[derive(Clone, Copy)]
+pub(super) struct SeenThread {
+    pub(super) id: u64,
+    pub(super) program: bool,
+    pub(super) looks: u8,
+    pub(super) cpu: u64,
+}
+
+/// Whether the rest of the process (foreground application threads, excluding Relax's own runtime
+/// and background compiler threads) is using the processor over the last span of at least
 /// AHEAD_O3_LOAD_NS. Builds beside a program that computes slowed it (a benchmark's steady frames
 /// by a seventh, on a 16-core box), so every thread waits for it to idle.
 pub(super) struct AheadLoad {
     /// wall, process CPU and own CPU time where the span began
     pub(super) from: (u64, u64, u64),
     pub(super) busy: bool,
+    /// monotonically accumulated CPU (ns) of non-runtime (program) threads across live samples
+    pub(super) program_cpu: u64,
+    /// threads seen at the last sample, sorted by OS thread id
+    pub(super) seen: Vec<SeenThread>,
+    pub(super) seeded: bool,
 }
 
 impl AheadLoad {
     /// Nothing is known before a first span has passed.
     pub(super) fn new(wall: u64, process: u64, own: u64) -> Self {
-        AheadLoad { from: (wall, process, own), busy: true }
+        AheadLoad { from: (wall, process, own), busy: true, program_cpu: 0, seen: Vec::new(), seeded: false }
     }
 
     /// Busy: over three fifths of one core's time went elsewhere.
@@ -155,21 +229,66 @@ impl AheadLoad {
         }
         self.busy
     }
-}
 
-/// The CPU time of run-ahead O3's threads and of the compiler's owner, which serves their
-/// requests: read from the threads' clocks, so a build still under way counts as it runs. (What
-/// the owner does for the program shows as a compile or a tier-up: ahead_o3_busy.)
-pub(super) fn ahead_o3_own_cpu() -> u64 {
-    let mut ids = AHEAD_O3_TIDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    ids.push(owner::owner_tid());
-    let mut sum = 0;
-    crate::inspect::threads::each_thread(|id, _, cpu| {
-        if ids.contains(&id) {
-            sum += cpu().unwrap_or(0);
+    /// Updates program-thread CPU directly from an iterator of `(os_id, name_fn, cpu_fn)` without
+    /// touching busy compiler/runtime threads' clocks (eliminating cross-core skew between
+    /// `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)` and per-thread clocks, and excluding `run-*` /
+    /// `gandalf*` background threads like `run-settle-spill`, `run-cache-write`, `run-jit-*`,
+    /// `run-app-check`, and `run-solver-free`).
+    pub(super) fn sample_threads_with(
+        &mut self,
+        wall: u64,
+        owner_tid: u64,
+        ahead_tids: &[u64],
+        visit: impl FnOnce(&mut dyn FnMut(u64, &dyn Fn() -> String, &dyn Fn() -> Option<u64>)),
+    ) -> bool {
+        let pid = std::process::id() as u64;
+        let last = &self.seen;
+        let mut next = Vec::with_capacity(last.len().max(16));
+        let mut delta = 0u64;
+        let seeded = self.seeded;
+        visit(&mut |id, name, cpu| {
+            let was = last.binary_search_by_key(&id, |s| s.id).ok().map(|i| last[i]);
+            let (program, looks) = match was {
+                Some(s) if s.looks >= 2 => (s.program, s.looks),
+                _ => {
+                    // Main thread on Linux has os_id == pid; never classify it as runtime.
+                    let is_runtime = id != pid
+                        && (id == owner_tid
+                            || ahead_tids.contains(&id)
+                            || is_runtime_thread_name(&name()));
+                    (!is_runtime, was.map_or(1, |s| s.looks + 1))
+                }
+            };
+            let prev_cpu = was.map_or(0, |s| s.cpu);
+            let now_cpu = if program { cpu().unwrap_or(prev_cpu) } else { 0 };
+            if seeded && program {
+                delta = delta.saturating_add(now_cpu.saturating_sub(prev_cpu));
+            }
+            next.push(SeenThread { id, program, looks, cpu: now_cpu });
+        });
+        next.sort_unstable_by_key(|s| s.id);
+        self.seen = next;
+        if !seeded {
+            self.seeded = true;
+            self.from = (wall, 0, 0);
+            self.program_cpu = 0;
+            self.busy = true;
+            return true;
         }
-    });
-    sum
+        self.program_cpu = self.program_cpu.saturating_add(delta);
+        self.sample(wall, self.program_cpu, 0)
+    }
+
+    /// Samples a concrete snapshot of `(os_id, thread_name, cpu_ns)` (unit tests).
+    #[cfg(test)]
+    pub(super) fn sample_thread_list(&mut self, wall: u64, threads: &[(u64, &str, u64)], owner_tid: u64, ahead_tids: &[u64]) -> bool {
+        self.sample_threads_with(wall, owner_tid, ahead_tids, |f| {
+            for &(id, name, cpu) in threads {
+                f(id, &|| name.to_string(), &|| Some(cpu));
+            }
+        })
+    }
 }
 
 /// Samples the shared monitor once a span has passed (one thread at a time; the others take what
@@ -179,19 +298,33 @@ pub(super) fn ahead_o3_foreground_busy() -> bool {
         let wall = wall_ns();
         if g.as_ref().is_none_or(|l| wall.saturating_sub(l.from.0) >= AHEAD_O3_LOAD_NS) {
             crate::zone_alloc::kept_with(|| {
-                let (own, process) = (ahead_o3_own_cpu(), crate::first_frame::process_cpu_ns());
-                let load = g.get_or_insert_with(|| AheadLoad::new(wall, process, own));
-                AHEAD_O3_FG_BUSY.store(load.sample(wall, process, own), Ordering::Relaxed);
+                let ahead_tids = AHEAD_O3_TIDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let owner_tid = owner::owner_tid();
+                let load = g.get_or_insert_with(|| AheadLoad::new(wall, 0, 0));
+                let busy = load.sample_threads_with(wall, owner_tid, &ahead_tids, |f| {
+                    crate::inspect::threads::each_thread(|id, name, cpu| f(id, name, cpu));
+                });
+                AHEAD_O3_FG_BUSY.store(busy, Ordering::Relaxed);
             });
         }
     }
     AHEAD_O3_FG_BUSY.load(Ordering::Relaxed)
 }
 
-/// Whether the resident set has grown by what a machine of `ram` bytes allows it
+/// Whether the resident set has grown by what a machine of `ram` bytes allows between settles
 /// (compile_settle_growth, the whole-program compile's own bound).
 pub(super) fn ahead_o3_ram_full(base: u64, now: u64, ram: u64) -> bool {
     now.saturating_sub(base) > compile_settle_growth(ram)
+}
+
+/// Hard RAM ceiling for run-ahead O3: pause background speculative builds only if, even after
+/// periodic settles and memo eviction, resident memory grew past the machine's hard headroom
+/// `(ram / 6).clamp(1536 MB, 4096 MB)` above `base` or exceeded half of physical RAM.
+pub(super) fn ahead_o3_hard_ram_full(base: u64, now: u64, ram: u64) -> bool {
+    let hard_growth = (ram / 6).clamp(1536 << 20, 4096 << 20);
+    let over_growth = now.saturating_sub(base) > hard_growth;
+    let over_total = ram > 0 && now > ram / 2;
+    over_growth || over_total
 }
 
 impl Unit {
@@ -299,12 +432,14 @@ pub(super) enum AheadStep {
     Later,
     /// its first code, for the first call to install
     Compile,
+    /// small non-looping fn in queue 1: defer to queue 2 behind larger / looping fns
+    DeferSmall,
     /// its stand-in
     Build,
 }
 
 /// Slot `id`'s step (a publish).
-pub(super) unsafe fn ahead_o3_step(up: *mut Unit, id: u32) -> AheadStep {
+pub(super) unsafe fn ahead_o3_step(up: *mut Unit, id: u32, queue: usize) -> AheadStep {
     let u = &*up;
     let f = &u.fns[id as usize];
     if u.tier1.is_none() || f.compiled || f.o3.load(Ordering::Relaxed) || u.ahead_o3_never(id) || u.forward_of(id).is_some() {
@@ -326,6 +461,9 @@ pub(super) unsafe fn ahead_o3_step(up: *mut Unit, id: u32) -> AheadStep {
     if with_ahead_o3(up, |a| a.standins.contains_key(&id)) {
         return AheadStep::Skip;
     }
+    if queue == 1 && f.rir.as_ref().is_some_and(|r| !ahead_o3_computes(r)) {
+        return AheadStep::DeferSmall;
+    }
     AheadStep::Build
 }
 
@@ -342,11 +480,12 @@ pub(super) fn ahead_o3_computes(rir: &relax_backend::rir::Func) -> bool {
 /// One candidate of queue `queue`, taken a step here (off the owner): its first code, or its
 /// stand-in. A small fn of the second queue moves to the third once its body says so.
 pub(super) unsafe fn ahead_o3_item(up: *mut Unit, id: u32, queue: usize) {
-    match owner::publish(|| ahead_o3_step(up, id)) {
+    match owner::publish(|| ahead_o3_step(up, id, queue)) {
         AheadStep::Skip => {}
         // (looked at again once the queues are empty and a wait has passed: a verdict that is
         // still coming kept these threads asking the owner for it without a pause)
         AheadStep::Later => with_ahead_o3(up, |a| a.later.push((id, queue))),
+        AheadStep::DeferSmall => with_ahead_o3(up, |a| a.queues[2].push_back(id)),
         AheadStep::Compile | AheadStep::Cached => {
             // (marked: split_begin and split_finish leave the code for the first call)
             with_ahead_o3(up, |a| a.first_code.insert(id));
@@ -359,10 +498,6 @@ pub(super) unsafe fn ahead_o3_item(up: *mut Unit, id: u32, queue: usize) {
             }
         }
         AheadStep::Build => {
-            if queue == 1 && owner::publish(|| (&*up).fns[id as usize].rir.as_ref().is_some_and(|r| !ahead_o3_computes(r))) {
-                with_ahead_o3(up, |a| a.queues[2].push_back(id));
-                return;
-            }
             let _standin = StandinBuild::on();
             let _active = Counted::on(&AHEAD_O3_ACTIVE);
             if compile_tier1(up, id) {
@@ -459,7 +594,8 @@ pub(super) unsafe fn ahead_o3_first_call(up: *mut Unit, id: u32, code: u64) -> u
     at
 }
 
-/// Queues again what could not be taken yet.
+/// Queues again what could not be taken yet (used by `test_hooks`).
+#[cfg(test)]
 pub(super) fn ahead_o3_retry(up: *mut Unit) {
     with_ahead_o3(up, |a| {
         for (id, queue) in std::mem::take(&mut a.later) {
@@ -468,9 +604,74 @@ pub(super) fn ahead_o3_retry(up: *mut Unit) {
     });
 }
 
-/// The next candidate, most urgent queue first.
+/// Removes `id` from `AheadO3::working` when a worker finishes (or unwinds from) an ahead item.
+pub(super) struct AheadWorking(pub(super) *mut Unit, pub(super) u32);
+
+impl Drop for AheadWorking {
+    fn drop(&mut self) {
+        with_ahead_o3(self.0, |a| { a.working.remove(&self.1); });
+    }
+}
+
+/// The next candidate, most urgent queue first (used by `test_hooks`).
+#[cfg(test)]
 pub(super) fn ahead_o3_pop(up: *mut Unit) -> Option<(u32, usize)> {
     with_ahead_o3(up, |a| (0..a.queues.len()).find_map(|q| a.queues[q].pop_front().map(|id| (id, q))))
+}
+
+/// The next candidate, most urgent queue first, atomically pinned in `AheadO3::working`.
+pub(super) fn ahead_o3_pop_working(up: *mut Unit) -> Option<(u32, usize, AheadWorking)> {
+    with_ahead_o3(up, |a| {
+        let (id, q) = (0..a.queues.len()).find_map(|q| a.queues[q].pop_front().map(|id| (id, q)))?;
+        a.working.insert(id);
+        Some((id, q, AheadWorking(up, id)))
+    })
+}
+
+/// Evicts heavy O3 compile memos when run-ahead O3 reaches idle and no regular tier-ups are
+/// queued or active. Returns true if memos were dropped or a settle was requested.
+pub(super) fn ahead_o3_on_idle(up: *mut Unit) -> bool {
+    if !queue::tiers().is_empty() || !TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return false;
+    }
+    let freed = evict_idle_compile_memos();
+    let done = AHEAD_O3_STATS[AO_COMPILED].load(Ordering::Relaxed) + AHEAD_O3_STATS[AO_CACHED].load(Ordering::Relaxed);
+    let progressed = with_ahead_o3(up, |a| std::mem::replace(&mut a.idle_settled, done) != done);
+    if freed > 0 || progressed {
+        crate::zone_alloc::burst_trim();
+        crate::zone_alloc::slots_trim();
+        crate::memstat::trim();
+        crate::run::settle();
+        true
+    } else {
+        false
+    }
+}
+
+/// Rate-limited active memory reclamation during run-ahead O3 (at most once per
+/// [`AHEAD_O3_RECLAIM_NS`]): triggers `SettleSweep` + allocator trims to keep working set tight;
+/// when `evict_memos` is true (hard RAM pressure), also drops compile memos before pausing.
+pub(super) fn ahead_o3_reclaim_pressure(up: *mut Unit, evict_memos: bool) -> bool {
+    let now = wall_ns();
+    let due = with_ahead_o3(up, |a| {
+        if now.saturating_sub(a.last_reclaim_ns) >= AHEAD_O3_RECLAIM_NS {
+            a.last_reclaim_ns = now;
+            true
+        } else {
+            false
+        }
+    });
+    if !due {
+        return false;
+    }
+    if evict_memos {
+        evict_idle_compile_memos();
+    }
+    crate::zone_alloc::burst_trim();
+    crate::zone_alloc::slots_trim();
+    crate::memstat::trim();
+    crate::run::settle();
+    true
 }
 
 /// The O3 worker's tick: starts run-ahead O3's threads once the foreground is quiet after
@@ -489,6 +690,9 @@ pub(super) unsafe fn ahead_o3_tick(up: *mut Unit) {
     if ahead_o3_busy(0) || with_ahead_o3(up, |a| std::mem::replace(&mut a.started, true)) {
         return;
     }
+    // Trigger a settle as run-ahead begins so cold startup RIR / type-side state clears rather
+    // than pinning `rss_base` high and stacking `--ahead` growth on top of a pre-settle peak.
+    crate::run::settle();
     let width = ahead_o3_width(makepad_cpu_budget::cores() as usize, unit_session(up).runtime.ahead_threads);
     AHEAD_O3_SINCE.store(wall_ns(), Ordering::Relaxed);
     let unit = up as usize;
@@ -526,7 +730,7 @@ pub(super) unsafe fn ahead_o3_thread(up: *mut Unit) {
     // (this thread's last look found the memory bound)
     let mut full = false;
     while !stopped() {
-        if ahead_o3_foreground_busy() || ahead_o3_busy(AHEAD_O3_ACTIVE.load(Ordering::SeqCst)) {
+        if ahead_o3_foreground_busy() || ahead_o3_busy_now() {
             if !AHEAD_O3_GAVE_WAY.swap(true, Ordering::Relaxed) {
                 AHEAD_O3_STATS[AO_YIELDS].fetch_add(1, Ordering::Relaxed);
             }
@@ -534,19 +738,48 @@ pub(super) unsafe fn ahead_o3_thread(up: *mut Unit) {
             continue;
         }
         AHEAD_O3_GAVE_WAY.store(false, Ordering::Relaxed);
-        let base = with_ahead_o3(up, |a| a.rss_base);
-        if ahead_o3_ram_full(base, crate::memstat::resident(), crate::stack::physical_memory() as u64) {
-            if !std::mem::replace(&mut full, true) {
-                AHEAD_O3_STATS[AO_PAUSED_RAM].fetch_add(1, Ordering::Relaxed);
+        let now_rss = crate::memstat::resident();
+        let settle_seq = crate::run::settle_completed();
+        // Ratchet `rss_base` down whenever a settle/trim lowers the resident set, and re-anchor
+        // `settled_rss` after each completed settle so periodic settles keep working set tight
+        // without freezing `--ahead` when permanent JIT code legitimately grows.
+        let (base, settled_rss) = with_ahead_o3(up, |a| {
+            if a.last_settle_seq != settle_seq {
+                a.last_settle_seq = settle_seq;
+                if now_rss > 0 {
+                    a.settled_rss = now_rss;
+                }
             }
-            std::thread::sleep(W0_IDLE);
-            continue;
+            if now_rss > 0 {
+                if a.rss_base == 0 || now_rss < a.rss_base {
+                    a.rss_base = now_rss;
+                }
+                if a.settled_rss == 0 || now_rss < a.settled_rss {
+                    a.settled_rss = now_rss;
+                }
+            }
+            (a.rss_base, a.settled_rss)
+        });
+        let ram = crate::stack::physical_memory() as u64;
+        if ahead_o3_ram_full(settled_rss, now_rss, ram) {
+            ahead_o3_reclaim_pressure(up, false);
+        }
+        if ahead_o3_hard_ram_full(base, now_rss, ram) {
+            let reclaimed = ahead_o3_reclaim_pressure(up, true);
+            let after_rss = if reclaimed { crate::memstat::resident() } else { now_rss };
+            if ahead_o3_hard_ram_full(base, after_rss, ram) {
+                if !std::mem::replace(&mut full, true) {
+                    AHEAD_O3_STATS[AO_PAUSED_RAM].fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::sleep(W0_IDLE);
+                continue;
+            }
         }
         full = false;
         let job = compile_job();
         // (counted before the pop: another thread that finds the queues empty sees the item)
         let working = Counted::on(&AHEAD_O3_WORKING);
-        if let Some((id, queue)) = ahead_o3_pop(up) {
+        if let Some((id, queue, _pin)) = ahead_o3_pop_working(up) {
             // a build that fails here is a slot left to the ordinary tiers
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ahead_o3_item(up, id, queue)));
             continue;
@@ -554,17 +787,48 @@ pub(super) unsafe fn ahead_o3_thread(up: *mut Unit) {
         drop(working);
         if wall_ns() < AHEAD_O3_NEXT_SCAN.load(Ordering::SeqCst) || AHEAD_O3_SCANNING.swap(true, Ordering::SeqCst) {
             drop(job);
-            std::thread::sleep(if AHEAD_O3_WORKING.load(Ordering::SeqCst) != 0 { AHEAD_O3_WAIT } else { TIER1_POLL });
+            let active_work = AHEAD_O3_WORKING.load(Ordering::SeqCst) != 0 || AHEAD_O3_SCANNING.load(Ordering::SeqCst);
+            std::thread::sleep(if active_work { AHEAD_O3_WAIT } else { TIER1_POLL });
             continue;
         }
-        let more = owner::publish(|| with_ahead_o3(up, |a| (&*up).ahead_o3_scan(a)));
-        // a whole pass, every item done and nothing left: the threads wait, then look again at
-        // what could not be taken and for what has run since
+        let retry_state = (
+            AHEAD_O3_STATS[AO_COMPILED].load(Ordering::Relaxed) + AHEAD_O3_STATS[AO_CACHED].load(Ordering::Relaxed),
+            COMPILED_FNS.load(Ordering::Relaxed) + TIER1_INSTALLS.load(Ordering::Relaxed),
+            crate::borrowck::lazy::checked(),
+            PATCH_EPOCH.load(Ordering::Relaxed),
+        );
+        let more = owner::publish(|| with_ahead_o3(up, |a| {
+            // Wake parked `a.later` items whenever new verdicts, builds, or patches arrived.
+            if !a.later.is_empty() && a.later_state != Some(retry_state) {
+                a.later_state = Some(retry_state);
+                for (id, queue) in std::mem::take(&mut a.later) {
+                    a.queues[queue].push_back(id);
+                }
+            }
+            (&*up).ahead_o3_scan(a)
+        }));
+        // a whole pass, every item done and nothing left: drain retryable `a.later` items when
+        // anything progressed, otherwise report idle and reclaim compile memos + uncalled ahead
+        // RIRs cleanly (leaving still-blocked `a.later` items parked off `a.queues` so
+        // `SettleSweep` does not keep thousands of transitive callees pinned while idle).
         let idle = !more && AHEAD_O3_WORKING.load(Ordering::SeqCst) == 0 && with_ahead_o3(up, |a| a.queues.iter().all(|q| q.is_empty()));
         if idle {
-            ahead_o3_report(up);
-            ahead_o3_retry(up);
-            AHEAD_O3_NEXT_SCAN.store(wall_ns() + W0_IDLE.as_nanos() as u64, Ordering::SeqCst);
+            let requeued = with_ahead_o3(up, |a| {
+                if !a.later.is_empty() && a.later_state != Some(retry_state) {
+                    a.later_state = Some(retry_state);
+                    for (id, queue) in std::mem::take(&mut a.later) {
+                        a.queues[queue].push_back(id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if !requeued {
+                ahead_o3_report(up);
+                ahead_o3_on_idle(up);
+                AHEAD_O3_NEXT_SCAN.store(wall_ns() + W0_IDLE.as_nanos() as u64, Ordering::SeqCst);
+            }
         }
         AHEAD_O3_SCANNING.store(false, Ordering::SeqCst);
     }

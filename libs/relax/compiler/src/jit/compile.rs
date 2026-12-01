@@ -1364,11 +1364,12 @@ pub(super) fn shrink_rir(f: &mut relax_backend::rir::Func) {
     trim(&mut f.nocapture);
 }
 
-/// How far a whole-program compile (check.rs compile_all) may grow between its settles on a
-/// machine with `ram` bytes of memory: a twentieth of it, from 512 MB (a settle every few
-/// hundred MB costs rebuilds) to the 3 GB large machines use.
+/// How far a whole-program compile (check.rs compile_all) or run-ahead O3 may grow between its
+/// settles on a machine with `ram` bytes of memory: a thirty-second of it, from 384 MB (a settle
+/// every few hundred MB costs rebuilds) to 1 GB so large developer machines also settle cleanly
+/// instead of letting 3 GB pile up per phase.
 pub fn compile_settle_growth(ram: u64) -> u64 {
-    (ram / 20).clamp(512 << 20, 3 << 30)
+    (ram / 32).clamp(384 << 20, 1024 << 20)
 }
 
 pub(super) fn freed_since(before: i64) -> u64 {
@@ -1382,6 +1383,16 @@ pub(super) fn freed_since(before: i64) -> u64 {
 /// `try_settle`): the readers that overlap without a gap in a big app stop at their next point.
 pub unsafe fn retire_type_side(up: *mut Unit) -> Option<(usize, usize)> {
     let _front = front_try_write()?;
+    Some((*up).tcx.retire_settled())
+}
+
+/// Like [`retire_type_side`], waiting up to `ms` for concurrent short `front_read`s to drain
+/// (pumping owner publishes while on the owner thread), and immediately giving way if a foreground
+/// `Program` request, a collected capture, or exit arrives.
+pub unsafe fn retire_type_side_unless(up: *mut Unit, ms: u64) -> Option<(usize, usize)> {
+    let _front = front_write_unless(ms, &|| {
+        owner::program_waiting() || crate::run::capture_running() || QUIT_SEEN.load(Ordering::Relaxed)
+    })?;
     Some((*up).tcx.retire_settled())
 }
 
@@ -1458,7 +1469,9 @@ impl SettleSweep {
                     // the O3 queue and the builds running: they and their known RIR inputs keep
                     // their RIR (each queued caller would check the shared callees again)
                     self.pinned = queue::tiers().iter().map(|x| x.0)
-                        .chain(TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().copied()).collect();
+                        .chain(TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().copied())
+                        .chain(ahead_o3_pinned_slots(up))
+                        .collect();
                     // aot: the slots whose callees are speculated after the burst keep their RIR until then
                     self.pinned.extend(AOT_DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|x| x.0 == up as usize).map(|x| x.1));
                     self.phase = SWEEP_SCAN;
@@ -1531,13 +1544,22 @@ impl SettleSweep {
                     self.phase = SWEEP_RIR;
                 }
                 SWEEP_RIR => {
-                    // what is queued or building at O3 now keeps its RIR as well
+                    // what is queued or building at O3 (or run-ahead O3) now keeps its RIR as well
                     self.pinned.extend(queue::tiers().iter().map(|x| x.0));
                     self.pinned.extend(TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
+                    self.pinned.extend(ahead_o3_pinned_slots(up));
+                    let ahead_active = ahead_o3_found_work();
                     let end = self.n.min(self.at.saturating_add(budget));
                     for id in self.at..end {
                         let f = &mut u.fns[id];
-                        if f.compiled && !f.inflight && !f.building && !self.pinned.contains(&(id as u32)) {
+                        // A non-ahead speculative baseline build without a held cache record still
+                        // relies on `f.rir.baseline` at install time (ready_code_locked); keep its
+                        // RIR until installed or expired by `expire_spec`. All other uncalled
+                        // lowered slots (ahead stand-ins, inline-only callees) can safely drop RIR
+                        // and rebuild on demand while preserving `calls` and `rir_refs`.
+                        let spec_needs_rir = !f.compiled && !ahead_active
+                            && f.spec.as_ref().is_some_and(|s| s.record && s.baseline && s.held.is_none());
+                        if !f.inflight && !f.building && !spec_needs_rir && !self.pinned.contains(&(id as u32)) {
                             // Arc snapshots remain valid even after the slot drops its ownership.
                             f.normal_rir = None;
                             f.lowering = None;
@@ -1561,7 +1583,7 @@ impl SettleSweep {
                     // current body.
                     while let Some(id) = self.bodies.pop() {
                         let f = &u.fns[id as usize];
-                        let drop = f.compiled && !f.inflight && !f.building && f.rir.is_none() && !self.pinned.contains(&id)
+                        let drop = !f.inflight && !f.building && f.rir.is_none() && !self.pinned.contains(&id)
                             && u.bodies.get(&id).is_some_and(|b| u.prog.def(b.def).file == b.file);
                         if drop {
                             if let Some(b) = u.bodies.remove(&id) { self.drops.retired_bodies.push(b); }
@@ -1582,7 +1604,7 @@ impl SettleSweep {
                         let (fns, pinned) = (&u.fns, &self.pinned);
                         let eligible = |id: u32| {
                             let f = &fns[id as usize];
-                            f.compiled && !f.inflight && f.rir.is_none() && !pinned.contains(&id)
+                            !f.inflight && !f.building && f.rir.is_none() && !pinned.contains(&id)
                         };
                         // Lcx itself is stack-scoped and already gone. These are its retained memo results.
                         u.coro_rir.retain_exclusive(|id, _| !eligible(*id));

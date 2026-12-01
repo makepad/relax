@@ -1984,6 +1984,10 @@ pub(super) struct PrepShared {
     /// the nounwind answers the preparation consulted: asked again when the entry is compared, so
     /// the build's recorded nounwind inputs are the ones a fresh preparation records
     pub(super) nounwind: Vec<(u32, bool)>,
+    /// approximate resident bytes held by this entry (metadata + unique `Prepared` raw/priced RIRs)
+    pub(super) bytes: u64,
+    /// monotonic access epoch (bumped on insert and cache hit for byte-bounded LRU eviction)
+    pub(super) touched: AtomicU64,
 }
 
 /// What a preparation reads beside its bodies: the live-patch epoch (a patch can change read-only
@@ -2039,27 +2043,249 @@ pub(super) fn stamp_of(slot: u32, a: &std::sync::Arc<relax_backend::rir::Func>) 
     s
 }
 
-pub(super) type CountedCopies = HashMap<u32, (std::sync::Weak<relax_backend::rir::Func>, std::sync::Arc<relax_backend::rir::Func>)>;
+pub(super) struct CountedEntry {
+    pub(super) base: std::sync::Weak<relax_backend::rir::Func>,
+    pub(super) copy: std::sync::Arc<relax_backend::rir::Func>,
+    pub(super) bytes: u64,
+    pub(super) touched: u64,
+}
+
+pub(super) type CountedCopies = HashMap<u32, CountedEntry>;
+
+/// Global resident-byte budget for `COUNTED_COPIES` (32 MiB).
+pub(super) const COUNTED_COPIES_CAP: u64 = 32 << 20;
+
+/// Global resident-byte cap for `PREP_SHARED`: `(ram / 128).clamp(64 MiB, 192 MiB)`
+/// (`128 MiB` on a 16 GB machine, max `192 MiB` on large machines).
+/// `override_mb = Some(0)` means unbounded (for A/B measurements).
+pub(super) fn prep_shared_cap_for(ram: u64, override_mb: Option<u64>) -> u64 {
+    match override_mb {
+        Some(0) => u64::MAX,
+        Some(mb) => mb.saturating_mul(1 << 20),
+        None => (ram / 128).clamp(64 << 20, 192 << 20),
+    }
+}
+
+/// Active global byte cap for `PREP_SHARED` (honors `RELAX_PREP_SHARED_MB`, `0` = unbounded).
+pub(super) fn prep_shared_cap() -> u64 {
+    let cached = crate::run::PREP_SHARED_CAP_OVERRIDE.load(Ordering::Relaxed);
+    let override_mb = if cached == u64::MAX {
+        let parsed = std::env::var("RELAX_PREP_SHARED_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        // Store `u64::MAX - 1` for "env var unset" so we only query the environment once per run.
+        let encoded = match parsed {
+            Some(mb) => mb.min(u64::MAX - 2),
+            None => u64::MAX - 1,
+        };
+        crate::run::PREP_SHARED_CAP_OVERRIDE.store(encoded, Ordering::Relaxed);
+        parsed
+    } else if cached == u64::MAX - 1 {
+        None
+    } else {
+        Some(cached)
+    };
+    prep_shared_cap_for(crate::stack::physical_memory() as u64, override_mb)
+}
+
+/// Approximate resident bytes of one `PrepShared` entry (its metadata vectors plus `raw`/`priced` RIRs).
+pub(super) fn prep_shared_entry_bytes(
+    bodies: &Vec<(u32, u128, u8)>,
+    prepared: &Vec<(u32, u128)>,
+    singles: &Vec<(u32, u32, bool)>,
+    nounwind: &Vec<(u32, bool)>,
+    body: Option<&Prepared>,
+) -> u64 {
+    let keys = (std::mem::size_of::<PrepShared>()
+        + bodies.capacity() * std::mem::size_of::<(u32, u128, u8)>()
+        + prepared.capacity() * std::mem::size_of::<(u32, u128)>()
+        + singles.capacity() * std::mem::size_of::<(u32, u32, bool)>()
+        + nounwind.capacity() * std::mem::size_of::<(u32, bool)>()) as u64;
+    let rir = body.map_or(0, |b| {
+        crate::memreport::rir_bytes(&b.raw)
+            + crate::memreport::rir_bytes(&b.priced)
+            + (b.deps.capacity() * std::mem::size_of::<u32>()) as u64
+    });
+    keys + rir
+}
+
+/// Prunes dead `Weak` entries in `BODY_STAMPS` so dropped RIR `ArcInner` control blocks can be freed.
+pub(super) fn prune_dead_body_stamps() {
+    let mut m = BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|_, slots| {
+        for s in slots.iter_mut() {
+            if s.as_ref().is_some_and(|(w, _)| w.strong_count() == 0) {
+                *s = None;
+            }
+        }
+        slots[0].is_some() || slots[1].is_some()
+    });
+    if m.capacity() > 2 * m.len() + 256 {
+        m.shrink_to_fit();
+    }
+}
+
+/// Inserts `entry` for `slot` into `PREP_SHARED` and enforces `cap` via LRU eviction to `3/4 * cap`.
+/// Evicted `Arc<PrepShared>` values are dropped off-lock; active O3 builds holding `Arc<Prepared>`
+/// remain valid until they finish.
+pub(super) fn prep_shared_insert(slot: u32, entry: std::sync::Arc<PrepShared>, cap: u64) {
+    let mut evicted: Vec<std::sync::Arc<PrepShared>> = Vec::new();
+    let mut did_evict = false;
+    {
+        let mut g = PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = if g.is_empty() {
+            0
+        } else {
+            crate::run::PREP_SHARED_BYTES.load(Ordering::Relaxed)
+        };
+        let entry_bytes = entry.bytes;
+        let entry_touched = entry.touched.load(Ordering::Relaxed);
+        crate::zone_alloc::kept_with(|| {
+            let v = g.entry(slot).or_default();
+            if v.len() >= PREP_SHARED_PER_SLOT {
+                let old = v.remove(0);
+                total = total.saturating_sub(old.bytes);
+                evicted.push(old);
+            }
+            v.push(entry);
+            total = total.saturating_add(entry_bytes);
+        });
+        if cap != u64::MAX && total > cap {
+            let target = (cap / 4).saturating_mul(3);
+            let mut order: Vec<(u64, u64)> = Vec::new();
+            for v in g.values() {
+                for e in v {
+                    let t = e.touched.load(Ordering::Relaxed);
+                    // Keep the freshly inserted entry unless it is the only thing present.
+                    if t < entry_touched {
+                        order.push((t, e.bytes));
+                    }
+                }
+            }
+            order.sort_unstable_by_key(|x| x.0);
+            let mut sim = total;
+            let mut cutoff = 0u64;
+            for (t, b) in order {
+                if sim <= target {
+                    break;
+                }
+                cutoff = t;
+                sim = sim.saturating_sub(b);
+            }
+            if cutoff > 0 {
+                did_evict = true;
+                g.retain(|_, v| {
+                    let mut i = 0;
+                    while i < v.len() {
+                        if v[i].touched.load(Ordering::Relaxed) <= cutoff {
+                            let old = v.remove(i);
+                            total = total.saturating_sub(old.bytes);
+                            evicted.push(old);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    !v.is_empty()
+                });
+                if g.capacity() > 2 * g.len() + 256 {
+                    crate::zone_alloc::kept_with(|| g.shrink_to_fit());
+                }
+            }
+        }
+        crate::run::PREP_SHARED_BYTES.store(total, Ordering::Relaxed);
+    }
+    drop(evicted);
+    if did_evict {
+        prune_dead_body_stamps();
+    }
+}
+
+/// Inserts a counted copy into `COUNTED_COPIES` and enforces `cap` via dead-`Weak` pruning
+/// followed by oldest-touched LRU eviction to `3/4 * cap`.
+pub(super) fn counted_copies_insert(slot: u32, base: &std::sync::Arc<relax_backend::rir::Func>, copy: std::sync::Arc<relax_backend::rir::Func>, cap: u64) {
+    let bytes = crate::memreport::rir_bytes(&copy);
+    let touched = crate::run::COUNTED_COPIES_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut evicted: Vec<std::sync::Arc<relax_backend::rir::Func>> = Vec::new();
+    let mut did_evict = false;
+    {
+        let mut g = COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = if g.is_empty() {
+            0
+        } else {
+            crate::run::COUNTED_COPIES_BYTES.load(Ordering::Relaxed)
+        };
+        let prev = crate::zone_alloc::kept_with(|| {
+            g.insert(slot, CountedEntry { base: std::sync::Arc::downgrade(base), copy, bytes, touched })
+        });
+        if let Some(old) = prev {
+            total = total.saturating_sub(old.bytes);
+            evicted.push(old.copy);
+        }
+        total = total.saturating_add(bytes);
+        if cap != u64::MAX && total > cap {
+            did_evict = true;
+            // First drop entries whose base RIR is already gone.
+            g.retain(|_, e| {
+                if e.base.strong_count() == 0 && e.touched < touched {
+                    total = total.saturating_sub(e.bytes);
+                    evicted.push(e.copy.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if total > cap {
+                let target = (cap / 4).saturating_mul(3);
+                let mut order: Vec<(u64, u32, u64)> = g.iter()
+                    .filter(|(_, e)| e.touched < touched)
+                    .map(|(&k, e)| (e.touched, k, e.bytes))
+                    .collect();
+                order.sort_unstable_by_key(|x| x.0);
+                for (_, k, _) in order {
+                    if total <= target {
+                        break;
+                    }
+                    if let Some(old) = g.remove(&k) {
+                        total = total.saturating_sub(old.bytes);
+                        evicted.push(old.copy);
+                    }
+                }
+            }
+            if g.capacity() > 2 * g.len() + 128 {
+                crate::zone_alloc::kept_with(|| g.shrink_to_fit());
+            }
+        }
+        crate::run::COUNTED_COPIES_BYTES.store(total, Ordering::Relaxed);
+    }
+    drop(evicted);
+    if did_evict {
+        prune_dead_body_stamps();
+    }
+}
 
 /// Slot `slot`'s body `base` with `counts` on its blocks: the copy made last where the body and
 /// the counts are the same, else a new one.
 pub(super) fn counted_body(slot: u32, base: &std::sync::Arc<relax_backend::rir::Func>, counts: &[f32]) -> std::sync::Arc<relax_backend::rir::Func> {
-    let kept = COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).get(&slot).filter(|x| x.0.as_ptr() == std::sync::Arc::as_ptr(base)).map(|x| x.1.clone());
+    let kept = {
+        let mut g = COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_mut(&slot).filter(|x| x.base.as_ptr() == std::sync::Arc::as_ptr(base)).map(|x| {
+            x.touched = crate::run::COUNTED_COPIES_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+            x.copy.clone()
+        })
+    };
     if let Some(c) = kept {
         if c.blocks.iter().zip(counts).all(|(b, n)| b.count.to_bits() == n.to_bits()) {
             return c;
         }
     }
     // (it outlives this build: out of its job arena)
-    crate::zone_alloc::copy_out(|| {
+    let g = crate::zone_alloc::copy_out(|| {
         let mut g = (**base).clone();
         for (b, n) in g.blocks.iter_mut().zip(counts) {
             b.count = *n;
         }
-        let g = std::sync::Arc::new(g);
-        COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).insert(slot, (std::sync::Arc::downgrade(base), g.clone()));
-        g
-    })
+        std::sync::Arc::new(g)
+    });
+    counted_copies_insert(slot, base, g.clone(), COUNTED_COPIES_CAP);
+    g
 }
 
 /// (the memory report) the shared preparations and counted copies: (entries, bodies held, their
@@ -2079,7 +2305,7 @@ pub(crate) fn prep_shared_mem() -> (u64, u64, u64, u64) {
     }
     for c in COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner()).values() {
         bodies += 1;
-        bytes += crate::memreport::rir_bytes(&c.1);
+        bytes += crate::memreport::rir_bytes(&c.copy);
     }
     (entries, bodies, bytes, keys)
 }
@@ -2087,11 +2313,42 @@ pub(crate) fn prep_shared_mem() -> (u64, u64, u64, u64) {
 /// Preparations kept per slot (callers whose snapshots differ below it)
 pub(super) const PREP_SHARED_PER_SLOT: usize = 4;
 
+/// Drops heavy rebuildable compile memos (`PREP_SHARED`, `COUNTED_COPIES`, `BODY_STAMPS`,
+/// `bmemo::MEMO`) when background O3 compilation goes idle or hits memory pressure, keeping
+/// tiny `FLAT_NOCAP` summaries. Safe while O3 builds are in flight (`Arc`s free when done).
+/// Returns approximate tracked bytes released from `PREP_SHARED` and `COUNTED_COPIES`.
+pub(crate) fn evict_idle_compile_memos() -> u64 {
+    let (prep, freed_prep) = {
+        let mut g = PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let freed = crate::run::PREP_SHARED_BYTES.swap(0, Ordering::Relaxed);
+        (std::mem::take(&mut *g), freed)
+    };
+    let (counted, freed_counted) = {
+        let mut g = COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        let freed = crate::run::COUNTED_COPIES_BYTES.swap(0, Ordering::Relaxed);
+        (std::mem::take(&mut *g), freed)
+    };
+    let stamps = std::mem::take(&mut *BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let memo = std::mem::take(&mut *bmemo::MEMO.lock().unwrap_or_else(|e| e.into_inner()));
+    let had_other = !stamps.is_empty();
+    drop((prep, counted, stamps, memo));
+    let total = freed_prep.saturating_add(freed_counted);
+    if total == 0 && had_other { 1 } else { total }
+}
+
 /// Drops the compile memos that only grow (O3's shared preparations, the back-end memo), by value:
 /// a settle rebuild's (they are made again on demand).
 pub(crate) fn drop_compile_memos() {
-    let prep = std::mem::take(&mut *PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner()));
-    let counted = std::mem::take(&mut *COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
+    let prep = {
+        let mut g = PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        crate::run::PREP_SHARED_BYTES.store(0, Ordering::Relaxed);
+        std::mem::take(&mut *g)
+    };
+    let counted = {
+        let mut g = COUNTED_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        crate::run::COUNTED_COPIES_BYTES.store(0, Ordering::Relaxed);
+        std::mem::take(&mut *g)
+    };
     let stamps = std::mem::take(&mut *BODY_STAMPS.lock().unwrap_or_else(|e| e.into_inner()));
     let flat = std::mem::take(&mut *FLAT_NOCAP.lock().unwrap_or_else(|e| e.into_inner()));
     let memo = std::mem::take(&mut *bmemo::MEMO.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2270,6 +2527,8 @@ impl<'a> InlineBodies<'a> {
         }
         let verify = shared.is_some() && prep_verify();
         if let Some(e) = shared.as_ref().filter(|_| !verify) {
+            let epoch = crate::run::PREP_SHARED_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+            e.touched.store(epoch, Ordering::Relaxed);
             TIER1_PREP[3].fetch_add(1, Ordering::Relaxed);
             return e.body.clone();
         }
@@ -2342,13 +2601,17 @@ impl<'a> InlineBodies<'a> {
             return prepared;
         }
         let env = self.env();
-        crate::zone_alloc::copy_out(|| {
-            let e = std::sync::Arc::new(PrepShared { env, bodies: bodies.clone(), prepared: prepared_reads.clone(), singles: singles.clone(), body: prepared.clone(), nounwind: asked.clone() });
-            let mut g = PREP_SHARED.lock().unwrap_or_else(|e| e.into_inner());
-            let v = g.entry(c).or_default();
-            if v.len() >= PREP_SHARED_PER_SLOT { v.remove(0); }
-            v.push(e);
+        let entry = crate::zone_alloc::copy_out(|| {
+            let bodies = bodies.clone();
+            let prepared_reads = prepared_reads.clone();
+            let singles = singles.clone();
+            let asked = asked.clone();
+            let body = prepared.clone();
+            let bytes = prep_shared_entry_bytes(&bodies, &prepared_reads, &singles, &asked, body.as_deref());
+            let touched = AtomicU64::new(crate::run::PREP_SHARED_EPOCH.fetch_add(1, Ordering::Relaxed) + 1);
+            std::sync::Arc::new(PrepShared { env, bodies, prepared: prepared_reads, singles, body, nounwind: asked, bytes, touched })
         });
+        prep_shared_insert(c, entry, prep_shared_cap());
         prepared
     }
 

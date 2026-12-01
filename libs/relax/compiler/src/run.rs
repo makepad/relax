@@ -2815,6 +2815,13 @@ fn cmd_run_inner(sess: &std::sync::Arc<crate::Session>, args: &[String], session
                 u.prog.syms.str(u.prog.crates[root as usize].name), errors.len(), if errors.len() == 1 { "" } else { "s" }, tool = crate::tool_name());
             return 101;
         }
+        // Release transient solver/query state from the synchronous app check before main starts.
+        if runtime.settle_drop && crate::check::RUN_CHECK[0].load(Ordering::Relaxed) > 0 {
+            if let Some((values, entries)) = unsafe { jit::retire_type_side(&mut *u) } {
+                if runtime.mem_trim { crate::memstat::trim(); }
+                verbose!("relax mem: post-app-check retired {values} query values + {entries} solver entries");
+            }
+        }
     }
     // after the cache is open: a validated warm start with the program's clean verdict stored skips the check
     crate::owner::call(crate::owner::Class::Program, || jit::start_background_coherence(&u));
@@ -4106,6 +4113,18 @@ fn spill_cache() {
 }
 
 static SETTLE_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Armed when `app check` finishes before the first present (or during a UI burst) so the monitor
+/// runs an early settle right after startup presents instead of waiting for 1 s quiet / 5 s trickle.
+static APP_CHECK_SETTLE_DUE: AtomicBool = AtomicBool::new(false);
+/// Monotonic counter incremented after each successful `try_settle` finishes its allocator trim.
+static SETTLE_COMPLETED: AtomicU64 = AtomicU64::new(0);
+/// Tracked resident bytes, LRU epoch, and cached `RELAX_PREP_SHARED_MB` override for `jit::optimize`
+/// (`PREP_SHARED` & `COUNTED_COPIES`), kept here so `run::reset_statics` resets them cleanly.
+pub(crate) static PREP_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PREP_SHARED_EPOCH: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PREP_SHARED_CAP_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+pub(crate) static COUNTED_COPIES_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static COUNTED_COPIES_EPOCH: AtomicU64 = AtomicU64::new(0);
 static FIRST_PRESENT_WALL: AtomicU64 = AtomicU64::new(0);
 /// A domain's first frame re-arms settlement even when its code was already installed.
 static DOMAIN_PRESENT_WALL: AtomicU64 = AtomicU64::new(0);
@@ -4174,6 +4193,56 @@ fn remove_present_report() {
 pub fn settle() {
     SETTLE_REQUESTED.store(true, Ordering::Release);
     monitor_wake();
+}
+
+/// Number of completed `try_settle` cycles whose allocator trim has finished.
+pub(crate) fn settle_completed() -> u64 {
+    SETTLE_COMPLETED.load(Ordering::Acquire)
+}
+
+/// Retires transient type-side query/solver caches during or right after cold `app check`,
+/// immediately yielding if a foreground `Program` request or collected capture is active so
+/// cold time-to-first-frame does not regress.
+pub(crate) fn retire_app_check(up: *mut Unit, trim: bool) -> Option<(usize, usize)> {
+    if up.is_null() || capture_running() || jit::QUIT_SEEN.load(Ordering::Relaxed) || crate::preempt::is_stopped() || crate::owner::program_waiting() {
+        return None;
+    }
+    // Briefly signal WriterWaiting off the owner so preemptible background readers (`typeck_bg`,
+    // `gandalf`) yield at their next preemption point instead of starving the retire. Stop
+    // immediately if a foreground `Program` request or collected capture arrives.
+    let _waiting = crate::preempt::WriterWaiting::new();
+    let deadline = Instant::now() + std::time::Duration::from_millis(25);
+    while jit::front_try_write().is_none() {
+        if crate::owner::program_waiting() || capture_running() || jit::QUIT_SEEN.load(Ordering::Relaxed) || crate::preempt::is_stopped() || Instant::now() >= deadline {
+            return None;
+        }
+        crate::lifeline::beat();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let retired = crate::owner::call(crate::owner::Class::Program, || unsafe {
+        jit::retire_type_side_unless(up, 20)
+    });
+    drop(_waiting);
+    if let Some((values, entries)) = retired {
+        if trim && (values > 0 || entries > 0) {
+            crate::memstat::trim();
+        }
+        if crate::memstat::enabled() || crate::preload::trace() || VERBOSE.load(Ordering::Relaxed) {
+            verbose!("relax mem: app-check early retire: {values} query values + {entries} solver entries");
+        }
+    }
+    retired
+}
+
+/// Called when `start_app_check` finishes cleanly: triggers a full settle immediately if the app
+/// has already presented and left its UI burst, otherwise arms an early post-present settle.
+pub(crate) fn note_app_check_done() {
+    if latest_present() != 0 && !jit::ui_burst() {
+        settle();
+    } else {
+        APP_CHECK_SETTLE_DUE.store(true, Ordering::Release);
+        monitor_wake();
+    }
 }
 
 /// The run monitor's thread, for `monitor_wake`.
@@ -4306,7 +4375,7 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
         drops.typeck += completed.typeck;
         let drops = std::mem::take(drops);
         unsafe { (&mut *up).flush_cache_records() };
-        let retired = unsafe { jit::retire_type_side(up) };
+        let retired = unsafe { jit::retire_type_side_unless(up, 50) };
         let u = unsafe { &mut *up };
         let pending = u.cache.as_ref().map_or(0, |c| c.pending_bytes());
         let spill = u.cache.as_mut().and_then(|c| c.spill_take());
@@ -4328,6 +4397,7 @@ fn try_settle(drops: &mut jit::SettleDrops, trim: bool) -> bool {
         let before = crate::memstat::process_rss();
         let trim_start = Instant::now();
         if trim { crate::memstat::trim(); crate::pack::release_resident(); }
+        if retired.is_some() { SETTLE_COMPLETED.fetch_add(1, Ordering::Release); }
         let trim_ms = trim_start.elapsed().as_secs_f64() * 1e3;
         let after = crate::memstat::process_rss();
         crate::boot_stats::settle_done(before.0, after.0);
@@ -4386,6 +4456,8 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
         let mut reclaimed = None;
         let mut last_drop_ns = 0u64;
         let mut reclaim_requested = false;
+        let mut last_settle_rss = crate::memstat::resident();
+        let mut last_settle_at = Instant::now().checked_sub(std::time::Duration::from_secs(5)).unwrap_or_else(Instant::now);
         // RELAX_SETTLE_STRESS=<ms>: a settle (drops, retire, trim) is requested that often,
         // whatever compiles run meanwhile (tools/run/fixture/settle_stress.sh)
         let settle_stress = std::env::var("RELAX_SETTLE_STRESS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&ms| ms > 0);
@@ -4536,7 +4608,21 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                         rebuild_done = false;
                     }
                 }
-                let requested = SETTLE_REQUESTED.swap(false, Ordering::AcqRel);
+                let mut requested = SETTLE_REQUESTED.swap(false, Ordering::AcqRel);
+                if present != 0 && !jit::ui_burst() && APP_CHECK_SETTLE_DUE.swap(false, Ordering::AcqRel) {
+                    requested = true;
+                }
+                // Even if demand compiles trickle faster than SettleWatch's 10-per-5s threshold,
+                // trigger a settle once RSS grows by `compile_settle_growth` so cold peak never
+                // stacks unchecked for tens of seconds.
+                if present != 0 && !jit::ui_burst() && !capture_running() && last_settle_at.elapsed() >= std::time::Duration::from_secs(5) {
+                    let rss = crate::memstat::resident();
+                    if rss > 0 && (last_settle_rss == 0 || rss < last_settle_rss) {
+                        last_settle_rss = rss;
+                    } else if rss.saturating_sub(last_settle_rss) > jit::compile_settle_growth(crate::stack::physical_memory() as u64) {
+                        requested = true;
+                    }
+                }
                 reclaim_requested |= requested;
                 // the program's own first compiles: the ahead workers' speculation goes on for
                 // minutes after the present (an app: never 10 in 5 s) and is no reason to wait
@@ -4584,6 +4670,8 @@ fn start_monitor(runtime: &crate::options::RuntimeOptions, options: &crate::opti
                     let _s = crate::inspect::timeline::span("run-monitor settle");
                     if try_settle(&mut drops, runtime.mem_trim) {
                         settle_watch.settled = Some(compiled);
+                        last_settle_at = Instant::now();
+                        last_settle_rss = crate::memstat::resident();
                     } else if requested {
                         SETTLE_REQUESTED.store(true, Ordering::Release);
                     }
@@ -5671,6 +5759,9 @@ fn record_collected(up: *mut Unit, wait: bool, imaged_files: usize, crates_left:
         let retired_boot = crate::owner::publish(|| unsafe { &mut *up }.cache.as_mut().map(|c| c.finish_collected()));
         drop(retired_boot);
     }
+    // Wake the monitor immediately so any settle deferred while `capture_running()` was active
+    // runs without waiting for the next idle tick.
+    monitor_wake();
     verbose!("relax cache: collected record off the owner: the owner step {:.1} ms, the capture under a front read {:.1} ms, in all {:.1} ms", owner_ms, capture_ms, t.elapsed().as_secs_f64() * 1e3);
 }
 
@@ -6520,6 +6611,13 @@ pub(crate) unsafe fn reset_statics() {
     reset(&APP_DOMAIN, std::sync::atomic::AtomicU32::new(0));
     reset(&SLOT_OWNERS, relax_session::sync::Mutex::new(Vec::new()));
     reset(&SETTLE_REQUESTED, AtomicBool::new(false));
+    reset(&APP_CHECK_SETTLE_DUE, AtomicBool::new(false));
+    reset(&SETTLE_COMPLETED, AtomicU64::new(0));
+    reset(&PREP_SHARED_BYTES, AtomicU64::new(0));
+    reset(&PREP_SHARED_EPOCH, AtomicU64::new(0));
+    reset(&PREP_SHARED_CAP_OVERRIDE, AtomicU64::new(u64::MAX));
+    reset(&COUNTED_COPIES_BYTES, AtomicU64::new(0));
+    reset(&COUNTED_COPIES_EPOCH, AtomicU64::new(0));
     reset(&FIRST_PRESENT_WALL, AtomicU64::new(0));
     reset(&DOMAIN_PRESENT_WALL, AtomicU64::new(0));
     reset(&DOMAIN_PRESENT_NAME, relax_session::sync::Mutex::new(String::new()));

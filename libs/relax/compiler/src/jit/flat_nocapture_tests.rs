@@ -96,9 +96,10 @@ fn the_questions_are_the_open_integer_parameters_up_to_the_cap() {
 #[test]
 fn the_settle_growth_follows_the_machines_memory() {
     const G: u64 = 1 << 30;
-    assert_eq!(compile_settle_growth(8 * G), 512 << 20, "the floor");
-    assert_eq!(compile_settle_growth(16 * G), 16 * G / 20, "16 GB: about 820 MB");
-    assert_eq!(compile_settle_growth(64 * G), 3 * G, "64 GB: 3 GB");
-    assert_eq!(compile_settle_growth(256 * G), 3 * G, "256 GB: no more than 3 GB");
-    assert_eq!(compile_settle_growth(0), 512 << 20, "an unknown size: the floor");
+    assert_eq!(compile_settle_growth(8 * G), 384 << 20, "the floor");
+    assert_eq!(compile_settle_growth(16 * G), 512 << 20, "16 GB: 512 MB");
+    assert_eq!(compile_settle_growth(32 * G), 1024 << 20, "32 GB: 1 GB");
+    assert_eq!(compile_settle_growth(64 * G), 1024 << 20, "64 GB: capped at 1 GB");
+    assert_eq!(compile_settle_growth(256 * G), 1024 << 20, "256 GB: no more than 1 GB");
+    assert_eq!(compile_settle_growth(0), 384 << 20, "an unknown size: the floor");
 }

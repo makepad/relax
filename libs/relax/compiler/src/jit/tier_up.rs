@@ -1332,25 +1332,35 @@ pub(super) unsafe fn compile_tier1_body(up: *mut Unit, id: u32, loop_trace: &'st
         None => &session.options,
     };
     let runtime = &session.runtime;
-    // a forwarder gets no code of its own (Unit::forward_of): no verdict changes that
-    if owner::publish(|| matches!((&*up).fns[id as usize].key, FnKey::Ctfe(_)) || (&*up).forward_of(id).is_some()) {
-        return false;
+    // Collapse the entry gate checks (Ctfe/forwarder, o3_allowed, verdict prioritization) into a
+    // single owner publish to cut owner-thread contention under parallel `--ahead` workers.
+    enum Gate {
+        Skip,
+        Refused,
+        Proceed,
     }
-    // SPEC-V: unverified code gets O3 code too, built as it is (Unit::o3_allowed)
-    if !owner::publish(|| (&*up).o3_allowed(id)) {
-        crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::O3_REFUSED, crate::inspect::tierlog::REFUSE_VERDICT, 0, 0);
-        await_verdict(id, Await::Tier(Q_LOOP, 0));
-        return false;
-    }
-    // SPEC-V: hot code without a verdict yet: its check goes first (its O3 build is rebuilt once
-    // verified: noalias, inlining into callers, counts)
-    // (a twin's: its base's)
-    owner::publish(|| {
+    match owner::publish(|| {
         let u = &*up;
-        if u.fns[id as usize].unverified.load(Ordering::Relaxed) || matches!(u.fns[id as usize].key, FnKey::Plain(_)) {
+        let f = &u.fns[id as usize];
+        if matches!(f.key, FnKey::Ctfe(_)) || u.forward_of(id).is_some() {
+            return Gate::Skip;
+        }
+        if !u.o3_allowed(id) {
+            return Gate::Refused;
+        }
+        if f.unverified.load(Ordering::Relaxed) || matches!(f.key, FnKey::Plain(_)) {
             prioritize_verdicts(up, &[id]);
         }
-    });
+        Gate::Proceed
+    }) {
+        Gate::Skip => return false,
+        Gate::Refused => {
+            crate::inspect::tierlog::note(id, crate::inspect::tierlog::ev::O3_REFUSED, crate::inspect::tierlog::REFUSE_VERDICT, 0, 0);
+            await_verdict(id, Await::Tier(Q_LOOP, 0));
+            return false;
+        }
+        Gate::Proceed => {}
+    }
     trace_tier1_phase(id, "start");
     // Also pin direct callers (cache verification / embedders), not only queue workers.
     TIER_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).push(id);

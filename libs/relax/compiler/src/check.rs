@@ -938,10 +938,19 @@ fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::Ru
     let parts = if beside.is_some() && !strict && audit.is_none() && all > 1 && !ctx.stopped() {
         p.into_parts(&crates, &ctx.front)
     } else { vec![(all, p)] };
+    // Precompute body holders once so each completed part can incrementally release checked bodies
+    // under a normal front read without waiting for a global write lock or end-of-check settle.
+    let holders = audit.is_none().then(|| {
+        let r = beside.map(|_| jit::front_read("app check body holders"));
+        let prog = r.as_ref().map_or(unsafe { &(*up).prog }, |r| r.of(&ctx.front).0);
+        Tcx::body_holders(prog)
+    });
+    let growth = jit::compile_settle_growth(crate::stack::physical_memory() as u64);
+    let mut settled_rss = crate::memstat::resident();
     let mut done = 0;
     let mut result = PreparedErrors { errors: Vec::new(), cpu_ns: 0, cut: None };
     for (count, p) in parts {
-        let part = if ctx.stopped() { None } else { check_part(p, &ctx, beside, &mut audit) };
+        let part = if ctx.stopped() { None } else { check_part(p, &ctx, beside, &mut audit, holders.as_ref()) };
         let Some((errors, cpu_ns)) = part else {
             if !strict && APP_CHECK_CUT.load(std::sync::atomic::Ordering::Acquire) {
                 result.cut = Some((done, all));
@@ -953,6 +962,18 @@ fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::Ru
         result.errors.extend(errors);
         result.cpu_ns += cpu_ns;
         done += count;
+        // Mid-`app check` peak guard: between parts (when no check slice is running), retire the
+        // solver cache and transient query entries whenever RSS grew past `compile_settle_growth`.
+        if let Some(rt) = beside.filter(|r| r.settle_drop && !strict && !ctx.stopped()) {
+            let rss = crate::memstat::resident();
+            if rss > 0 && (settled_rss == 0 || rss < settled_rss) {
+                settled_rss = rss;
+            } else if rss.saturating_sub(settled_rss) > growth {
+                if crate::run::retire_app_check(up, rt.mem_trim).is_some() {
+                    settled_rss = crate::memstat::resident();
+                }
+            }
+        }
         #[cfg(test)]
         if !strict && done >= CUT_AFTER.load(Relaxed) { APP_CHECK_CUT.store(true, std::sync::atomic::Ordering::Release); }
     }
@@ -964,7 +985,7 @@ fn check_prepared(up: *mut Unit, p: AppCheck, beside: Option<&crate::options::Ru
 }
 
 /// A stopped part leaves its verdict keys for the next run to check.
-fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crate::options::RuntimeOptions>, audit: &mut Option<CheckAudit>) -> Option<(Vec<(u32, String)>, u64)> {
+fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crate::options::RuntimeOptions>, audit: &mut Option<CheckAudit>, holders: Option<&crate::fxhash::HashSet<DefId>>) -> Option<(Vec<(u32, String)>, u64)> {
     let AppCheck { todo, mut keys, owners, audited, mut items, scope, .. } = p;
     let up = ctx.upn as *mut Unit;
     let front = ctx.front.clone();
@@ -1130,6 +1151,16 @@ fn check_part(p: AppCheck, ctx: &std::sync::Arc<BodyCheck>, beside: Option<&crat
     } else if let Some(c) = unsafe { (*up).cache.as_ref() } {
         let c = unsafe { &mut *c.get() };
         for key in clean { c.record_borrowck(key, crate::borrowck::lazy::StoredVerdict::Clean); }
+    }
+    // Incrementally release checked bodies of this part's finished crates under a normal front
+    // read (strong_count > 1, erroneous bodies, and bodies with deferred misses are retained).
+    if let Some(holders) = holders.filter(|_| !todo.is_empty()) {
+        let r = beside.map(|_| jit::front_read("app check release"));
+        let u = unsafe { &*up };
+        let (prog, tcx) = r.as_ref().map_or((&u.prog, &u.tcx), |r| r.of(&front));
+        for &k in &todo {
+            tcx.release_checked_bodies(prog, k, holders);
+        }
     }
     Some((errors, ctx.cpu.swap(0, std::sync::atomic::Ordering::Relaxed)))
 }
@@ -1552,6 +1583,12 @@ pub fn start_app_check(up: *mut Unit, p: AppCheck, runtime: crate::options::Runt
             // window's load) and which run while the program's threads go on in that library
             app_check_done(3);
             crate::os::proc::exit(101);
+        }
+        // Immediately retire transient type-side solver/query state from the completed app check
+        // and arm an early post-present settle so cold boot memory drops promptly.
+        if runtime.settle_drop {
+            crate::run::retire_app_check(upn as *mut Unit, runtime.mem_trim);
+            crate::run::note_app_check_done();
         }
         app_check_done(2);
     }).expect("app check thread");
