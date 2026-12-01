@@ -370,15 +370,18 @@ impl Reports<'_> {
     }
 }
 
-/// The crate's import lints, made as `judge` says; the candidates judged (none with
-/// `Judge::Report`). `Judge::Defer` with candidates reports nothing.
-pub fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems, reach: &crate::lint_dead::Reach, traits: &HashSet<DefId>, judge: Judge) -> Vec<String> {
-    if !lint::enabled() || !prog.import_uses_recorded() { return Vec::new(); }
-    // the lint's own lookups (a trait's methods, a redundant import's other binding) are no uses
-    // of what they find (rustc's check_unused records none): recorded, a crate judged again
-    // (`Judge::Recheck`) would find the imports this judgement looked at used
+/// A crate's scopes and the macro names written in each: what the import lint reads of the text
+/// alone, no recorded use.
+pub(crate) struct Written<'a> {
+    scopes: Vec<Scope<'a>>,
+    names: Vec<HashSet<String>>,
+}
+
+/// `check`'s first part, which may run beside other passes; None: the lint does not run.
+pub(crate) fn written<'a>(prog: &'a Program, c: &crate::lint_dead::CrateItems) -> Option<Written<'a>> {
+    if !lint::enabled() || !prog.import_uses_recorded() { return None; }
+    // the lint's own lookups are no uses of what they find (`check`)
     let _quiet = crate::program::QuietLookups::begin();
-    let mut out = Reports { prog, judge, pending: Vec::new(), candidates: Vec::new() };
     let mut scopes: Vec<Scope> = Vec::new();
     for &m in &c.mods {
         let md = &prog.mods[m as usize];
@@ -445,6 +448,19 @@ pub fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems, reach:
         if sc.block { continue; }
         if let Some(r) = reached.get(&sc.module) { written[si].extend(r.iter().cloned()); }
     }
+    Some(Written { scopes, names: written })
+}
+
+/// The crate's import lints, by the uses recorded and the names written in each scope (`w`:
+/// `written`'s), made as `judge` says; the candidates judged (none with `Judge::Report`).
+/// `Judge::Defer` with candidates reports nothing.
+pub(crate) fn check(prog: &Program, tcx: &Tcx, c: &crate::lint_dead::CrateItems, reach: &crate::lint_dead::Reach, traits: &HashSet<DefId>, judge: Judge, w: Written<'_>) -> Vec<String> {
+    // the lint's own lookups (a trait's methods, a redundant import's other binding) are no uses
+    // of what they find (rustc's check_unused records none): recorded, a crate judged again
+    // (`Judge::Recheck`) would find the imports this judgement looked at used
+    let _quiet = crate::program::QuietLookups::begin();
+    let mut out = Reports { prog, judge, pending: Vec::new(), candidates: Vec::new() };
+    let Written { scopes, names: written } = w;
     for sc in &scopes {
         unused_extern_crates(prog, sc, &mut out);
     }

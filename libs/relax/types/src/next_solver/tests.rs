@@ -196,6 +196,25 @@ fn round12_coherence_distinguishes_upstream_downstream_and_local_ownership() {
     let result=coherence::orphan_check_trait_ref(&t,&p,&tr,1,coherence::InCrate::Local,&mut |ty| { let ty = infcx.shallow_resolve(ty); (ty, Ok(ty)) }).unwrap();
     assert!(matches!(result,Err(coherence::OrphanCheckErr::UncoveredTyParams { local_ty:Some(t),.. }) if t==local_ty));
 }
+/// A check of named crates builds their traits' specialization graphs on the pool: it reports
+/// the overlaps a check on one thread reports, each trait's once.
+#[test]
+fn pooled_overlap_checks_report_what_one_thread_reports() {
+    let source: String = (0..48).map(|i| format!("trait T{i} {{}} struct S{i}; impl T{i} for S{i} {{}} impl T{i} for S{i} {{}} ")).collect();
+    let reports = |crates: Option<&[u32]>| {
+        let (p, mut t) = program(&source, if crates.is_some() { "pooled-overlap" } else { "serial-overlap" });
+        t.check_coherence_of(&p, crates);
+        let (errors, warnings) = t.dcx.drain_reported();
+        let mut said: Vec<String> = errors.iter().chain(&warnings).map(|d| format!("{d:?}")).chain(t.errors.iter().cloned()).collect();
+        // (the two loads differ in their file's name alone)
+        for line in &mut said { *line = line.replace("pooled-overlap", "overlap").replace("serial-overlap", "overlap"); }
+        said.sort();
+        said
+    };
+    let pooled = reports(Some(&[0]));
+    assert_eq!(pooled.iter().filter(|e| e.contains("E0119")).count(), 48, "{pooled:#?}");
+    assert_eq!(pooled, reports(None));
+}
 #[test]
 fn round33_orphan_check_an_uncovered_parameter_in_a_projection_is_uncovered() {
     // rustc_hir_analysis/src/coherence/orphan.rs:20-50,305-385 + rustc_next_trait_solver

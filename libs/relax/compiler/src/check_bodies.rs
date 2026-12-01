@@ -483,6 +483,39 @@ pub(crate) struct ItemPhase {
     uses: Mutex<Vec<(u32, ImportUses)>>,
     /// The definitions of the fresh crates that every check checks.
     live: HashSet<DefId>,
+    /// How many definitions the program had when the phase began.
+    known: usize,
+}
+
+/// What the check that stored the replayed item verdicts evaluated stands for the constants and
+/// statics of their crates whose text did not change. One no plain fn body holds rests on the
+/// interface (its text, and every constant, const fn and static outside a plain fn body, are in
+/// it: items.rs `check_extra`), the dependencies' and the late inputs, which the verdict's key and
+/// inputs hold; one a fn's body holds rests besides on that body's text, which a replayed body
+/// verdict holds unchanged.
+pub(crate) struct Stood {
+    replay: Vec<bool>,
+    /// How many definitions the program had when the phase began.
+    known: usize,
+}
+
+impl Stood {
+    /// `bodies`: the owners whose body verdicts are replayed.
+    pub(crate) fn holds(&self, prog: &Program, d: DefId, bodies: &HashSet<DefId>) -> bool {
+        (d.0 as usize) < self.known && self.replay[prog.def(d).krate as usize] && holding_fn(prog, d).is_none_or(|f| bodies.contains(&f))
+    }
+}
+
+/// The outermost definition whose body holds `d`'s text, when it is a fn; None: `d` is at module
+/// level, or in a constant's or static's block, interface text whole.
+fn holding_fn(prog: &Program, d: DefId) -> Option<DefId> {
+    let mut outer = None;
+    let mut m = prog.def(d).scope;
+    while let Some(&owner) = prog.block_owner.get(&m) {
+        outer = Some(owner);
+        m = prog.def(owner).scope;
+    }
+    outer.filter(|&o| !matches!(prog.def(o).kind, DefKind::Const | DefKind::Static))
 }
 
 impl ItemPhase {
@@ -491,7 +524,7 @@ impl ItemPhase {
         relax_types::body_facts::replayed_items(Vec::new());
         ItemPhase {
             replay: vec![false; prog.crates.len()], record: vec![false; prog.crates.len()],
-            dirty: prog.crates.iter().map(|_| AtomicBool::new(false)).collect(), uses: Mutex::new(Vec::new()), live: HashSet::new(),
+            dirty: prog.crates.iter().map(|_| AtomicBool::new(false)).collect(), uses: Mutex::new(Vec::new()), live: HashSet::new(), known: prog.defs.len(),
         }
     }
 
@@ -544,6 +577,9 @@ impl ItemPhase {
     pub(crate) fn skips(&self, prog: &Program, d: DefId) -> bool {
         self.replay[prog.def(d).krate as usize] && !self.live.contains(&d)
     }
+
+    /// The constants and statics whose evaluation stands (`Stood`).
+    pub(crate) fn stood(&self) -> Stood { Stood { replay: self.replay.clone(), known: self.known } }
 
     /// The crates whose item checks are replayed.
     pub(crate) fn replayed(&self) -> impl Iterator<Item = u32> + '_ {
@@ -847,6 +883,19 @@ impl Bodies {
 
     /// Verify mode: the stored verdicts are compared, none replayed.
     pub(crate) fn verifying(&self) -> bool { self.verify }
+
+    /// The evaluation of the checked crates' constants and statics said something (a report, an
+    /// expectation met), which a later check must find said again: this check stores no item
+    /// verdict it made, and no verdict of a body that holds a constant or static. Stored ones
+    /// stay: what they stand for said nothing.
+    pub(crate) fn evaluation_said_something(&mut self, prog: &Program) {
+        for v in &mut self.items_found { *v = None; }
+        let holders: HashSet<DefId> = (0..prog.defs.len() as u32).map(DefId)
+            .filter(|&d| matches!(prog.def(d).kind, DefKind::Const | DefKind::Static))
+            .filter_map(|d| holding_fn(prog, d))
+            .collect();
+        self.fresh.retain(|(d, _)| !holders.contains(d));
+    }
 
     /// After the bodies (and their anonymous constants), before the facts are published: the
     /// facts of each fresh owner whose check was clean (`unclean`: the others) and that hold no

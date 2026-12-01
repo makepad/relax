@@ -2288,6 +2288,7 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     // the crates with replayed item checks; each recorded crate's verdict, made or compared (one
     // that waits for the well-formedness checks that did not run makes none)
     let replayed_items: Vec<u32> = items.replayed().collect();
+    let stood = items.stood();
     if let Some(b) = bodies.as_mut() {
         errors.extend(items.end(b, &u.prog, wf_ran).into_iter().map(|e| (Stage::new(Phase::Post, 0), e)));
     }
@@ -2604,7 +2605,16 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
     // rustc_hir_analysis check_crate: every static and every non-generic, non-associated const
     // item of the checked crates is evaluated, used or not; one that cannot be evaluated is an
     // E0080 (the unit notes it, reported below with the builds' other notes)
-    eval_items(up, &own, &tainted); st.mark("eval_items");
+    // (a constant or static that stands as a passing check evaluated it is not evaluated again:
+    // check_bodies.rs `Stood`)
+    let heard = (relax_types::lint::reported_len(), relax_types::lint::fulfilled_len());
+    let standing = eval_items(up, &own, &tainted, &|d| !stood.holds(unsafe { &(*up).prog }, d, replayed));
+    if standing > 0 && subjects_mode() == 0 { eprintln!("relax check: {standing} constants and statics stand as evaluated"); }
+    // (an evaluation that said something is no part of a verdict a later check could stand on)
+    if heard != (relax_types::lint::reported_len(), relax_types::lint::fulfilled_len()) {
+        if let Some(b) = bodies.as_mut() { b.evaluation_said_something(unsafe { &(*up).prog }); }
+    }
+    st.mark("eval_items");
     // rustc_interface passes.rs analysis: an error (lint errors excluded) of the required analyses
     // -- resolution, feature gates, type and borrow checks, constant evaluation of items -- ends the
     // compilation before misc_checking_3, so check_mod_deathness (dead_code, unnameable_types)
@@ -2661,6 +2671,12 @@ fn check_crate_impl(u: &mut Unit, root: u32, crates: &[u32], front: Vec<String>,
                 errors.extend(staged(Stage::new(Phase::Wf, 0), e.0));
                 errors.extend(staged(Stage::new(Phase::Late, crate::check_order::LATE_PRIVACY), e.1));
             }
+        }
+        // and the evaluations that stood: an import only one of them goes through is used
+        if !item_again.is_empty() {
+            let mut of = vec![false; u.prog.crates.len()];
+            for &k in &krates { of[k as usize] = replayed_items.contains(&k); }
+            eval_items(up, &of, &tainted, &|d| stood.holds(unsafe { &(*up).prog }, d, replayed));
         }
         let facts = relax_types::body_facts::take();
         let differ = match (bodies.as_mut(), reuse.as_deref()) {
@@ -3146,10 +3162,12 @@ pub(crate) fn is_follow_on(e: &str) -> bool {
         || first.contains("has unresolved types in its signature -- fix its signature errors first")
 }
 
-/// Evaluates the checked crates' statics and non-generic const items (rustc evaluates them in
-/// `cargo check`, used or not). A body with type errors is skipped: those errors are reported.
-fn eval_items(up: *mut Unit, own: &[bool], tainted: &std::collections::HashSet<crate::program::DefId>) {
+/// Evaluates the statics and non-generic const items of the crates `own` marks that `which` takes
+/// (rustc evaluates every one in `cargo check`, used or not); returns how many `which` left out. A
+/// body with type errors is skipped: those errors are reported.
+fn eval_items(up: *mut Unit, own: &[bool], tainted: &std::collections::HashSet<crate::program::DefId>, which: &dyn Fn(crate::program::DefId) -> bool) -> usize {
     let u = unsafe { &mut *up };
+    let mut left_out = 0;
     let items: Vec<(crate::program::DefId, bool)> = (0..u.prog.defs.len())
         .filter(|&i| own[u.prog.defs[i].krate as usize])
         .map(|i| crate::program::DefId(i as u32))
@@ -3158,6 +3176,7 @@ fn eval_items(up: *mut Unit, own: &[bool], tainted: &std::collections::HashSet<c
             DefKind::Const if u.tcx.generic_indices_of(&u.prog, d).types_consts.is_empty() => Some((d, false)),
             _ => None,
         })
+        .filter(|&(d, _)| { let taken = which(d); left_out += usize::from(!taken); taken })
         .filter(|(d, _)| relax_types::const_eval::const_body(&u.prog, *d).is_some())
         .collect();
     // the check-mode interpreter (relax_types const_eval interp: rustc's CTFE checks of each
@@ -3228,6 +3247,7 @@ fn eval_items(up: *mut Unit, own: &[bool], tainted: &std::collections::HashSet<c
         stderr_line!("relax check: initializers (cpu, whole check): interpreter {:.2} s, to data {:.2} s, compiled and run {:.2} s, eval_init in all {:.2} s, cache records {:.2} s",
             ns(0), ns(1), ns(2), ns(3), ns(4));
     }
+    left_out
 }
 
 /// rustc's collect_and_partition_mono_items for a binary, reduced to its constants and its recursion

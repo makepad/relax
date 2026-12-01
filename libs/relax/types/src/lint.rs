@@ -559,6 +559,12 @@ pub fn take() -> (Vec<String>, Vec<String>) {
     (errors, warnings)
 }
 
+/// How many expectations reports have met so far: with `reported_len`, whether a pass said
+/// anything at all.
+pub fn fulfilled_len() -> usize {
+    FULFILLED.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// How many reports `take_reported` would return now: the reports a pass made are the ones
 /// between its start's and its end's count (`makepad check`'s verdict reuse tags them).
 pub fn reported_len() -> usize {

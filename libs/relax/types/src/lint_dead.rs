@@ -1467,7 +1467,7 @@ pub fn finish_imports(prog: &Program, tcx: &Tcx, deferred: Vec<Deferred>, errone
         let mut traits = d.traits;
         traits.extend(more.remove(&c.krate).unwrap_or_default());
         let reach = Reach::compute(prog, tcx, c);
-        let now = crate::lint_imports::check(prog, tcx, c, &reach, &traits, Judge::Recheck);
+        let now = crate::lint_imports::written(prog, c).map_or_else(Vec::new, |w| crate::lint_imports::check(prog, tcx, c, &reach, &traits, Judge::Recheck, w));
         cleared.extend(d.candidates.into_iter().filter(|x| !now.contains(x)));
     }
     cleared
@@ -1529,8 +1529,14 @@ fn finish_crate(cx: &CrateCx<'_>, traits: &HashSet<DefId>, late: bool, judge: Ju
     let CrateCx { prog, tcx, c, .. } = *cx;
     let reach = Reach::compute(prog, tcx, c);
     pt.mark("Reach::compute");
-    if late { late_lints(cx, &reach, pt); }
-    let candidates = crate::lint_imports::check(prog, tcx, c, &reach, traits, judge);
+    // what the import lint reads of the text alone (the scopes and the names written in them) on
+    // the pool beside the late lints; its judgement, which reads the recorded import uses, after
+    let written = crate::pool::scope(|sc| {
+        let written = sc.spawn(|| crate::lint_imports::written(prog, c));
+        if late { late_lints(cx, &reach, pt); }
+        written.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+    });
+    let candidates = written.map_or_else(Vec::new, |w| crate::lint_imports::check(prog, tcx, c, &reach, traits, judge, w));
     pt.mark("lint_imports::check");
     candidates
 }

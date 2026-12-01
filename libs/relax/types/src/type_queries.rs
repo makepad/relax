@@ -1480,7 +1480,11 @@ impl Tcx {
         for krate in 0..prog.crates.len() as u32 {
             if matches!(prog.syms.str(prog.crates[krate as usize].name),"core"|"alloc"|"std"|"proc_macro") { continue; }
             if crates.is_some_and(|c| !c.contains(&krate)) { continue; }
-            for &td in &traits_of[krate as usize] { providers.specialization_graph_with((krate,td), Some(&self.trait_impls_of[&td])).expect("coherence query"); }
+            let graph = |td: &DefId| { Providers { tcx: self, prog }.specialization_graph_with((krate,*td), Some(&self.trait_impls_of[td])).expect("coherence query"); };
+            // a check of named crates (`makepad check`): their traits' graphs on the pool, each
+            // trait's its own (the check's sort orders what they report by place and text); a
+            // run's coherence stays on the thread asked
+            if crates.is_some() { crate::lint::par_each(&traits_of[krate as usize], graph); } else { traits_of[krate as usize].iter().for_each(graph); }
             providers.crate_inherent_impls_overlap_check(DefId(krate)).expect("inherent coherence query");
         }
     }

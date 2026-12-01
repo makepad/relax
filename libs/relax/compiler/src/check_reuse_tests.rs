@@ -13,9 +13,10 @@ const CHILD: &str = "RELAX_CHECK_REUSE_CHILD";
 /// report their stored uses decided and how many of those candidates that cleared, how many item
 /// cells of a checked crate a body computed first, how many crates' item checks it replayed from
 /// stored item verdicts, how many item verdicts it verified, how many replayed item definitions
-/// it checked after all, its exit code.
+/// it checked after all, how many constants and statics stood as a check evaluated them, its
+/// exit code.
 #[derive(Debug)]
-struct Run { diags: Vec<String>, hits: usize, full: bool, replayed: usize, verified: usize, rechecked: usize, cleared: usize, in_body: usize, items: usize, items_verified: usize, items_again: usize, code: i32 }
+struct Run { diags: Vec<String>, hits: usize, full: bool, replayed: usize, verified: usize, rechecked: usize, cleared: usize, in_body: usize, items: usize, items_verified: usize, items_again: usize, stood: usize, code: i32 }
 
 /// The check of the package in `dir` in a child (`reuse_child`), with the store when `reuse`,
 /// the variables `env` set.
@@ -33,7 +34,7 @@ fn check_in_child_store(dir: &std::path::Path, reuse: bool, store: &std::path::P
     let out = crate::test_child::output(&mut cmd);
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
-    let mut run = Run { diags: Vec::new(), hits: 0, full: false, replayed: 0, verified: 0, rechecked: 0, cleared: 0, in_body: 0, items: 0, items_verified: 0, items_again: 0, code: -1 };
+    let mut run = Run { diags: Vec::new(), hits: 0, full: false, replayed: 0, verified: 0, rechecked: 0, cleared: 0, in_body: 0, items: 0, items_verified: 0, items_again: 0, stood: 0, code: -1 };
     for l in stderr.lines().chain(stdout.lines()) {
         if l.contains(": warning: ") || l.contains(": error: ") || l.contains(": E0") || l.contains("internal: ") { run.diags.push(l.to_string()); }
         let count = |what: &str| l.strip_prefix("relax check: ").and_then(|r| r.split_once(what)).and_then(|(n, _)| n.split(' ').next()?.parse().ok());
@@ -42,6 +43,7 @@ fn check_in_child_store(dir: &std::path::Path, reuse: bool, store: &std::path::P
         if let Some((n, v)) = l.strip_prefix("relax check: item checks of ").and_then(|r| r.split_once(" crates replayed from stored verdicts, ")) {
             (run.items, run.items_verified) = (n.parse().unwrap(), v.split(' ').next().unwrap().parse().unwrap());
         }
+        if let Some(n) = count(" constants and statics stand as evaluated") { run.stood = n; }
         if let Some(n) = l.strip_prefix("relax check: item checks run after all: ") { run.items_again = n.split(' ').next().unwrap().parse().unwrap(); }
         if let Some((_, r)) = l.strip_prefix("relax check: unused-import candidates in ").and_then(|r| r.split_once(" with replayed bodies: ")) {
             run.rechecked = r.split(' ').next().unwrap().parse().unwrap();
@@ -74,6 +76,7 @@ fn reuse_child() {
     std::env::set_var("RELAX_STD", concat!(env!("CARGO_MANIFEST_DIR"), "/std"));
     let mut sess = crate::Session::default();
     sess.options.const_fuel = true;
+    sess.options.tiny_const_eval_limit = std::env::var_os("RELAX_CHECK_REUSE_TINY_CONST_LIMIT").is_some();
     let sess = std::sync::Arc::new(sess);
     relax_types::macros::uses::record(true);
     relax_front::program::set_record_import_uses(true);
@@ -1392,6 +1395,83 @@ fn a_body_edit_replays_the_item_checks() {
     assert_eq!(again.code, 0, "{again:?}");
     let verify = check_in_child(&dir, true, &[("RELAX_CACHE", "verify"), ("RELAX_CHECK_REUSE_DROP_ITEM_USES", "1")]);
     assert!(has(&verify, "a stored item verdict differs from the item checks") == 1, "{verify:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A body edit leaves the constants and statics whose text it did not change as a passing check
+/// evaluated them, one another fn's body holds among them: they are not evaluated again. One the
+/// edited body holds is; an edit of a `const fn` (interface) evaluates them all; and an
+/// evaluation that said something (an expectation it met) is no part of a stored verdict, so it
+/// is said again.
+#[test]
+fn a_body_edit_leaves_unchanged_constants_and_statics_as_evaluated() {
+    if std::env::var_os(CHILD).is_some() { return; }
+    let lib = "pub mod vals { pub const fn two() -> u32 { 2 } }
+pub mod hit {
+    use crate::vals::two;
+    pub const N: u32 = 10 / two();
+    pub static S: u32 = N + two();
+}
+pub fn local() -> u32 { const KEPT: u32 = hit::N; KEPT }
+pub fn body() -> u32 { 1 }
+pub fn holds() -> u32 { hit::S + hit::N }
+const _: () = { const DEEP: u32 = hit::N + 1; let _ = DEEP; };
+";
+    let dir = package("standing", &[("lib.rs", lib), ("bin.rs", "fn main() { pkg::body(); pkg::holds(); pkg::local(); }\n")]);
+    let write = |text: &str| std::fs::write(dir.join("lib.rs"), text).unwrap();
+    let alike = |what: &str, env: &[(&str, &str)]| {
+        let reused = check_in_child(&dir, true, env);
+        let full = check_in_child(&dir, false, env);
+        assert_eq!((&reused.diags, reused.code), (&full.diags, full.code), "{what}: reused {reused:?}, full {full:?}");
+        reused
+    };
+    let first = check_in_child(&dir, true, &[]);
+    assert_eq!((first.code, first.stood), (0, 0), "{first:?}");
+    write(&lib.replace("{ 1 }", "{ 3 }"));
+    let reused = alike("a body edit", &[]);
+    assert_eq!((reused.items, reused.stood), (1, 5), "`N`, `S`, the `const _`, the constant in its block and the one `local` holds stand: {reused:?}");
+    let verify = check_in_child(&dir, true, &[("RELAX_CACHE", "verify")]);
+    assert!(verify.code == 0 && verify.stood == 0 && verify.diags.is_empty(), "Verify mode evaluates all: {verify:?}");
+    // a static the edited body holds is the body's text: evaluated
+    write(&lib.replace("{ 1 }", "{ static L: u32 = 1 / 0; L }"));
+    let reused = alike("a body's own static", &[]);
+    assert!(reused.items == 1 && reused.stood == 5 && reused.diags.iter().any(|d| d.contains("E0080")), "{reused:?}");
+    // the const fn both values rest on: the interface changed
+    write(&lib.replace("{ 2 }", "{ 0 }"));
+    let reused = alike("a const fn edit", &[]);
+    assert!(reused.stood == 0 && reused.diags.iter().any(|d| d.contains("E0080")), "{reused:?}");
+    // an evaluation that met an expectation: said again by every check, never stood on
+    let long = "#[expect(long_running_const_eval)]
+pub const LONG: u32 = { let mut i = 0; while i < 1000 { i += 1; } i };
+pub fn body() -> u32 { 1 }
+";
+    let tiny = [("RELAX_CHECK_REUSE_TINY_CONST_LIMIT", "1")];
+    write(long);
+    std::fs::write(dir.join("bin.rs"), "fn main() { pkg::body(); let _ = pkg::LONG; }\n").unwrap();
+    let first = alike("a long evaluation", &tiny);
+    assert_eq!(first.code, 0, "{first:?}");
+    write(&long.replace("{ 1 }", "{ 3 }"));
+    let reused = alike("a body edit beside a long evaluation", &tiny);
+    assert_eq!((reused.items, reused.stood), (0, 0), "no item verdict was stored: {reused:?}");
+    // the same one in a fn's body, written by an edit beside stored item verdicts: that body's
+    // verdict is not stored either, so a later edit elsewhere says it again
+    let quiet = "pub fn longer() -> u32 { 1 }
+pub fn body() -> u32 { 1 }
+";
+    let held = quiet.replace("pub fn longer() -> u32 { 1 }", "pub fn longer() -> u32 {
+    #[expect(long_running_const_eval)]
+    const LONG: u32 = { let mut i = 0; while i < 1000 { i += 1; } i };
+    LONG
+}");
+    std::fs::write(dir.join("bin.rs"), "fn main() { pkg::body(); pkg::longer(); }\n").unwrap();
+    write(quiet);
+    assert_eq!(check_in_child(&dir, true, &tiny).code, 0);
+    write(&held);
+    let first = alike("a body gains a long evaluation", &tiny);
+    assert_eq!(first.items, 1, "{first:?}");
+    write(&held.replace("pub fn body() -> u32 { 1 }", "pub fn body() -> u32 { 3 }"));
+    let reused = alike("a body edit beside a body with a long evaluation", &tiny);
+    assert_eq!(reused.items, 1, "{reused:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
