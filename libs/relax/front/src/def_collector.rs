@@ -1139,7 +1139,30 @@ mod legacy_attribute_tests {
 crate::collected_enum!(NodeId; 0 => AnonConst(e), 1 => InlineConst(e), 2 => OpaqueTy(t), 3 => AsyncReturn(i), 4 => AsyncBody(i), 5 => Closure(e), 6 => Field(n));
 crate::collected_fields!(LegacyConstArgs, callee, positions, const_args, value_args, invalid);
 
-crate::collected_fields!(LegacyOwner, file, ranges, calls, children, restricted);
+impl crate::crate_image::Codec for LegacyOwner {
+    fn put(&self, w: &mut Vec<u8>) {
+        let flags = (!self.ranges.is_empty() as u8)
+            | ((!self.calls.is_empty() as u8) << 1)
+            | ((!self.children.is_empty() as u8) << 2)
+            | ((!self.restricted.is_empty() as u8) << 3);
+        flags.put(w);
+        crate::collected::put_var(w, self.file as u64);
+        if !self.ranges.is_empty() { self.ranges.put(w); }
+        if !self.calls.is_empty() { self.calls.put(w); }
+        if !self.children.is_empty() { self.children.put(w); }
+        if !self.restricted.is_empty() { self.restricted.put(w); }
+    }
+    fn get(r: &mut crate::crate_image::Decode<'_>) -> Option<Self> {
+        let flags = u8::get(r)?;
+        if flags & !0x0f != 0 { return None; }
+        let file = u32::try_from(crate::collected::get_var(r)?).ok()?;
+        let ranges = if flags & 1 != 0 { crate::crate_image::Codec::get(r)? } else { Vec::new() };
+        let calls = if flags & 2 != 0 { crate::crate_image::Codec::get(r)? } else { Default::default() };
+        let children = if flags & 4 != 0 { crate::crate_image::Codec::get(r)? } else { Vec::new() };
+        let restricted = if flags & 8 != 0 { crate::crate_image::Codec::get(r)? } else { Vec::new() };
+        Some(Self { file, ranges, calls, children, restricted })
+    }
+}
 
 #[cfg(test)]
 mod round45_tests {

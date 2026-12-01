@@ -3662,7 +3662,7 @@ impl<'a> Parser<'a> {
                 params: self.ast.push_list(params),
                 variadic,
                 ret: OptTyId::from(ret),
-                lazy_body: Opt::from(lazy_body),
+                lazy_body: OptTokRange::from(lazy_body),
             },
             body,
         ))
@@ -4265,7 +4265,7 @@ impl<'a> Parser<'a> {
             let trait_path = if self.eat(T::KwAs) { Some(self.path(false)?) } else { None };
             self.expect_gt()?;
             qself = QSelfId(self.ast.base[14] + self.ast.qselfs.len() as u32);
-            self.ast.qselfs.push(QSelf { ty, trait_path: Opt::from(trait_path) });
+            self.ast.qselfs.push(QSelf { ty, trait_path: OptPath::from(trait_path) });
             self.expect(T::PathSep)?;
         } else if self.eat(T::PathSep) {
             global = true;

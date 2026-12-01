@@ -128,7 +128,11 @@ fn link_trait(prog: &mut Program, ti: usize, previous: &crate::fxhash::HashMap<D
             items.push(assoc);
             synthetics.push(assoc);
         }
-        prog.associated_types_for_impl_traits.insert(method, synthetics);
+        if !synthetics.is_empty() {
+            prog.associated_types_for_impl_traits.insert(method, synthetics);
+        } else {
+            prog.associated_types_for_impl_traits.remove(&method);
+        }
     }
     prog.traits[ti] = items;
 }
@@ -189,7 +193,11 @@ fn link_impl(prog: &mut Program, ii: usize, previous: &crate::fxhash::HashMap<De
             items.push(assoc);
             synthetics.push(assoc);
         }
-        prog.associated_types_for_impl_traits.insert(item, synthetics);
+        if !synthetics.is_empty() {
+            prog.associated_types_for_impl_traits.insert(item, synthetics);
+        } else {
+            prog.associated_types_for_impl_traits.remove(&item);
+        }
     }
     prog.impls[ii].items = items;
 }

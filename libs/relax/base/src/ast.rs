@@ -691,10 +691,43 @@ impl OptAbi {
     }
 }
 
-/// An optional compound value with a defined layout, for tree rows (an `Option<T>`'s layout is
-/// unspecified): a tag byte, then the value at its alignment (`#[repr(u8)]`).
+/// An optional token range in 8 bytes (lo == u32::MAX: none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
+pub struct OptTokRange(TokRange);
+
+impl OptTokRange {
+    pub const NONE: OptTokRange = OptTokRange(TokRange { lo: u32::MAX, hi: u32::MAX });
+    #[inline]
+    pub fn get(self) -> Option<TokRange> {
+        if self.0.lo == u32::MAX { None } else { Some(self.0) }
+    }
+    #[inline]
+    pub fn from(v: Option<TokRange>) -> OptTokRange {
+        v.map_or(OptTokRange::NONE, OptTokRange)
+    }
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self.0.lo == u32::MAX
+    }
+    #[inline]
+    pub fn is_some(self) -> bool {
+        self.0.lo != u32::MAX
+    }
+    #[inline]
+    pub fn map<U>(self, f: impl FnOnce(TokRange) -> U) -> Option<U> {
+        self.get().map(f)
+    }
+    #[inline]
+    pub fn map_or<U>(self, d: U, f: impl FnOnce(TokRange) -> U) -> U {
+        self.get().map_or(d, f)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<OptTokRange>() == 8);
+
+/// An optional compound value for same-build Pod tree rows, allowing niche optimization
+/// (e.g. `Opt<SelfParam>` stays 12 bytes instead of 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opt<T> {
     None,
     Some(T),
@@ -772,12 +805,48 @@ impl Path {
 
 const _: () = assert!(std::mem::size_of::<Path>() == 12);
 
+/// An optional `Path` in 12 bytes (lo == u32::MAX: none).
+#[derive(Debug, Clone, Copy)]
+pub struct OptPath(Path);
+
+impl OptPath {
+    pub const NONE: OptPath = OptPath(Path { segs: SegList { lo: 0, n: 0 }, lo: u32::MAX });
+    #[inline]
+    pub fn get(self) -> Option<Path> {
+        if self.0.lo == u32::MAX { None } else { Some(self.0) }
+    }
+    #[inline]
+    pub fn from(v: Option<Path>) -> OptPath {
+        v.map_or(OptPath::NONE, OptPath)
+    }
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self.0.lo == u32::MAX
+    }
+    #[inline]
+    pub fn is_some(self) -> bool {
+        self.0.lo != u32::MAX
+    }
+    #[inline]
+    pub fn map<U>(self, f: impl FnOnce(Path) -> U) -> Option<U> {
+        self.get().map(f)
+    }
+    #[inline]
+    pub fn map_or<U>(self, d: U, f: impl FnOnce(Path) -> U) -> U {
+        self.get().map_or(d, f)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<OptPath>() == 12);
+
 #[derive(Debug, Clone, Copy)]
 pub struct QSelf {
     pub ty: TyId,
     /// `<T as Trait>`: the trait path; number of segments of `segs` belonging to it
-    pub trait_path: Opt<Path>,
+    pub trait_path: OptPath,
 }
+
+const _: () = assert!(std::mem::size_of::<QSelf>() == 16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1346,8 +1415,11 @@ pub struct FnSig {
     pub variadic: bool,
     pub ret: OptTyId,
     /// lazy-body parse mode: the unparsed body's token range (inside the braces)
-    pub lazy_body: Opt<TokRange>,
+    pub lazy_body: OptTokRange,
 }
+
+const _: () = assert!(std::mem::size_of::<Opt<SelfParam>>() == 12);
+const _: () = assert!(std::mem::size_of::<FnSig>() == 64);
 
 #[derive(Debug, Clone, Copy)]
 pub struct FieldDef {

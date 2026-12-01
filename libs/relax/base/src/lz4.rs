@@ -184,6 +184,15 @@ fn decode(src: &[u8], dst: &mut Vec<u8>, expected: usize) -> Option<()> {
     Some(())
 }
 
+/// Decode into a caller-supplied uninitialized buffer (e.g. on the stack) without allocating.
+pub fn decompress_block_uninit<'a>(src: &[u8], dst: &'a mut [std::mem::MaybeUninit<u8>]) -> Option<&'a [u8]> {
+    let expected = dst.len();
+    if expected > src.len().saturating_mul(255) { return None; }
+    decode_into::<false>(src, dst, expected)?;
+    // SAFETY: decode_into succeeds only after initializing all `expected` bytes of `dst`.
+    Some(unsafe { std::slice::from_raw_parts(dst.as_ptr() as *const u8, expected) })
+}
+
 /// Decode into reusable storage. A failed decode leaves the vector empty.
 pub fn decompress_block_into(src: &[u8], dst: &mut Vec<u8>, expected_len: usize) -> bool {
     dst.clear();

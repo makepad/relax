@@ -43,9 +43,13 @@ pub struct Interner {
     has_late: std::sync::atomic::AtomicBool,
 }
 
+/// Above this symbol count, `MappedSyms` falls back from 1-word (24-bit id + 8-bit hash tag)
+/// slots to 2-word (32-bit id + 32-bit hash tag) power-of-two slots.
+const COMPACT_SYM_LIMIT: usize = (1 << 24) - 1;
+
 /// An interner's names in a collected image: offsets into one string section, and an
-/// open-addressed table (FxHash of the bytes, linear probing) of [id + 1 (0 = empty), the
-/// hash's low 32 bits] pairs, so a probe compares strings only on a likely match.
+/// open-addressed lookup table (FxHash of the bytes, linear probing) storing id + 1 with an
+/// inline hash tag so a probe compares strings only on a likely match.
 struct MappedSyms {
     offsets: &'static [u32],
     bytes: &'static [u8],
@@ -59,8 +63,25 @@ impl MappedSyms {
         unsafe { std::str::from_utf8_unchecked(b) }
     }
     fn get(&self, s: &str) -> Option<Sym> {
+        let h = sym_hash(s);
+        if self.len() < COMPACT_SYM_LIMIT {
+            let size = self.table.len();
+            let tag = (h as u32) << 24;
+            let mut at = fast_range(h, size);
+            loop {
+                let e = self.table[at];
+                if e == 0 { return None; }
+                if (e & 0xff00_0000) == tag {
+                    let id = (e & 0x00ff_ffff) - 1;
+                    if self.str(id as usize) == s { return Some(id); }
+                }
+                at += 1;
+                if at == size { at = 0; }
+            }
+        }
         let size = self.table.len() / 2;
-        let (mut at, tag) = sym_slot(s, size);
+        let tag = h as u32;
+        let mut at = (h >> (64 - size.trailing_zeros())) as usize;
         loop {
             let e = self.table[at * 2];
             if e == 0 { return None; }
@@ -69,14 +90,17 @@ impl MappedSyms {
         }
     }
 }
-/// (table slot, tag)
-fn sym_slot(s: &str, table: usize) -> (usize, u32) {
+#[inline]
+fn sym_hash(s: &str) -> u64 {
     use std::hash::Hasher;
     let mut h = crate::fxhash::FxHasher::default();
     h.write(s.as_bytes());
-    let h = h.finish();
-    // the multiply-rotate mix leaves its best bits at the top
-    ((h >> (64 - table.trailing_zeros())) as usize, h as u32)
+    h.finish()
+}
+#[inline]
+fn fast_range(h: u64, size: usize) -> usize {
+    // FxHash's multiply-rotate mix leaves its best entropy in the high bits.
+    ((h as u128 * size as u128) >> 64) as usize
 }
 
 /// First symbol of Interner::intern_late's names (disjoint from load-time interning).
@@ -152,16 +176,35 @@ impl Interner {
         let n = self.len();
         let mut offsets = Vec::with_capacity(n + 1);
         let mut bytes = Vec::new();
-        let size = (n * 2).next_power_of_two().max(2);
-        let mut table = vec![0u32; size * 2];
-        for (i, s) in self.names().enumerate() {
-            offsets.push(u32::try_from(bytes.len()).expect("symbol section size"));
-            bytes.extend_from_slice(s.as_bytes());
-            let (mut at, tag) = sym_slot(s, size);
-            while table[at * 2] != 0 { at = (at + 1) & (size - 1); }
-            table[at * 2] = i as u32 + 1;
-            table[at * 2 + 1] = tag;
-        }
+        let table = if n < COMPACT_SYM_LIMIT {
+            let size = ((n * 4) / 3).max(n + 1).max(2);
+            let mut table = vec![0u32; size];
+            for (i, s) in self.names().enumerate() {
+                offsets.push(u32::try_from(bytes.len()).expect("symbol section size"));
+                bytes.extend_from_slice(s.as_bytes());
+                let h = sym_hash(s);
+                let mut at = fast_range(h, size);
+                while table[at] != 0 {
+                    at += 1;
+                    if at == size { at = 0; }
+                }
+                table[at] = ((h as u32) << 24) | (i as u32 + 1);
+            }
+            table
+        } else {
+            let size = (n * 2).next_power_of_two().max(2);
+            let mut table = vec![0u32; size * 2];
+            for (i, s) in self.names().enumerate() {
+                offsets.push(u32::try_from(bytes.len()).expect("symbol section size"));
+                bytes.extend_from_slice(s.as_bytes());
+                let h = sym_hash(s);
+                let mut at = (h >> (64 - size.trailing_zeros())) as usize;
+                while table[at * 2] != 0 { at = (at + 1) & (size - 1); }
+                table[at * 2] = i as u32 + 1;
+                table[at * 2 + 1] = h as u32;
+            }
+            table
+        };
         offsets.push(u32::try_from(bytes.len()).expect("symbol section size"));
         image.add_owned(id, &offsets); image.add_bytes(id + 1, bytes); image.add_owned(id + 2, &table);
     }
@@ -170,8 +213,13 @@ impl Interner {
         let offsets: &'static [u32] = image.slice(k, id)?;
         let bytes = image.bytes(k + 1, id + 1)?;
         let table: &'static [u32] = image.slice(k + 2, id + 2)?;
-        if offsets.is_empty() || *offsets.last()? as usize != bytes.len() || table.len() < 4
-            || !(table.len() / 2).is_power_of_two() || table.len() / 2 < offsets.len() { return None; }
+        if offsets.is_empty() || *offsets.last()? as usize != bytes.len() { return None; }
+        let n = offsets.len() - 1;
+        if n < COMPACT_SYM_LIMIT {
+            if table.len() < 2 || table.len() <= n { return None; }
+        } else if table.len() < 4 || !(table.len() / 2).is_power_of_two() || table.len() / 2 <= n {
+            return None;
+        }
         Some(Self { image: Some(MappedSyms { offsets, bytes, table }), ..Default::default() })
     }
 }
