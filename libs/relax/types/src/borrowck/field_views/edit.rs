@@ -40,14 +40,46 @@ struct StmtRange {
 struct FileView<'a> {
     prog: &'a Program,
     file: u32,
+    authored_toks: std::cell::OnceCell<Option<Vec<crate::lexer::Tok>>>,
 }
 impl<'a> FileView<'a> {
+    fn new(prog: &'a Program, file: u32) -> Self {
+        Self { prog, file, authored_toks: std::cell::OnceCell::new() }
+    }
     fn pf(&self) -> &'a crate::parser::ParsedFile { &self.prog.files[self.file as usize] }
     fn ast(&self) -> &'a Ast { &self.pf().ast }
     fn text(&self, lo: u32, hi: u32) -> String { String::from_utf8_lossy(self.pf().bytes(lo, hi)).into_owned() }
 
+    fn local_toks(&self) -> Option<&[crate::lexer::Tok]> {
+        self.authored_toks
+            .get_or_init(|| {
+                let pf = self.pf();
+                if !pf.toks.is_sparse() || pf.token_input {
+                    return None;
+                }
+                let mut v = Vec::new();
+                crate::lexer::lex(&pf.src[..pf.src_len as usize], pf.edition, &mut v).ok().map(|()| v)
+            })
+            .as_deref()
+    }
+
+    fn tok_at(&self, i: u32) -> crate::lexer::Tok {
+        if let Some(toks) = self.local_toks() {
+            return toks.get(i as usize).copied().unwrap_or(crate::lexer::Tok { kind: crate::lexer::T::Eof, lo: 0, hi: 0 });
+        }
+        self.pf().tok(i)
+    }
+
+    fn tok_str(&self, i: u32) -> &str {
+        let t = self.tok_at(i);
+        std::str::from_utf8(self.pf().bytes(t.lo, t.hi)).unwrap_or("?")
+    }
+
     /// Index of the first token starting at or after `pos` (the token table is ordered by position).
     fn tok_from(&self, pos: u32) -> u32 {
+        if let Some(toks) = self.local_toks() {
+            return toks.partition_point(|t| t.kind != crate::lexer::T::Eof && t.lo < pos) as u32;
+        }
         let pf = self.pf();
         let eof = |i: u32| pf.tok(i).kind == crate::lexer::T::Eof;
         let mut hi = 1u32;
@@ -64,15 +96,15 @@ impl<'a> FileView<'a> {
         let mut i = self.tok_from(at);
         while i > 0 {
             i -= 1;
-            if self.pf().tok_text(i) == "let" { return Some(self.pf().tok(i).lo); }
+            if self.tok_str(i) == "let" { return Some(self.tok_at(i).lo); }
         }
         None
     }
     /// The `;` token starting at or after `end`, when it is the next token.
     fn semi_after(&self, end: u32) -> Option<u32> {
         let i = self.tok_from(end);
-        let t = self.pf().tok(i);
-        (self.pf().tok_text(i) == ";").then_some(t.hi)
+        let t = self.tok_at(i);
+        (self.tok_str(i) == ";").then_some(t.hi)
     }
 
     fn stmt_ranges(&self, block: BlockId) -> Vec<StmtRange> {
@@ -174,7 +206,7 @@ pub fn plan(prog: &Program, records: &[FvRecordRaw]) -> Vec<PlannedRewrite> {
     files.dedup();
     let mut out = Vec::new();
     for file in files {
-        let view = FileView { prog, file };
+        let view = FileView::new(prog, file);
         let mut recs: Vec<&FvRecordRaw> = records.iter().filter(|r| r.span.file == file).collect();
         recs.sort_by_key(|r| (r.span.lo, r.access.lo));
         recs.dedup_by_key(|r| (r.span.lo, r.access.lo));
@@ -285,7 +317,7 @@ pub fn plan_relaxed(prog: &Program, records: &[super::RelaxedRecord]) -> Vec<cra
                     let (l, c) = prog.files[span.file as usize].line_col(span.lo);
                     format!("{}:{}:{}", prog.file_paths[span.file as usize], l, c)
                 };
-                let view = FileView { prog, file: p.loan.file };
+                let view = FileView::new(prog, p.loan.file);
                 let planned = match p.lookup {
                     Some(lookup) if lookup.call.file == p.loan.file => relookup(&view, lookup),
                     Some(_) => Err("the lookup is in another file"),
@@ -306,7 +338,7 @@ pub fn plan_relaxed(prog: &Program, records: &[super::RelaxedRecord]) -> Vec<cra
                     let (l, c) = prog.files[span.file as usize].line_col(span.lo);
                     format!("{}:{}:{}", prog.file_paths[span.file as usize], l, c)
                 };
-                let view = FileView { prog, file: d.second.file };
+                let view = FileView::new(prog, d.second.file);
                 let planned = if d.first.file != d.second.file { Err("the borrows are in different files") } else { disjoint_rewrite(&view, d) };
                 let (fix, how) = match planned {
                     Ok((edits, what)) => (Some((prog.file_paths[d.second.file as usize].clone(), edits)), format!("will write: {what}")),

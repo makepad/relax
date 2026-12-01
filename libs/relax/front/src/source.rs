@@ -76,13 +76,24 @@ pub fn line_col(src: &[u8], starts: &[u32], pos: u32) -> (usize, usize) {
     (line + 1, (pos - starts[line]) as usize + 1)
 }
 
-/// Authored source bytes: shared heap bytes, or a view of a mapped image that outlives the load.
+/// Authored source bytes: shared heap bytes, a prefix of a shared buffer (e.g. `ParsedFile::src`),
+/// or a view of a mapped image that outlives the load.
 #[derive(Clone)]
-pub enum SourceBytes { Shared(Arc<[u8]>), Mapped(&'static [u8]) }
+pub enum SourceBytes {
+    Shared(Arc<[u8]>),
+    SharedPrefix(Arc<Vec<u8>>, usize),
+    Mapped(&'static [u8]),
+}
 
 impl std::ops::Deref for SourceBytes {
     type Target = [u8];
-    fn deref(&self) -> &[u8] { match self { Self::Shared(src) => src, Self::Mapped(src) => src } }
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Shared(src) => src,
+            Self::SharedPrefix(src, len) => &src[..(*len).min(src.len())],
+            Self::Mapped(src) => src,
+        }
+    }
 }
 
 impl From<Arc<[u8]>> for SourceBytes {
@@ -305,20 +316,36 @@ impl SourceRegistry {
         Ok(source)
     }
 
-    /// The one switch from owned to mapped authored bytes: `path`'s file image is now mapped
+    /// Register a snapshot from any `SourceBytes` variant without forcing a copy.
+    pub fn register_bytes(&self, path: &str, bytes: SourceBytes) -> Result<u32, String> {
+        let id = self.source_id(path);
+        let entry = self.entry(id)?;
+        let mut st = entry.state();
+        let saved = st.snapshot.get_or_insert_with(|| bytes.clone());
+        if **saved != *bytes {
+            return Err(format!("source snapshot changed during load: {path}"));
+        }
+        Ok(id)
+    }
+
+    /// The one switch from owned to mapped/shared authored bytes: `path`'s file image is now mapped
     /// and its authored source is `src`. The registry entry (and its cached SourceFile) drops
     /// the owned bytes after they are shown identical; otherwise it stays owned and is counted.
     /// Holders of an earlier `Arc<SourceFile>` keep that file's bytes only while they hold it.
-    /// Returns true when the entry's authored bytes are now (or already were) the mapped `src`:
+    /// Returns true when the entry's authored bytes are now (or already were) backed by `src`:
     /// only then may the caller release the file's read snapshot.
     pub fn map_authored(&self, path: &str, src: &'static [u8]) -> bool {
+        self.map_authored_bytes(path, SourceBytes::Mapped(src))
+    }
+
+    pub fn map_authored_bytes(&self, path: &str, replacement: SourceBytes) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(id) = self.find(path) else { MAPPED_SOURCE_NOT_FOUND.fetch_add(1, Relaxed); return false };
         let Ok(entry) = self.entry(id) else { MAPPED_SOURCE_NOT_FOUND.fetch_add(1, Relaxed); return false };
         let mut st = entry.state();
         match &st.snapshot {
-            Some(SourceBytes::Shared(owned)) if **owned == *src => {
-                st.snapshot = Some(SourceBytes::Mapped(src));
+            Some(SourceBytes::Shared(owned)) if **owned == *replacement => {
+                st.snapshot = Some(replacement);
                 st.source = None;
                 MAPPED_SOURCES.fetch_add(1, Relaxed);
                 true

@@ -941,12 +941,18 @@ pub(crate) enum ScanBytes {
     Owned(Vec<u8>),
     Mapped(&'static [u8]),
     Shared(Arc<[u8]>),
+    SharedPrefix(Arc<Vec<u8>>, usize),
 }
 impl std::ops::Deref for ScanBytes {
     type Target = [u8];
     #[inline]
     fn deref(&self) -> &[u8] {
-        match self { Self::Owned(v) => v, Self::Mapped(s) => s, Self::Shared(a) => a }
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(s) => s,
+            Self::Shared(a) => a,
+            Self::SharedPrefix(a, len) => &a[..(*len).min(a.len())],
+        }
     }
 }
 impl From<Vec<u8>> for ScanBytes {
@@ -956,6 +962,7 @@ impl From<&crate::source::SourceBytes> for ScanBytes {
     fn from(src: &crate::source::SourceBytes) -> Self {
         match src {
             crate::source::SourceBytes::Shared(a) => Self::Shared(a.clone()),
+            crate::source::SourceBytes::SharedPrefix(a, len) => Self::SharedPrefix(a.clone(), *len),
             crate::source::SourceBytes::Mapped(m) => Self::Mapped(m),
         }
     }

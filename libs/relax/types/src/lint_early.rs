@@ -289,21 +289,37 @@ fn token_lints(prog: &Program, own: &[bool]) {
         let krate = prog.file_crate.get(f).copied().unwrap_or(u32::MAX);
         if !own.get(krate as usize).copied().unwrap_or(false) { continue; }
         let edition = pf.edition;
-        let n = pf.toks.len();
+        // For sparse/compact mapped token tables, re-lex only this own file's authored prefix
+        // into a temporary Vec (dropped at loop end) so we never materialize the full token table.
+        let mut local_toks: Option<Vec<crate::lexer::Tok>> = None;
+        if pf.toks.is_sparse() && !pf.token_input {
+            let mut v = Vec::new();
+            if crate::lexer::lex(&pf.src[..pf.src_len as usize], edition, &mut v).is_ok() {
+                local_toks = Some(v);
+            }
+        }
+        let eof = crate::lexer::Tok { kind: T::Eof, lo: u32::MAX, hi: u32::MAX };
+        let get_tok = |i: usize| -> crate::lexer::Tok {
+            match &local_toks {
+                Some(v) => v.get(i).copied().unwrap_or(eof),
+                None => tk(pf, i),
+            }
+        };
+        let n = local_toks.as_ref().map_or_else(|| pf.toks.len(), Vec::len);
         // delimiters: whether each open one belongs to a macro definition or call
         let mut delims: Vec<bool> = Vec::new();
         let mut spans: Option<Vec<(u32, u32, DefId)>> = None;
         let mut root: Option<DefId> = None;
         let mut prev = T::Eof;
         for i in 0..n {
-            let t = tk(pf, i);
+            let t = get_tok(i);
             if t.lo >= pf.src_len { break; }
             let under_macro = delims.last().copied().unwrap_or(false);
             match t.kind {
                 T::OpenParen | T::OpenBracket | T::OpenBrace => {
                     // `name!(` and `macro_rules! name {`
-                    let is_call = prev == T::Not && i >= 2 && matches!(tk(pf, i - 2).kind, T::Ident | T::RawIdent | T::KwTry | T::KwAsync | T::KwAwait | T::KwDyn);
-                    let is_def = prev == T::Ident && i >= 3 && tk(pf, i - 2).kind == T::Not && pf.bytes(tk(pf, i - 3).lo, tk(pf, i - 3).hi) == b"macro_rules";
+                    let is_call = prev == T::Not && i >= 2 && matches!(get_tok(i - 2).kind, T::Ident | T::RawIdent | T::KwTry | T::KwAsync | T::KwAwait | T::KwDyn);
+                    let is_def = prev == T::Ident && i >= 3 && get_tok(i - 2).kind == T::Not && pf.bytes(get_tok(i - 3).lo, get_tok(i - 3).hi) == b"macro_rules";
                     delims.push(under_macro || is_call || is_def);
                 }
                 T::CloseParen | T::CloseBracket | T::CloseBrace => { delims.pop(); }
@@ -314,7 +330,7 @@ fn token_lints(prog: &Program, own: &[bool]) {
                     let kw = match name {
                         b"async" | b"await" | b"try" if edition < 2018 => Some((&KEYWORD_IDENTS_2018, "2018")),
                         // `dyn` as a keyword of a type is no identifier; inside macros it is left alone
-                        b"dyn" if edition < 2018 && !under_macro && !(t.kind == T::Ident && !matches!(prev, T::PathSep | T::Dot) && matches!(tk(pf, i + 1).kind, T::Ident | T::PathSep | T::KwFor | T::Question | T::Lifetime | T::OpenParen)) => Some((&KEYWORD_IDENTS_2018, "2018")),
+                        b"dyn" if edition < 2018 && !under_macro && !(t.kind == T::Ident && !matches!(prev, T::PathSep | T::Dot) && matches!(get_tok(i + 1).kind, T::Ident | T::PathSep | T::KwFor | T::Question | T::Lifetime | T::OpenParen)) => Some((&KEYWORD_IDENTS_2018, "2018")),
                         b"gen" if edition < 2024 => Some((&KEYWORD_IDENTS_2024, "2024")),
                         _ => None,
                     };
@@ -3501,6 +3517,17 @@ fn type_start(pf: &crate::parser::ParsedFile, ast: &Ast, t: TyId) -> u32 {
 
 /// The end of the token before `at` (whitespace and comments skipped).
 fn skip_ws_back_pos(pf: &crate::parser::ParsedFile, at: u32) -> u32 {
+    if pf.toks.is_sparse() && !pf.token_input && at <= pf.src_len {
+        let mut p = at as usize;
+        let bytes = &pf.src[..pf.src_len as usize];
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        // Fast path when no block comment or line comment precedes `at`.
+        if p < 2 || (&bytes[p - 2..p] != b"*/" && !bytes[..p].rsplit(|&b| b == b'\n').next().is_some_and(|line| line.windows(2).any(|w| w == b"//"))) {
+            return p as u32;
+        }
+    }
     let i = pf.toks.partition_point(|t| t.lo < at);
     if i == 0 { return at; }
     pf.toks.get(i - 1).map_or(at, |t| t.hi)

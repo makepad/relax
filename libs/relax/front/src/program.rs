@@ -1809,8 +1809,8 @@ impl Program {
             let _profile = crate::load_profile::span(self.session.runtime.profile, "front-image-write", path);
             if write_image(sink, path, pf) == 0 { return; }
         }
-        if let (crate::arena::Arena::Mapped(src), Some(c)) = (&pf.src, self.crates.get(krate as usize)) {
-            if c.context.sources().map_authored(path, &src[..pf.src_len as usize]) {
+        if let (Some(src), Some(c)) = (pf.src.to_source_bytes(pf.src_len as usize), self.crates.get(krate as usize)) {
+            if c.context.sources().map_authored_bytes(path, src) {
                 let key = crate::vfs::ReadSnapshot::key(path);
                 // (a load's contexts share one snapshot: the distinct ones are a handful)
                 let mut reads: Vec<*const crate::vfs::ReadSnapshot> = Vec::new();
@@ -1896,10 +1896,7 @@ impl Program {
                 Some((mut pf, _)) => {
                     PARSE_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // (the source out of the worker's image is copied: the image stays the run store's)
-                    src = Some(match std::mem::take(&mut pf.src) {
-                        crate::arena::Arena::Mapped(s) => s[..x.src_len].to_vec(),
-                        mut owned => { owned.truncate(x.src_len); owned.into_vec() }
-                    });
+                    src = Some(std::mem::take(&mut pf.src).into_authored_vec(x.src_len));
                 }
                 None => {
                     PARSE_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

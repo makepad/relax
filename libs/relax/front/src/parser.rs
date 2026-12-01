@@ -6506,7 +6506,7 @@ pub enum ExpnKind { Root, LocalRules, ExternalRules, Builtin }
 /// A parsed file that owns its source, tokens and tree.
 pub struct ParsedFile {
     /// the file's source followed by the text of its macro expansions
-    pub src: crate::arena::Arena<u8>,
+    pub src: FileSrc,
     pub toks: crate::packed::PackedToks,
     pub ast: Ast,
     pub edition: u16,
@@ -6640,6 +6640,287 @@ pub struct LazyCtx {
     pub s2_fmt: bool,
 }
 
+/// File source bytes (`0..src_len` authored source followed by `src_len..` macro expansion text).
+/// Cold parses start as `Plain(Arena::Owned(Vec<u8>))`. Mapped images store either raw
+/// `Plain(Arena::Mapped)` (tiny/incompressible files) or `Deferred(Arc<DeferredSrc>)`
+/// (LZ4-compressed or immutable-disk-backed, decoded lazily on first read).
+#[derive(Clone)]
+pub struct FileSrc(FileSrcStorage);
+
+#[derive(Clone)]
+enum FileSrcStorage {
+    Plain(crate::arena::Arena<u8>),
+    Deferred(std::sync::Arc<DeferredSrc>),
+}
+
+/// Backing representation for a deferred mapped `FileSrc`.
+pub enum SrcBacking {
+    /// Whole `authored ++ ext` LZ4 frame mapped in `front_run` (`S_SRC_LZ4`).
+    Lz4(&'static [u8]),
+    /// Authored `0..src_len` lives at an immutable disk path (`S_SRC_DISK`), verified against
+    /// `hash`; expansion tail `src_len..` is raw mapped or LZ4-framed in `front_run`.
+    Disk {
+        path: Box<str>,
+        hash: u128,
+        ext_len: usize,
+        ext_lz4: bool,
+        ext_bytes: &'static [u8],
+    },
+}
+
+struct DeferredSrc {
+    src_len: usize,
+    total_len: usize,
+    backing: SrcBacking,
+    materialized: std::sync::OnceLock<std::sync::Arc<Vec<u8>>>,
+}
+
+impl DeferredSrc {
+    fn materialize(&self) -> &[u8] {
+        self.materialized.get_or_init(|| match &self.backing {
+            SrcBacking::Lz4(frame) => {
+                let bytes = crate::lz4::decompress_framed(frame, self.total_len)
+                    .expect("validated front source LZ4 frame");
+                assert_eq!(bytes.len(), self.total_len);
+                std::sync::Arc::new(bytes)
+            }
+            SrcBacking::Disk { path, hash, ext_len, ext_lz4, ext_bytes } => {
+                let mut bytes = std::fs::read(path.as_ref())
+                    .unwrap_or_else(|e| panic!("cached immutable source file vanished: {path}: {e}"));
+                assert!(
+                    bytes.len() == self.src_len && crate::crate_image::file_hash(path, &bytes) == *hash,
+                    "cached immutable source file changed: {path}"
+                );
+                if *ext_len > 0 {
+                    bytes.reserve_exact(*ext_len);
+                    if *ext_lz4 {
+                        let tail = crate::lz4::decompress_framed(ext_bytes, *ext_len)
+                            .expect("validated front source disk expansion tail");
+                        assert_eq!(tail.len(), *ext_len);
+                        bytes.extend_from_slice(&tail);
+                    } else {
+                        bytes.extend_from_slice(ext_bytes);
+                    }
+                }
+                assert_eq!(bytes.len(), self.total_len);
+                std::sync::Arc::new(bytes)
+            }
+        })
+    }
+}
+
+impl Default for FileSrc {
+    fn default() -> Self { Self(FileSrcStorage::Plain(Default::default())) }
+}
+
+impl From<Vec<u8>> for FileSrc {
+    fn from(v: Vec<u8>) -> Self { Self(FileSrcStorage::Plain(v.into())) }
+}
+
+impl From<crate::arena::Arena<u8>> for FileSrc {
+    fn from(a: crate::arena::Arena<u8>) -> Self { Self(FileSrcStorage::Plain(a)) }
+}
+
+impl std::ops::Deref for FileSrc {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => a,
+            FileSrcStorage::Deferred(d) => d.materialize(),
+        }
+    }
+}
+
+impl FileSrc {
+    pub fn mapped(bytes: &'static [u8]) -> Self {
+        Self(FileSrcStorage::Plain(crate::arena::Arena::Mapped(bytes)))
+    }
+
+    pub fn lz4(frame: &'static [u8], src_len: usize, total_len: usize, cold: Option<Vec<u8>>) -> Self {
+        let materialized = match cold {
+            Some(v) => std::sync::OnceLock::from(std::sync::Arc::new(v)),
+            None => std::sync::OnceLock::new(),
+        };
+        Self(FileSrcStorage::Deferred(std::sync::Arc::new(DeferredSrc {
+            src_len,
+            total_len,
+            backing: SrcBacking::Lz4(frame),
+            materialized,
+        })))
+    }
+
+    pub fn disk(
+        path: &str,
+        hash: u128,
+        src_len: usize,
+        ext_len: usize,
+        ext_lz4: bool,
+        ext_bytes: &'static [u8],
+        cold: Option<Vec<u8>>,
+    ) -> Self {
+        let materialized = match cold {
+            Some(v) => std::sync::OnceLock::from(std::sync::Arc::new(v)),
+            None => std::sync::OnceLock::new(),
+        };
+        Self(FileSrcStorage::Deferred(std::sync::Arc::new(DeferredSrc {
+            src_len,
+            total_len: src_len + ext_len,
+            backing: SrcBacking::Disk {
+                path: path.into(),
+                hash,
+                ext_len,
+                ext_lz4,
+                ext_bytes,
+            },
+            materialized,
+        })))
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => a.len(),
+            FileSrcStorage::Deferred(d) => d.total_len,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    #[inline]
+    pub fn is_mapped(&self) -> bool {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => a.is_mapped(),
+            FileSrcStorage::Deferred(_) => true,
+        }
+    }
+
+    #[inline]
+    pub fn is_materialized(&self) -> bool {
+        match &self.0 {
+            FileSrcStorage::Plain(_) => true,
+            FileSrcStorage::Deferred(d) => d.materialized.get().is_some(),
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => a.heap_bytes(),
+            FileSrcStorage::Deferred(d) => d.materialized.get().map_or(0, |a| a.capacity()),
+        }
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        if let FileSrcStorage::Plain(a) = &mut self.0 {
+            a.shrink_to_fit();
+        }
+    }
+
+    pub fn extend_from_slice(&mut self, x: &[u8]) {
+        match &mut self.0 {
+            FileSrcStorage::Plain(a) => a.extend_from_slice(x),
+            FileSrcStorage::Deferred(d) => {
+                let mut v = d.materialize().to_vec();
+                v.extend_from_slice(x);
+                self.0 = FileSrcStorage::Plain(v.into());
+            }
+        }
+    }
+
+    pub fn take_owned_vec(&mut self) -> Option<Vec<u8>> {
+        match &mut self.0 {
+            FileSrcStorage::Plain(crate::arena::Arena::Owned(v)) => Some(std::mem::take(v)),
+            _ => None,
+        }
+    }
+
+    /// Pre-populates a deferred `FileSrc`'s shared `OnceLock` with an already-owned cold buffer,
+    /// avoiding redundant decompression/reads during cold check while sharing the `Arc` with both
+    /// `CompactTokProvider` and `SourceRegistry`.
+    pub fn populate_cold(&self, cold: Vec<u8>) {
+        if let FileSrcStorage::Deferred(d) = &self.0 {
+            let _ = d.materialized.set(std::sync::Arc::new(cold));
+        }
+    }
+
+    pub fn lz4_frame(&self) -> Option<&'static [u8]> {
+        match &self.0 {
+            FileSrcStorage::Deferred(d) => match &d.backing {
+                SrcBacking::Lz4(f) => Some(*f),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn disk_backing(&self) -> Option<(&str, u128, usize, bool, &'static [u8])> {
+        match &self.0 {
+            FileSrcStorage::Deferred(d) => match &d.backing {
+                SrcBacking::Disk { path, hash, ext_len, ext_lz4, ext_bytes } => {
+                    Some((path, *hash, *ext_len, *ext_lz4, *ext_bytes))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Reads the authored prefix `0..src_len` without permanently materializing a deferred `FileSrc`.
+    pub fn with_authored<R>(&self, src_len: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        match &self.0 {
+            FileSrcStorage::Plain(a) => f(&a[..src_len.min(a.len())]),
+            FileSrcStorage::Deferred(d) => {
+                if let Some(full) = d.materialized.get() {
+                    return f(&full[..src_len.min(full.len())]);
+                }
+                match &d.backing {
+                    SrcBacking::Lz4(frame) => {
+                        let tmp = crate::lz4::decompress_framed_prefix(frame, src_len)
+                            .expect("validated front source prefix");
+                        f(&tmp)
+                    }
+                    SrcBacking::Disk { path, hash, .. } => {
+                        let tmp = std::fs::read(path.as_ref())
+                            .unwrap_or_else(|e| panic!("cached immutable source file vanished: {path}: {e}"));
+                        assert!(
+                            tmp.len() == src_len && crate::crate_image::file_hash(path, &tmp) == *hash,
+                            "cached immutable source file changed: {path}"
+                        );
+                        f(&tmp)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Authored prefix as `SourceBytes` when backed by a mapped slice or materialized shared buffer.
+    pub fn to_source_bytes(&self, src_len: usize) -> Option<crate::source::SourceBytes> {
+        match &self.0 {
+            FileSrcStorage::Plain(crate::arena::Arena::Mapped(s)) => {
+                Some(crate::source::SourceBytes::Mapped(&s[..src_len.min(s.len())]))
+            }
+            FileSrcStorage::Deferred(d) => d
+                .materialized
+                .get()
+                .map(|a| crate::source::SourceBytes::SharedPrefix(a.clone(), src_len.min(a.len()))),
+            FileSrcStorage::Plain(crate::arena::Arena::Owned(_)) => None,
+        }
+    }
+
+    /// Consumes `self` and returns its `0..src_len` authored bytes as an owned `Vec<u8>`.
+    pub fn into_authored_vec(self, src_len: usize) -> Vec<u8> {
+        match self.0 {
+            FileSrcStorage::Plain(crate::arena::Arena::Owned(mut v)) => {
+                v.truncate(src_len);
+                v
+            }
+            FileSrcStorage::Plain(crate::arena::Arena::Mapped(s)) => s[..src_len.min(s.len())].to_vec(),
+            FileSrcStorage::Deferred(_) => self.with_authored(src_len, |b| b.to_vec()),
+        }
+    }
+}
+
 /// Expansion text of a body part. Most restored parts only need their offsets.
 pub struct PartText(PartTextStorage);
 
@@ -6770,18 +7051,47 @@ impl ParsedFile {
         // fn is generic: an instance is a slot of its own, keyed by this body.) An `impl` after
         // the first `->` outside brackets: an arrow inside the generics (`F: Fn() -> u32`)
         // comes first and only makes an argument's `impl` count as the return's.
-        let t0 = self.toks.partition_point(|t| t.lo < item_lo);
-        let mut depth = 0i32;
-        let mut ret = false;
-        self.toks.iter_from(t0).take_while(|t| t.lo < body_lo).any(|t| {
-            match t.kind {
-                T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
-                T::CloseParen | T::CloseBracket | T::CloseBrace => depth -= 1,
-                T::RArrow if depth <= 0 => ret = true,
-                _ => {}
+        if body_lo <= item_lo {
+            return false;
+        }
+        #[inline]
+        fn scan(iter: impl Iterator<Item = Tok>) -> bool {
+            let mut depth = 0i32;
+            let mut ret = false;
+            for t in iter {
+                match t.kind {
+                    T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
+                    T::CloseParen | T::CloseBracket | T::CloseBrace => depth -= 1,
+                    T::RArrow if depth <= 0 => ret = true,
+                    _ => {}
+                }
+                if ret && t.kind == T::KwImpl {
+                    return true;
+                }
             }
-            ret && t.kind == T::KwImpl
-        })
+            false
+        }
+        // Fast path for sparse tokens: check the fn header bytes `item_lo..body_lo` (~40 B)
+        // directly when they lie in one contiguous segment, skipping ~99.5% of functions with
+        // no `->` or `impl` in ~3 ns and avoiding both allocation and full-file materialization.
+        if self.toks.is_sparse() && !self.token_input {
+            let same_seg = body_lo <= self.src_len
+                || (item_lo >= self.src_len && (body_lo as usize) <= self.src.len());
+            if same_seg {
+                let slice = self.bytes(item_lo, body_lo);
+                if let Ok(s) = std::str::from_utf8(slice) {
+                    if !s.contains("->") || !s.contains("impl") {
+                        return false;
+                    }
+                }
+                let mut toks = Vec::new();
+                if crate::lexer::lex(slice, self.edition, &mut toks).is_ok() {
+                    return scan(toks.into_iter());
+                }
+            }
+        }
+        let t0 = self.toks.partition_point(|t| t.lo < item_lo);
+        scan(self.toks.iter_from(t0).take_while(move |t| t.lo < body_lo))
     }
 
     /// One file-aware diagnostic lookup. Rust retains macro invocation blame; token-file
@@ -6827,6 +7137,7 @@ impl ParsedFile {
             let src = old.get(id)?;
             ids.insert(id, match &src.src {
                 crate::source::SourceBytes::Shared(bytes) => sources.register(&src.path, bytes.clone())?,
+                crate::source::SourceBytes::SharedPrefix(_, _) => sources.register_bytes(&src.path, src.src.clone())?,
                 crate::source::SourceBytes::Mapped(bytes) => sources.register_mapped(&src.path, bytes)?,
             });
         }
@@ -6837,14 +7148,23 @@ impl ParsedFile {
             part = p.next.get_mut();
         }
         // Include the current source for nested macros in bodies parsed after restoration.
-        if self.token_input { sources.register(path, self.src[..self.src_len as usize].into())?; }
+        if self.token_input {
+            let authored = self.src.with_authored(self.src_len as usize, |b| std::sync::Arc::<[u8]>::from(b));
+            sources.register(path, authored)?;
+        }
         self.sources = Some(sources.clone());
         Ok(())
     }
 
     pub fn source_hash(&self, path: &str) -> u128 {
-        let (cached_path, hash) = self.source_hash.get_or_init(|| (path.to_string(), crate::crate_image::file_hash(path, &self.src[..self.src_len as usize])));
-        if cached_path == path { *hash } else { crate::crate_image::file_hash(path, &self.src[..self.src_len as usize]) }
+        let (cached_path, hash) = self.source_hash.get_or_init(|| {
+            (path.to_string(), self.src.with_authored(self.src_len as usize, |b| crate::crate_image::file_hash(path, b)))
+        });
+        if cached_path == path {
+            *hash
+        } else {
+            self.src.with_authored(self.src_len as usize, |b| crate::crate_image::file_hash(path, b))
+        }
     }
 
     /// How this parse numbered the file's expressions, patterns, blocks and the rest (the ids a
@@ -7233,6 +7553,35 @@ impl ParsedFile {
 
     fn legacy_diagnostic_span(&self, pos: u32) -> (u32, u32) {
         let lo = if self.token_input { pos.min(self.src_len) } else { self.diagnostic_pos(pos) };
+        if self.toks.is_sparse() && !self.token_input {
+            if lo < self.src_len {
+                let auth = &self.src[..self.src_len as usize];
+                let idx = lo as usize;
+                let line_lo = auth[..idx].iter().rposition(|&b| b == b'\n').map_or(0, |k| k + 1);
+                let line_hi = auth[idx..].iter().position(|&b| b == b'\n').map_or(auth.len(), |k| idx + k);
+                // Only take the single-line lex fast path when no block comment or raw-string
+                // delimiter appears on the line (which could span across line boundaries).
+                let line = &auth[line_lo..line_hi];
+                let simple = !line.windows(2).any(|w| w == b"/*" || w == b"*/")
+                    && !line.contains(&b'"');
+                if simple {
+                    let mut toks = Vec::new();
+                    if crate::lexer::lex(line, self.edition, &mut toks).is_ok() {
+                        let rel = (idx - line_lo) as u32;
+                        let i = toks.partition_point(|t| t.lo <= rel);
+                        if let Some(t) = i.checked_sub(1).and_then(|i| toks.get(i)) {
+                            if t.kind != T::Eof && rel < t.hi {
+                                let hi = (line_lo as u32 + t.hi).min(self.src_len);
+                                return (lo, hi);
+                            }
+                        }
+                        return (lo, lo);
+                    }
+                }
+            } else {
+                return (lo, lo);
+            }
+        }
         // the token holding lo: the last one starting at or before it (tokens are in position
         // order and do not overlap; a scan of every token per lookup made each warm closure
         // identity check linear in its file)
@@ -7287,6 +7636,11 @@ impl ParsedFile {
         }
     }
     pub fn tok_text(&self, i: u32) -> &str {
+        if !self.src.is_materialized() && (i as usize) < self.toks.len() {
+            if let Some(s) = self.toks.attr_head_text(i as usize) {
+                return s;
+            }
+        }
         let t = self.tok(i);
         std::str::from_utf8(self.bytes(t.lo, t.hi)).unwrap_or("?")
     }

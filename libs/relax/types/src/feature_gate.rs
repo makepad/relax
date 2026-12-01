@@ -202,6 +202,57 @@ impl<'a> Gates<'a> {
     /// the ones it then strips, which the parser has already removed from the tree here.
     /// (A `cfg` nested in a stripped item is gated too, where rustc never evaluates it.)
     fn cfg_scan(&mut self) {
+        if self.pf.toks.is_sparse() && !self.pf.token_input {
+            let mut local = Vec::new();
+            if crate::lexer::lex(&self.pf.src[..self.pf.src_len as usize], self.pf.edition, &mut local).is_ok() {
+                let mut skip_bytes: Vec<(u32, u32)> = self.ast.items.iter().filter_map(|it| match it.kind {
+                    ItemKind::MacroRules(r) if r.hi > r.lo => {
+                        let lo = self.pf.tok(r.lo).lo;
+                        let hi = self.pf.tok(r.hi - 1).hi;
+                        (lo < self.pf.src_len && hi > lo).then_some((lo, hi))
+                    }
+                    _ => None,
+                }).collect();
+                skip_bytes.sort_unstable();
+                let n = local.len();
+                let mut i = 1;
+                while i + 2 < n {
+                    let t = local[i];
+                    if t.lo >= self.pf.src_len { break; }
+                    let name = if t.kind == T::Ident { self.pf.bytes(t.lo, t.hi) } else { &[][..] };
+                    let (is_cfg, is_attr) = (name == b"cfg", name == b"cfg_attr");
+                    if (is_cfg || is_attr) && !skip_bytes.iter().any(|&(lo, hi)| t.lo >= lo && t.lo < hi) {
+                        let after = local[i + 1].kind;
+                        let before = local[i - 1].kind;
+                        let attr = before == T::OpenBracket && after == T::OpenParen;
+                        let mac = is_cfg && after == T::Not && local[i + 2].kind == T::OpenParen;
+                        if attr || mac {
+                            let open = if attr { i + 1 } else { i + 2 };
+                            let mut depth = 0i32;
+                            let mut j = open;
+                            let mut end = n;
+                            while j < n {
+                                match local[j].kind {
+                                    T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
+                                    T::CloseParen | T::CloseBracket | T::CloseBrace => {
+                                        depth -= 1;
+                                        if depth == 0 { end = j; break; }
+                                    }
+                                    T::Comma if depth == 1 && is_attr => { end = j; break; }
+                                    _ => {}
+                                }
+                                j += 1;
+                            }
+                            self.cfg_gates_in_slice(&local, open + 1, end);
+                            i = end.max(i + 1);
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                return;
+            }
+        }
         let mut skip: Vec<(u32, u32)> = self.ast.items.iter().filter_map(|it| match it.kind {
             ItemKind::MacroRules(r) => Some((r.lo, r.hi)),
             _ => None,
@@ -239,6 +290,26 @@ impl<'a> Gates<'a> {
                     self.cfg_gates_in(open + 1, end);
                     i = end.max(i + 1);
                     continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn cfg_gates_in_slice(&mut self, toks: &[crate::lexer::Tok], lo: usize, hi: usize) {
+        let mut i = lo;
+        while i < hi {
+            let t = toks[i];
+            if t.kind == T::Ident {
+                let name = String::from_utf8_lossy(self.pf.bytes(t.lo, t.hi)).into_owned();
+                let call = i + 1 < hi && toks[i + 1].kind == T::OpenParen;
+                let pos = t.lo;
+                if call && name == "target" {
+                    self.gate("cfg_target_compact", pos, "compact `cfg(target(..))` is experimental and subject to change");
+                } else if !call || name == "version" {
+                    if let Some(&(cfg_name, feature)) = GATED_CFGS.iter().find(|(n, _)| *n == name) {
+                        self.gate(feature, pos, &format!("`cfg({})` is experimental and subject to change", cfg_name));
+                    }
                 }
             }
             i += 1;

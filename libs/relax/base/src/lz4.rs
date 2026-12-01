@@ -31,6 +31,139 @@ pub fn compress_block(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Higher-ratio LZ4 block encoder (4-way hash chain + 1-step lazy match parsing).
+/// Produces a standard LZ4 block decoded identically by `decompress_block` / `decompress_framed`.
+pub fn compress_block_hc(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_hc(src, &mut out);
+    out
+}
+
+fn encode_hc(src: &[u8], out: &mut Vec<u8>) {
+    if src.len() < 512 {
+        encode(src, out);
+        return;
+    }
+    const BITS: u32 = 12;
+    const BUCKETS: usize = 1 << BITS;
+    const WAYS: usize = 4;
+    let mut table = vec![[0u32; WAYS]; BUCKETS];
+    let limit = src.len() - LAST_LITERALS;
+    let max_at = src.len() - MATCH_LIMIT;
+
+    #[inline(always)]
+    fn hash(w: u32) -> usize {
+        (w.wrapping_mul(2654435761) >> (32 - BITS)) as usize
+    }
+
+    #[inline(always)]
+    fn match_len(src: &[u8], a: usize, b: usize, limit: usize) -> usize {
+        let mut l = MIN_MATCH;
+        while limit - (a + l) >= 8 {
+            let x = u64::from_le_bytes(src[a + l..a + l + 8].try_into().unwrap());
+            let y = u64::from_le_bytes(src[b + l..b + l + 8].try_into().unwrap());
+            let diff = x ^ y;
+            if diff != 0 {
+                return l + (diff.trailing_zeros() / 8) as usize;
+            }
+            l += 8;
+        }
+        while a + l < limit && src[a + l] == src[b + l] {
+            l += 1;
+        }
+        l
+    }
+
+    #[inline(always)]
+    fn find_and_insert(src: &[u8], table: &mut [[u32; WAYS]], pos: usize, limit: usize) -> (usize, usize) {
+        let w = word(src, pos);
+        let slot = &mut table[hash(w)];
+        let mut best_l = 0usize;
+        let mut best_d = 0usize;
+        for &cand in slot.iter() {
+            let d = (pos as u32).wrapping_sub(cand) as usize;
+            if d == 0 || d > u16::MAX as usize || d > pos {
+                continue;
+            }
+            let c = pos - d;
+            if word(src, c) != w {
+                continue;
+            }
+            if best_l >= MIN_MATCH && pos + best_l < limit && src[pos + best_l] != src[c + best_l] {
+                continue;
+            }
+            let l = match_len(src, pos, c, limit);
+            if l > best_l {
+                best_l = l;
+                best_d = d;
+                if l >= 64 {
+                    break;
+                }
+            }
+        }
+        slot[3] = slot[2];
+        slot[2] = slot[1];
+        slot[1] = slot[0];
+        slot[0] = pos as u32;
+        (best_l, best_d)
+    }
+
+    #[inline(always)]
+    fn insert_only(src: &[u8], table: &mut [[u32; WAYS]], pos: usize) {
+        let slot = &mut table[hash(word(src, pos))];
+        slot[3] = slot[2];
+        slot[2] = slot[1];
+        slot[1] = slot[0];
+        slot[0] = pos as u32;
+    }
+
+    // Seed position 0 so matches at offset `pos` can reference byte 0.
+    insert_only(src, &mut table, 0);
+    let mut anchor = 0usize;
+    let mut at = 1usize;
+    while at <= max_at {
+        let (mut ml, mut md) = find_and_insert(src, &mut table, at, limit);
+        if ml == 0 {
+            at += 1;
+            continue;
+        }
+        // 1-step lazy evaluation: check if starting 1 byte later yields a strictly better match.
+        if ml < 64 && at + 1 <= max_at {
+            let (ml2, md2) = find_and_insert(src, &mut table, at + 1, limit);
+            if ml2 > ml + 1 {
+                at += 1;
+                ml = ml2;
+                md = md2;
+            }
+        }
+        let mut start = at;
+        while start > anchor && start > md && src[start - 1] == src[start - md - 1] {
+            start -= 1;
+            ml += 1;
+        }
+        let code = ml - MIN_MATCH;
+        sequence(out, &src[anchor..start], code);
+        out.extend_from_slice(&(md as u16).to_le_bytes());
+        length(out, code);
+        let next = start + ml;
+        // Populate a couple of interior positions for long matches without scanning every byte.
+        if next <= max_at {
+            let mut p = (at + 2).min(next);
+            let step = (ml / 4).max(1);
+            while p < next && p <= max_at {
+                insert_only(src, &mut table, p);
+                p += step;
+            }
+            if next >= 2 && next - 2 <= max_at {
+                insert_only(src, &mut table, next - 2);
+            }
+        }
+        at = next;
+        anchor = next;
+    }
+    sequence(out, &src[anchor..], 0);
+}
+
 fn encode(src: &[u8], out: &mut Vec<u8>) {
     let mut table = [0u32; 4096];
     let mut anchor = 0;
@@ -95,81 +228,168 @@ fn read_length(nibble: u8, src: &mut &[u8]) -> Option<usize> {
     Some(n)
 }
 
-#[inline]
-fn copy_match(dst: &mut [std::mem::MaybeUninit<u8>], at: usize, offset: usize, n: usize) {
-    let from = at - offset;
+#[inline(always)]
+unsafe fn copy_match_ptr(op: *mut u8, offset: usize, n: usize) {
+    let from = op.sub(offset);
     if n <= offset {
-        dst.copy_within(from..from + n, at);
+        std::ptr::copy_nonoverlapping(from, op, n);
     } else if offset == 1 {
-        let byte = dst[from];
-        dst[at..at + n].fill(byte);
+        let byte = *from;
+        std::ptr::write_bytes(op, byte, n);
+    } else if offset >= 8 {
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let v = (from.add(i) as *const u64).read_unaligned();
+            (op.add(i) as *mut u64).write_unaligned(v);
+            i += 8;
+        }
+        while i < n {
+            *op.add(i) = *from.add(i);
+            i += 1;
+        }
     } else {
         // Double the initialized pattern on each copy. Its length stays a
         // multiple of the offset until the final partial copy.
-        let mut end = at;
-        while end < at + n {
-            let step = (end - from).min(at + n - end);
-            dst.copy_within(from..from + step, end);
-            end += step;
+        let mut done = 0usize;
+        while done < n {
+            let step = (offset + done).min(n - done);
+            std::ptr::copy_nonoverlapping(from, op.add(done), step);
+            done += step;
         }
     }
 }
 
-fn decode_into<const PREFIX: bool>(mut src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>], full_len: usize) -> Option<()> {
-    let mut at = 0;
-    loop {
-        let (&token, rest) = src.split_first()?;
-        src = rest;
-        let literals = (token >> 4) as usize;
-        let code = token & 15;
-        // Two common short lengths. Fixed-width copies compile to loads and
-        // stores. Only the logical prefix is used as match history.
-        if literals < 15 && code < 15 && src.len() >= 16 && dst.len() - at >= 37 {
-            let offset = u16::from_le_bytes(src[literals..literals + 2].try_into().ok()?) as usize;
-            if offset != 0 && offset <= at + literals {
-                dst[at..at + 16].write_copy_of_slice(&src[..16]);
-                src = &src[literals + 2..];
-                at += literals;
-                if offset >= 8 {
-                    let from = at - offset;
-                    dst.copy_within(from..from + 8, at);
-                    dst.copy_within(from + 8..from + 16, at + 8);
-                    dst.copy_within(from + 16..from + 18, at + 16);
-                } else {
-                    copy_match(dst, at, offset, code as usize + MIN_MATCH);
-                }
-                at += code as usize + MIN_MATCH;
-                continue;
+fn decode_into<const PREFIX: bool>(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>], full_len: usize) -> Option<()> {
+    // SAFETY: every pointer read stays within `[ip_base..ip_end)` and every pointer write stays
+    // within `[op_base..op_end)`, with every match source strictly within `[op_base..op)`.
+    unsafe {
+        let mut ip = src.as_ptr();
+        let ip_end = ip.add(src.len());
+        let op_base = dst.as_mut_ptr() as *mut u8;
+        let mut op = op_base;
+        let op_end = op_base.add(dst.len());
+        loop {
+            if ip >= ip_end {
+                return None;
             }
+            let token = *ip;
+            ip = ip.add(1);
+            let literals = (token >> 4) as usize;
+            let code = (token & 15) as usize;
+            // Fast path: short literals + short match with slack for 16B literal + 18B match wild copies.
+            if literals < 15
+                && code < 15
+                && (ip_end as usize - ip as usize) >= 18
+                && (op_end as usize - op as usize) >= 37
+            {
+                let offset = u16::from_le_bytes([( *ip.add(literals)), (*ip.add(literals + 1))]) as usize;
+                let at_lit = (op as usize - op_base as usize) + literals;
+                if offset != 0 && offset <= at_lit {
+                    // Wild-copy 16 literal bytes (two unaligned u64 loads/stores).
+                    let v0 = (ip as *const u64).read_unaligned();
+                    let v1 = (ip.add(8) as *const u64).read_unaligned();
+                    (op as *mut u64).write_unaligned(v0);
+                    (op.add(8) as *mut u64).write_unaligned(v1);
+                    ip = ip.add(literals + 2);
+                    op = op.add(literals);
+                    let mlen = code + MIN_MATCH;
+                    if offset >= 8 {
+                        let from = op.sub(offset);
+                        let m0 = (from as *const u64).read_unaligned();
+                        (op as *mut u64).write_unaligned(m0);
+                        if mlen > 8 {
+                            let m1 = (from.add(8) as *const u64).read_unaligned();
+                            (op.add(8) as *mut u64).write_unaligned(m1);
+                            if mlen > 16 {
+                                let m2 = (from.add(16) as *const u16).read_unaligned();
+                                (op.add(16) as *mut u16).write_unaligned(m2);
+                            }
+                        }
+                    } else {
+                        copy_match_ptr(op, offset, mlen);
+                    }
+                    op = op.add(mlen);
+                    continue;
+                }
+            }
+            // Literal length (possibly extended).
+            let mut n = literals;
+            if n == 15 {
+                loop {
+                    if ip >= ip_end {
+                        return None;
+                    }
+                    let b = *ip;
+                    ip = ip.add(1);
+                    n = n.checked_add(b as usize)?;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            if n > (ip_end as usize - ip as usize) {
+                return None;
+            }
+            let out_rem = op_end as usize - op as usize;
+            if PREFIX && n >= out_rem {
+                let at = op as usize - op_base as usize;
+                if n > full_len - at {
+                    return None;
+                }
+                std::ptr::copy_nonoverlapping(ip, op, out_rem);
+                return Some(());
+            }
+            if n > out_rem {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(ip, op, n);
+            ip = ip.add(n);
+            op = op.add(n);
+            if ip == ip_end {
+                let at = op as usize - op_base as usize;
+                return (at == full_len && code == 0).then_some(());
+            }
+            if (ip_end as usize - ip as usize) < 2 {
+                return None;
+            }
+            let offset = u16::from_le_bytes([*ip, *ip.add(1)]) as usize;
+            ip = ip.add(2);
+            let at = op as usize - op_base as usize;
+            if offset == 0 || offset > at {
+                return None;
+            }
+            let mut mlen = code;
+            if mlen == 15 {
+                loop {
+                    if ip >= ip_end {
+                        return None;
+                    }
+                    let b = *ip;
+                    ip = ip.add(1);
+                    mlen = mlen.checked_add(b as usize)?;
+                    if b != 255 {
+                        break;
+                    }
+                }
+            }
+            let mlen = mlen.checked_add(MIN_MATCH)?;
+            // Standard block termination: the last match starts at least twelve
+            // bytes before the end and leaves at least five literals.
+            let remaining = full_len - at;
+            if remaining < MATCH_LIMIT || mlen > remaining - LAST_LITERALS {
+                return None;
+            }
+            let out_rem = op_end as usize - op as usize;
+            if PREFIX && mlen >= out_rem {
+                copy_match_ptr(op, offset, out_rem);
+                return Some(());
+            }
+            if mlen > out_rem {
+                return None;
+            }
+            copy_match_ptr(op, offset, mlen);
+            op = op.add(mlen);
         }
-        let n = read_length(token >> 4, &mut src)?;
-        let (bytes, rest) = src.split_at_checked(n)?;
-        if PREFIX && n >= dst.len() - at {
-            if n > full_len - at { return None; }
-            let left = dst.len() - at;
-            dst[at..].write_copy_of_slice(&bytes[..left]);
-            return Some(());
-        }
-        dst.get_mut(at..)?.get_mut(..n)?.write_copy_of_slice(bytes);
-        at += n;
-        if rest.is_empty() {
-            return (at == full_len && code == 0).then_some(());
-        }
-        let (offset, rest) = rest.split_first_chunk::<2>()?;
-        let offset = u16::from_le_bytes(*offset) as usize;
-        if offset == 0 || offset > at { return None; }
-        src = rest;
-        let n = read_length(code, &mut src)?.checked_add(MIN_MATCH)?;
-        // Standard block termination: the last match starts at least twelve
-        // bytes before the end and leaves at least five literals.
-        let remaining = full_len - at;
-        if remaining < MATCH_LIMIT || n > remaining - LAST_LITERALS { return None; }
-        if PREFIX && n >= dst.len() - at {
-            copy_match(dst, at, offset, dst.len() - at);
-            return Some(());
-        }
-        copy_match(dst, at, offset, n);
-        at += n;
     }
 }
 
@@ -217,6 +437,18 @@ pub fn compress_framed(src: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&(n as u64).to_le_bytes());
     }
     encode(src, &mut out);
+    out
+}
+
+/// Higher-ratio framed LZ4 (identical frame/block format to `compress_framed`).
+pub fn compress_framed_hc(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let n = src.len();
+    out.extend_from_slice(&(n.min(u32::MAX as usize) as u32).to_le_bytes());
+    if n >= u32::MAX as usize {
+        out.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+    encode_hc(src, &mut out);
     out
 }
 
@@ -372,5 +604,35 @@ mod tests {
         let src = vec![9; 1000];
         let good = compress_block(&src);
         for n in 0..good.len() { assert!(decompress_block(&good[..n], src.len()).is_none()); }
+    }
+
+    #[test]
+    fn hc_round_trips_and_beats_fast_on_rust_source() {
+        let mut rust_src = Vec::new();
+        for i in 0..200u32 {
+            rust_src.extend_from_slice(
+                format!(
+                    "pub fn compute_widget_layout_{i}(cx: &mut Cx, rect: Rect, align: Align) -> Option<Vec2d> {{\n    let size = cx.turtle_size(rect, align);\n    if size.x > 0.0 && size.y > 0.0 {{ Some(Vec2d {{ x: size.x + {i}.0, y: size.y }}) }} else {{ None }}\n}}\n"
+                ).as_bytes(),
+            );
+        }
+        let fast = compress_framed(&rust_src);
+        let hc = compress_framed_hc(&rust_src);
+        assert_eq!(validated_len(&hc, rust_src.len()), Some(rust_src.len()));
+        assert_eq!(framed_len(&hc, rust_src.len()), Some(rust_src.len()));
+        assert_eq!(decompress_framed(&hc, rust_src.len()).as_deref(), Some(&rust_src[..]));
+        for cut in [0, 1, 7, 513, rust_src.len() / 2, rust_src.len()] {
+            assert_eq!(decompress_framed_prefix(&hc, cut).as_deref(), Some(&rust_src[..cut]));
+        }
+        assert!(hc.len() <= fast.len(), "hc={} > fast={}", hc.len(), fast.len());
+        // Edge sizes: empty, tiny, threshold boundary, pseudo-random, repetitive.
+        let random: Vec<u8> = (0..70000).scan(91u32, |s, _| {
+            *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5; Some(*s as u8)
+        }).collect();
+        for data in [&[][..], &random[..11], &random[..511], &random[..512], &random[..66000], &vec![b'x'; 70000][..]] {
+            let f = compress_framed_hc(data);
+            assert_eq!(validated_len(&f, data.len()), Some(data.len()));
+            assert_eq!(decompress_framed(&f, data.len()).as_deref(), Some(data));
+        }
     }
 }
