@@ -286,7 +286,7 @@ fn file_arrays(p: &crate::program::Program) -> Vec<(String, u64)> {
                 arms, closure_params, field_pats, qselfs, generic_args, fn_ptrs,
                 generic_arg_lists, bounds, generic_params, ident_lists, attrs,
                 asm_ops, items, fn_sigs, params, field_defs, variants, use_trees,
-                item_lists, where_preds, method_calls, for_exprs, closure_exprs, struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items, union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods, vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs);
+                item_lists, where_preds, method_calls, for_exprs, closure_exprs, struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items, union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods, vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats);
             a = ast.part.get().map(|a| &**a);
             prefix = "part.ast.";
         }
@@ -387,7 +387,9 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
         }
         for p in &a.pats {
             match p {
-                Pat::Path(x) | Pat::TupleStruct(x, _) | Pat::Struct(_, x, ..) => add("pat Path qself", path(x)),
+                Pat::Path(x) => add("pat Path qself", path(x)),
+                Pat::TupleStruct(r) => add("pat Path qself", path(&a.row(*r).path)),
+                Pat::Struct(r) => add("pat Path qself", path(&a.row(*r).path)),
                 _ => add("pat (no nested)", 0),
             }
         }

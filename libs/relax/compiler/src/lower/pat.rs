@@ -159,18 +159,19 @@ impl<'a> Lcx<'a> {
                     self.bind_pat_field(ast.list(*v)[pi], &fp, ft, 0, fi);
                 }
             }
-            Pat::TupleStruct(_, v) => {
+            Pat::TupleStruct(r) => {
+                let fields = ast.list(ast.row(*r).fields);
                 let vi = self.variant_of_pat(p);
                 let n = self.variant_len(t, vi);
-                let idx = seq_indices(ast, ast.list(*v), n);
+                let idx = seq_indices(ast, fields, n);
                 for (pi, fi) in idx {
                     let (fp, ft) = self.project(place, t, vi, fi);
-                    self.bind_pat_field(ast.list(*v)[pi], &fp, ft, vi, fi);
+                    self.bind_pat_field(fields[pi], &fp, ft, vi, fi);
                 }
             }
-            Pat::Struct(_, _, fields) => {
+            Pat::Struct(r) => {
                 let vi = self.variant_of_pat(p);
-                for fp in ast.list(*fields) {
+                for fp in ast.list(ast.row(*r).fields()) {
                     let fname = { let tx = self.ident_text(fp.name); match crate::ast::tuple_index(tx).ok_or(()) { Ok(n) => n | 0x8000_0000, Err(_) => self.u.prog.syms.get(tx).unwrap_or(u32::MAX) } };
                     if let Some(fi) = self.field_index(t, vi, fname) {
                         let (pl, ft) = self.project(place, t, vi, fi);
@@ -331,8 +332,9 @@ impl<'a> Lcx<'a> {
                 }
                 moves || sub.map_or(false, |x| self.pat_moves_droppable(x))
             }
-            Pat::TupleStruct(_, v) | Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => ast.list(v).iter().any(|x| self.pat_moves_droppable(*x)),
-            Pat::Struct(_, _, fs) => ast.list(fs).iter().any(|f| self.pat_moves_droppable(f.pat)),
+            Pat::TupleStruct(r) => ast.list(ast.row(r).fields).iter().any(|x| self.pat_moves_droppable(*x)),
+            Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => ast.list(v).iter().any(|x| self.pat_moves_droppable(*x)),
+            Pat::Struct(r) => ast.list(ast.row(r).fields()).iter().any(|f| self.pat_moves_droppable(f.pat)),
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_moves_droppable(x),
             _ => false,
         }
@@ -345,8 +347,9 @@ impl<'a> Lcx<'a> {
             Pat::Ident { by_ref, mutbl, sub, .. } => {
                 (*by_ref && *mutbl) || self.b.pat_bind_ref.get(&p.0) == Some(&2) || sub.map_or(false, |x| self.pat_binds_mut_ref(x))
             }
-            Pat::TupleStruct(_, v) | Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => ast.list(*v).iter().any(|x| self.pat_binds_mut_ref(*x)),
-            Pat::Struct(_, _, fs) => ast.list(*fs).iter().any(|f| self.pat_binds_mut_ref(f.pat)),
+            Pat::TupleStruct(r) => ast.list(ast.row(*r).fields).iter().any(|x| self.pat_binds_mut_ref(*x)),
+            Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => ast.list(*v).iter().any(|x| self.pat_binds_mut_ref(*x)),
+            Pat::Struct(r) => ast.list(ast.row(*r).fields()).iter().any(|f| self.pat_binds_mut_ref(f.pat)),
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_binds_mut_ref(*x),
             _ => false,
         }
@@ -368,13 +371,14 @@ impl<'a> Lcx<'a> {
                         walk(s, ast, *x, found);
                     }
                 }
-                Pat::TupleStruct(_, v) | Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => {
+                Pat::TupleStruct(r) => for x in ast.list(ast.row(*r).fields) { walk(s, ast, *x, found); },
+                Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => {
                     for x in ast.list(*v) {
                         walk(s, ast, *x, found);
                     }
                 }
-                Pat::Struct(_, _, fs) => {
-                    for f in ast.list(*fs) {
+                Pat::Struct(r) => {
+                    for f in ast.list(ast.row(*r).fields()) {
                         walk(s, ast, f.pat, found);
                     }
                 }
@@ -431,13 +435,14 @@ impl<'a> Lcx<'a> {
                     self.pat_binding_locals(*s, out);
                 }
             }
-            Pat::TupleStruct(_, v) | Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => {
+            Pat::TupleStruct(r) => for x in ast.list(ast.row(*r).fields) { self.pat_binding_locals(*x, out); },
+            Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => {
                 for x in ast.list(*v) {
                     self.pat_binding_locals(*x, out);
                 }
             }
-            Pat::Struct(_, _, fs) => {
-                for f in ast.list(*fs) {
+            Pat::Struct(r) => {
+                for f in ast.list(ast.row(*r).fields()) {
                     self.pat_binding_locals(f.pat, out);
                 }
             }
@@ -656,20 +661,21 @@ impl<'a> Lcx<'a> {
                     self.test_pat(ast.list(*v)[pi], &fp, ft, fail);
                 }
             }
-            Pat::TupleStruct(_, v) => {
+            Pat::TupleStruct(r) => {
+                let fields = ast.list(ast.row(*r).fields);
                 let vi = self.variant_of_pat(p);
                 self.test_variant(p, place, t, fail);
                 let n = self.variant_len(t, vi);
-                let idx = seq_indices(ast, ast.list(*v), n);
+                let idx = seq_indices(ast, fields, n);
                 for (pi, fi) in idx {
                     let (fp, ft) = self.project(place, t, vi, fi);
-                    self.test_pat(ast.list(*v)[pi], &fp, ft, fail);
+                    self.test_pat(fields[pi], &fp, ft, fail);
                 }
             }
-            Pat::Struct(_, _, fields) => {
+            Pat::Struct(r) => {
                 let vi = self.variant_of_pat(p);
                 self.test_variant(p, place, t, fail);
-                for fp in ast.list(*fields) {
+                for fp in ast.list(ast.row(*r).fields()) {
                     let fname = { let tx = self.ident_text(fp.name); match crate::ast::tuple_index(tx).ok_or(()) { Ok(n) => n | 0x8000_0000, Err(_) => self.u.prog.syms.get(tx).unwrap_or(u32::MAX) } };
                     if let Some(fi) = self.field_index(t, vi, fname) {
                         let (pl, ft) = self.project(place, t, vi, fi);

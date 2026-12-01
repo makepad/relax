@@ -289,7 +289,9 @@ impl<'a> Cx<'a> {
             Pat::Ident { name, .. } => Some(name.lo),
             Pat::Lit(e) => Some(ast.expr(*e).lo),
             Pat::Range(a, b, _) => a.get().or(b.get()).map(|e| ast.expr(e).lo),
-            Pat::Path(path) | Pat::TupleStruct(path, _) | Pat::Struct(_, path, _) => Some(path.lo),
+            Pat::Path(path) => Some(path.lo),
+            Pat::TupleStruct(r) => Some(ast.row(*r).path.lo),
+            Pat::Struct(r) => Some(ast.row(*r).path.lo),
             Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => ast.list(*v).iter().find_map(|x| self.pat_pos(*x)),
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_pos(*x),
             Pat::Mac(m) => Some(ast.row(*m).path.lo),
@@ -415,19 +417,19 @@ impl<'a> Cx<'a> {
                 Some(Res::Def(d)) => self.lower_path_res(p, d, t, pos),
                 _ => None,
             },
-            Pat::TupleStruct(_, subs) => {
+            Pat::TupleStruct(r) => {
                 let Some(Res::Def(d)) = self.body.pat_res.get(&p.0).copied() else { return None };
                 let (ctor, arity) = self.adt_ctor(t, d)?;
-                let fields = self.seq_fields(ast.list(subs), arity)?;
+                let fields = self.seq_fields(ast.list(ast.row(r).fields), arity)?;
                 Some(self.push(ctor, fields, arity, t, pos))
             }
-            Pat::Struct(_, _, fps) => {
+            Pat::Struct(r) => {
                 let Some(Res::Def(d)) = self.body.pat_res.get(&p.0).copied() else { return None };
                 let (ctor, arity) = self.adt_ctor(t, d)?;
                 let TyKind::Adt(ad, _, _) = self.kind(t) else { return None };
                 let vi = if let Ctor::Variant(i) = ctor { i } else { 0 };
                 let mut fields = Vec::new();
-                for fp in ast.list(fps) {
+                for fp in ast.list(ast.row(r).fields()) {
                     let idx = self.field_index(ad, vi, fp.name)?;
                     let f = self.lower(fp.pat)?;
                     fields.push((idx, f));
@@ -1613,8 +1615,9 @@ impl<'a> Checker<'a> {
         match ast.pat(p) {
             Pat::Ident { sub, .. } if let Some(s) = &sub.get() => vec![*s],
             Pat::Ref(_, s) | Pat::Paren(s) | Pat::Box(s) => vec![*s],
-            Pat::TupleStruct(_, l) | Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => ast.list(*l).to_vec(),
-            Pat::Struct(_, _, fields) => ast.list(*fields).iter().map(|f| f.pat).collect(),
+            Pat::TupleStruct(r) => ast.list(ast.row(*r).fields).to_vec(),
+            Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => ast.list(*l).to_vec(),
+            Pat::Struct(r) => ast.list(ast.row(*r).fields()).iter().map(|f| f.pat).collect(),
             _ => Vec::new(),
         }
     }

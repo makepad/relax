@@ -960,8 +960,9 @@ impl<'a> Lcx<'a> {
         let kids: Vec<PatId> = match ast.pat(p) {
             Pat::Ident { sub, .. } => sub.get().iter().copied().collect(),
             Pat::Paren(x) | Pat::Box(x) | Pat::Ref(_, x) => vec![*x],
-            Pat::Tuple(v) | Pat::TupleStruct(_, v) | Pat::Slice(v) => ast.list(*v).to_vec(),
-            Pat::Struct(_, _, fs) => ast.list(*fs).iter().map(|f| f.pat).collect(),
+            Pat::TupleStruct(r) => ast.list(ast.row(*r).fields).to_vec(),
+            Pat::Tuple(v) | Pat::Slice(v) => ast.list(*v).to_vec(),
+            Pat::Struct(r) => ast.list(ast.row(*r).fields()).iter().map(|f| f.pat).collect(),
             Pat::Or(alts) => {
                 let mut out = Vec::new();
                 for (i, a) in ast.list(*alts).iter().copied().enumerate() {

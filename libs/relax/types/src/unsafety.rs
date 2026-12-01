@@ -316,7 +316,9 @@ impl V<'_> {
             Pat::Ident { name, .. } => name.lo,
             Pat::Lit(e) => self.ast.expr(e).lo,
             Pat::Range(a, b, _) if let Some(e) = a.get().or(b.get()) => self.ast.expr(e).lo,
-            Pat::Path(ref path) | Pat::TupleStruct(ref path, _) | Pat::Struct(_, ref path, _) => path.lo,
+            Pat::Path(path) => path.lo,
+            Pat::TupleStruct(r) => self.ast.row(r).path.lo,
+            Pat::Struct(r) => self.ast.row(r).path.lo,
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_pos(x, fallback),
             Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => self.ast.list(ps).first().map_or(fallback, |x| self.pat_pos(*x, fallback)),
             _ => fallback,
@@ -341,11 +343,12 @@ impl V<'_> {
         match pat {
             Pat::Ident { sub, .. } if let Some(s) = sub.get() => self.pat(s, pos),
             Pat::Ref(_, s) | Pat::Paren(s) | Pat::Box(s) => self.pat(s, pos),
-            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) | Pat::TupleStruct(_, ps) => for x in self.ast.list(ps) { self.pat(*x, pos); },
-            Pat::Struct(_, _, fs) => {
+            Pat::TupleStruct(r) => for x in self.ast.list(self.ast.row(r).fields) { self.pat(*x, pos); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for x in self.ast.list(ps) { self.pat(*x, pos); },
+            Pat::Struct(r) => {
                 let union = matches!(self.body.pat_res.get(&p.0), Some(Res::Def(d)) if self.prog.def(*d).kind == DefKind::Union);
                 let old = std::mem::replace(&mut self.in_union_destructure, union);
-                for f in self.ast.list(fs) {
+                for f in self.ast.list(self.ast.row(r).fields()) {
                     // a shorthand field (`U { a }`) is a binding at the field's name
                     self.pat(f.pat, f.name.lo);
                 }

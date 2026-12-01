@@ -275,8 +275,9 @@ impl Resolve<'_> {
                 if let Some(s) = sub.get() { self.pat(s); }
             }
             Pat::Ref(_, s) | Pat::Paren(s) | Pat::Box(s) => self.pat(s),
-            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) | Pat::TupleStruct(_, ps) => for p in ast.list(ps) { self.pat(*p); },
-            Pat::Struct(_, _, fs) => for f in ast.list(fs) { self.pat(f.pat); },
+            Pat::TupleStruct(r) => for p in ast.list(ast.row(r).fields) { self.pat(*p); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for p in ast.list(ps) { self.pat(*p); },
+            Pat::Struct(r) => for f in ast.list(ast.row(r).fields()) { self.pat(f.pat); },
             // rustc_hir intravisit.rs:808-814 visits literal/path data, not expressions.
             // Neither creates scopes in this pass, including a negated literal's operand.
             Pat::Lit(_) | Pat::Range(..) => (),
@@ -287,10 +288,13 @@ impl Resolve<'_> {
         let ast = &self.file.ast;
         match *ast.pat(p) {
             Pat::Ident { by_ref, .. } => by_ref,
-            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) | Pat::TupleStruct(_, ps) => {
+            Pat::TupleStruct(r) => {
+                for p in ast.list(ast.row(r).fields) { if self.explicit_ref(*p) { return true; } } false
+            }
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
                 for p in ast.list(ps) { if self.explicit_ref(*p) { return true; } } false
             }
-            Pat::Struct(_, _, fs) => { for f in ast.list(fs) { if self.explicit_ref(f.pat) { return true; } } false }
+            Pat::Struct(r) => { for f in ast.list(ast.row(r).fields()) { if self.explicit_ref(f.pat) { return true; } } false }
             Pat::Paren(p) | Pat::Box(p) => self.explicit_ref(p),
             _ => false,
         }

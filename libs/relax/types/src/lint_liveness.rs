@@ -316,11 +316,12 @@ impl<'c, 'a> Unit<'c, 'a> {
                 }
                 self.cur = if self.nodes[join as usize].has_pred { Some(join) } else { None };
             }
-            Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) => {
+            Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { self.bind_pat(x, define); },
+            Pat::Tuple(ps) | Pat::Slice(ps) => {
                 for &x in ast.list(ps) { self.bind_pat(x, define); }
             }
-            Pat::Struct(_, _, fs) => {
-                for f in ast.list(fs) {
+            Pat::Struct(r) => {
+                for f in ast.list(ast.row(r).fields()) {
                     self.enter(f.attrs());
                     self.bind_pat(f.pat, define);
                     self.leave();
@@ -345,10 +346,11 @@ impl<'c, 'a> Unit<'c, 'a> {
                 if let Some(s) = sub.get() { self.by_ref_bindings(s, out); }
             }
             Pat::Lit(_) | Pat::Range(..) | Pat::Path(_) | Pat::Wild | Pat::Rest | Pat::Mac(_) => {}
-            Pat::Or(ps) | Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) => {
+            Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { self.by_ref_bindings(x, out); },
+            Pat::Or(ps) | Pat::Tuple(ps) | Pat::Slice(ps) => {
                 for &x in ast.list(ps) { self.by_ref_bindings(x, out); }
             }
-            Pat::Struct(_, _, fs) => { for f in ast.list(fs) { self.by_ref_bindings(f.pat, out); } }
+            Pat::Struct(r) => { for f in ast.list(ast.row(r).fields()) { self.by_ref_bindings(f.pat, out); } }
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.by_ref_bindings(x, out),
         }
     }

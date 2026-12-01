@@ -2989,6 +2989,8 @@ impl<'a> Parser<'a> {
         self.macros = macros;
         self.ast.exprs.truncate(lens.0);
         self.ast.pats.truncate(lens.1);
+        self.ast.tuple_struct_pats.truncate((ends[53] - self.ast.base[53]) as usize);
+        self.ast.struct_pats.truncate((ends[54] - self.ast.base[54]) as usize);
         self.ast.tys.truncate(lens.2);
         self.ast.items.truncate(lens.3);
         self.ast.blocks.truncate(lens.4);
@@ -4977,7 +4979,8 @@ impl<'a> Parser<'a> {
                                     }
                                 }
                                 self.expect(T::CloseParen)?;
-                                                Pat::TupleStruct(path, self.ast.push_list(v))
+                                let fields = self.ast.push_list(v);
+                                Pat::TupleStruct(self.ast.push_row(TupleStructPatRow { path, fields }))
                             }
                             T::OpenBrace => self.struct_pat(path)?,
                             T::DotDot | T::DotDotEq | T::DotDotDot => {
@@ -5041,7 +5044,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(T::CloseBrace)?;
         let fields = self.ast.push_list(fields);
-        Ok(Pat::Struct(rest, path, fields))
+        Ok(Pat::Struct(self.ast.push_row(StructPatRow::new(rest, path, fields))))
     }
 
     // ------------------------------------------------------------ blocks & statements

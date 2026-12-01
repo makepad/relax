@@ -2479,6 +2479,35 @@ impl<'a> Fcx<'a> {
                 }
             }
         };
+        let mut collect_sequence = |children: &[PatId], what: &str| {
+            // `..` may appear once (rustc_ast_passes check_pat)
+            let rests = children.iter().filter(|c| match ast.pat(**c) {
+                Pat::Rest => true,
+                Pat::Ident { sub, .. } if let Some(s) = &sub.get() => matches!(ast.pat(*s), Pat::Rest),
+                _ => false,
+            }).count();
+            if report && rests > 1 {
+                let lo = children.iter().find_map(|c| if let Pat::Ident { name, .. } = ast.pat(*c) { Some(name.lo) } else { None }).unwrap_or(0);
+                self.err(lo, format!("`..` can only be used once per {what} pattern"));
+            }
+            // ast_lowering lower_pat_tuple: `binding @ ..` is only allowed in a slice pattern
+            if report && !matches!(ast.pat(p), Pat::Slice(_)) {
+                for &c in children {
+                    if let Pat::Ident { name, sub, .. } = ast.pat(c) {
+                        if let Some(s) = &sub.get() {
+                            if matches!(ast.pat(*s), Pat::Rest) {
+                                let shown = self.prog.syms.str(self.sym(*name)).to_string();
+                                self.err(name.lo, format!("`{shown} @` is not allowed in a {what}"));
+                            }
+                        }
+                    }
+                }
+            }
+            for &c in children {
+                let more = self.pat_bindings(c, report);
+                add(self, &mut out, more);
+            }
+        };
         match ast.pat(p) {
             Pat::Ident { by_ref, mutbl, name, sub } => {
                 if !(sub.is_none() && !*by_ref && !*mutbl && self.ident_pat_is_path(p)) {
@@ -2489,39 +2518,11 @@ impl<'a> Fcx<'a> {
                     add(self, &mut out, more);
                 }
             }
-            Pat::TupleStruct(_, l) | Pat::Tuple(l) | Pat::Slice(l) => {
-                // `..` may appear once (rustc_ast_passes check_pat)
-                let rests = ast.list(*l).iter().filter(|c| match ast.pat(**c) {
-                    Pat::Rest => true,
-                    Pat::Ident { sub, .. } if let Some(s) = &sub.get() => matches!(ast.pat(*s), Pat::Rest),
-                    _ => false,
-                }).count();
-                if report && rests > 1 {
-                    let what = match ast.pat(p) { Pat::Tuple(_) => "tuple", Pat::Slice(_) => "slice", _ => "tuple struct" };
-                    let lo = ast.list(*l).iter().find_map(|c| if let Pat::Ident { name, .. } = ast.pat(*c) { Some(name.lo) } else { None }).unwrap_or(0);
-                    self.err(lo, format!("`..` can only be used once per {what} pattern"));
-                }
-                // ast_lowering lower_pat_tuple: `binding @ ..` is only allowed in a slice pattern
-                if report && !matches!(ast.pat(p), Pat::Slice(_)) {
-                    let what = if matches!(ast.pat(p), Pat::Tuple(_)) { "tuple" } else { "tuple struct" };
-                    for &c in ast.list(*l) {
-                        if let Pat::Ident { name, sub, .. } = ast.pat(c) {
-                            if let Some(s) = &sub.get() {
-                                if matches!(ast.pat(*s), Pat::Rest) {
-                                    let shown = self.prog.syms.str(self.sym(*name)).to_string();
-                                    self.err(name.lo, format!("`{shown} @` is not allowed in a {what}"));
-                                }
-                            }
-                        }
-                    }
-                }
-                for &c in ast.list(*l) {
-                    let more = self.pat_bindings(c, report);
-                    add(self, &mut out, more);
-                }
-            }
-            Pat::Struct(_, _, fields) => {
-                for fp in ast.list(*fields) {
+            Pat::TupleStruct(r) => collect_sequence(ast.list(ast.row(*r).fields), "tuple struct"),
+            Pat::Tuple(l) => collect_sequence(ast.list(*l), "tuple"),
+            Pat::Slice(l) => collect_sequence(ast.list(*l), "slice"),
+            Pat::Struct(r) => {
+                for fp in ast.list(ast.row(*r).fields()) {
                     let more = self.pat_bindings(fp.pat, report);
                     add(self, &mut out, more);
                 }
@@ -3124,11 +3125,14 @@ impl<'a> Fcx<'a> {
                 self.b.pat_res.insert(p.0, r);
                 self.coerce_or_unify(t, expected, None, path.lo);
             }
-            Pat::TupleStruct(path, v) => {
+            Pat::TupleStruct(r) => {
+                let row = ast.row(*r);
+                let path = &row.path;
+                let subs = ast.list(row.fields);
                 let (r, _, origin) = self.resolve_value_path_with_origin(path, p.0 | PAT_KEY, true, false);
                 if r == Res::Err || !self.check_pat_tuple_ctor_res(path, r, origin) {
                     self.mark_pat_path_error(p);
-                    self.check_seq_pats(ast.list(*v), &[]);
+                    self.check_seq_pats(subs, &[]);
                     return;
                 }
                 self.b.pat_res.insert(p.0, r);
@@ -3137,7 +3141,6 @@ impl<'a> Fcx<'a> {
                 // stands for the rest (E0023)
                 if let Res::Def(cd) = r {
                     let ast = self.ast();
-                    let subs = ast.list(*v);
                     let has_rest = subs.iter().any(|x| matches!(ast.pat(*x), Pat::Rest));
                     let n = subs.len() - has_rest as usize;
                     let tuple_ctor = match self.prog.def(cd).kind {
@@ -3155,9 +3158,11 @@ impl<'a> Fcx<'a> {
                         }
                     }
                 }
-                self.check_seq_pats(self.ast().list(*v), &fields);
+                self.check_seq_pats(subs, &fields);
             }
-            Pat::Struct(rest, path, fields) => {
+            Pat::Struct(r) => {
+                let row = ast.row(*r);
+                let path = &row.path;
                 let d = self.resolve_struct_path(path);
                 self.b.pat_res.insert(p.0, d);
                 if let Res::Def(dd) = d {
@@ -3169,7 +3174,7 @@ impl<'a> Fcx<'a> {
                     let et = self.shallow(expected);
                     let mut mentioned: Vec<u32> = Vec::new();
                     let mut bad = false;
-                    for fp in self.ast().list(*fields) {
+                    for fp in ast.list(row.fields()) {
                         let fname = self.sym(fp.name);
                         // `S { 0: a, 1: b }` (a tuple struct's fields by index)
                         let fname = if fp.name.hi > fp.name.lo && self.text(fp.name).as_bytes()[0].is_ascii_digit() {
@@ -3195,7 +3200,7 @@ impl<'a> Fcx<'a> {
                         }
                     }
                     // without `..` every field is named (rustc E0027; a union names one)
-                    if !*rest && !bad && self.prog.def(dd).kind != DefKind::Union {
+                    if !row.rest() && !bad && self.prog.def(dd).kind != DefKind::Union {
                         if let TyKind::Adt(ad, _, _) = self.tcx.tys.kind(self.shallow(et)).clone() {
                             if let Some(v) = self.tcx.adts.get(&ad).and_then(|a| a.variants.get(vi as usize).cloned()) {
                                 let missing: Vec<String> = v.fields.iter().enumerate().filter(|(i, _)| !mentioned.contains(&(*i as u32))).map(|(_, f)| {
@@ -3210,7 +3215,7 @@ impl<'a> Fcx<'a> {
                 } else {
                     // pat.rs check_pat_struct: a path that does not resolve still checks its field
                     // patterns, against the error type, so their bindings exist (no E0425 on a use)
-                    for fp in self.ast().list(*fields) {
+                    for fp in ast.list(row.fields()) {
                         self.check_pat(fp.pat, self.tcx.tys.error);
                     }
                 }

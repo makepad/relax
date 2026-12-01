@@ -162,9 +162,10 @@ pub fn walk_pat<'a, V: Visitor<'a>>(v: &mut V, p: PatId) {
             if let Some(x) = a.get() { v.expr(x); }
             if let Some(x) = b.get() { v.expr(x); }
         }
-        Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for &x in ast.list(ps) { v.pat(x); },
-        Pat::Struct(_, _, fs) => {
-            for f in ast.list(fs) {
+        Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { v.pat(x); },
+        Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for &x in ast.list(ps) { v.pat(x); },
+        Pat::Struct(r) => {
+            for f in ast.list(ast.row(r).fields()) {
                 v.enter_attrs(f.attrs());
                 v.pat(f.pat);
                 v.leave_attrs(f.attrs());

@@ -180,7 +180,7 @@ fn read_toks_section(
 /// The tree's arrays (every Ast arena), in section order.
 macro_rules! ast_arrays {
     ($m:ident) => {
-        $m!(exprs: Expr, pats: Pat, tys: Ty, blocks: Block, root_attrs: Attr, root_items: ItemId, mac_args: MacArgs, path_segs: PathSeg, stmts: Stmt, expr_lists: ExprId, pat_lists: PatId, ty_lists: TyId, field_exprs: FieldExpr, arms: Arm, closure_params: ClosureParam, field_pats: FieldPat, qselfs: QSelf, generic_args: GenericArgs, fn_ptrs: FnPtr, generic_arg_lists: GenericArg, bounds: Bound, generic_params: GenericParam, ident_lists: Ident, attrs: Attr, asm_ops: AsmOp, items: Item, fn_sigs: FnSig, params: Param, field_defs: FieldDef, variants: Variant, use_trees: UseTree, item_lists: ItemId, where_preds: WherePred, method_calls: MethodCallRow, for_exprs: ForRow, closure_exprs: ClosureRow, struct_exprs: StructRow, mac_calls: MacCall, while_exprs: WhileRow, let_stmts: LetStmt, attrs_stmts: AttrsStmt, use_items: UseItem, struct_items: StructItem, union_items: UnionItem, enum_items: EnumItem, stmt_attrs: AttrsStmt, alias_items: TypeAliasItem, trait_items: TraitItem, trait_alias_items: TraitAliasItem, impl_items: ImplItem, foreign_mods: ForeignModItem, vis_paths: Path, generic_bindings: GenericBindingRow, generic_constraints: GenericConstraintRow, paren_args: ParenArgsRow, block_attrs: BlockAttrsRow)
+        $m!(exprs: Expr, pats: Pat, tys: Ty, blocks: Block, root_attrs: Attr, root_items: ItemId, mac_args: MacArgs, path_segs: PathSeg, stmts: Stmt, expr_lists: ExprId, pat_lists: PatId, ty_lists: TyId, field_exprs: FieldExpr, arms: Arm, closure_params: ClosureParam, field_pats: FieldPat, qselfs: QSelf, generic_args: GenericArgs, fn_ptrs: FnPtr, generic_arg_lists: GenericArg, bounds: Bound, generic_params: GenericParam, ident_lists: Ident, attrs: Attr, asm_ops: AsmOp, items: Item, fn_sigs: FnSig, params: Param, field_defs: FieldDef, variants: Variant, use_trees: UseTree, item_lists: ItemId, where_preds: WherePred, method_calls: MethodCallRow, for_exprs: ForRow, closure_exprs: ClosureRow, struct_exprs: StructRow, mac_calls: MacCall, while_exprs: WhileRow, let_stmts: LetStmt, attrs_stmts: AttrsStmt, use_items: UseItem, struct_items: StructItem, union_items: UnionItem, enum_items: EnumItem, stmt_attrs: AttrsStmt, alias_items: TypeAliasItem, trait_items: TraitItem, trait_alias_items: TraitAliasItem, impl_items: ImplItem, foreign_mods: ForeignModItem, vis_paths: Path, generic_bindings: GenericBindingRow, generic_constraints: GenericConstraintRow, paren_args: ParenArgsRow, block_attrs: BlockAttrsRow, tuple_struct_pats: TupleStructPatRow, struct_pats: StructPatRow)
     };
 }
 
@@ -1134,16 +1134,22 @@ mod tests {
                 #[cfg(false)]
                 const SKIP: u32 = {
                     #![allow(dead_code)]
+                    let Discard(Ignored { dead, .. }) = value;
                     let _: Path<Stripped = u16, Muted: Copy>;
                     let _: &dyn Fn(u16) -> u8;
                     0
                 };
-                pub(in crate::m) const VALUE: u32 = { #![allow(unused)] 1 };
+                pub(in crate::m) const VALUE: u32 = {
+                    #![allow(unused)]
+                    let crate::Wrap(crate::S { #[cfg(false)] gone, x, .. }) = crate::Wrap(crate::S { x: 1 });
+                    x
+                };
             }
             struct S { x: u32 }
+            struct Wrap(S);
             fn check<F: Fn(u32) -> i32, I: Iterator<Item = u32>, T: Trait<Assoc: Copy>>(x: u32) {
                 #![allow(unused)]
-                let S { x } = S { x };
+                let Wrap(S { #[cfg(false)] gone, x }) = Wrap(S { x });
                 let _args = format_args!("{}", x);
                 let _: Path<Item = u8, Other: Copy>;
                 let _: &dyn Fn(i32) -> u32;
@@ -1202,7 +1208,25 @@ mod tests {
         assert!(body.let_stmts.iter().any(LetStmt::is_super), "format_args! temporary");
         assert!(body.field_exprs.iter().any(FieldExpr::is_shorthand));
         assert!(body.field_pats.iter().any(FieldPat::is_shorthand));
-        for tree in [ast, body.as_ref()] {
+        assert_eq!(ast.tuple_struct_pats.len(), 1, "cfg-stripped tuple pattern left a row");
+        assert_eq!(ast.struct_pats.len(), 1, "cfg-stripped struct pattern left a row");
+        for (tree, main) in [(ast, true), (body.as_ref(), false)] {
+            assert!(tree.tuple_struct_pats.is_mapped() && tree.struct_pats.is_mapped());
+            let outer = tree.pats.iter().find_map(|pat| match *pat {
+                Pat::TupleStruct(r) => {
+                    let row = ast.row(r);
+                    (restored.text(ast.segs(row.path.segs).last()?.name) == "Wrap").then_some(row)
+                }
+                _ => None,
+            }).expect("Wrap pattern in this image");
+            let [child] = ast.list(outer.fields) else { panic!("Wrap must have one field") };
+            let Pat::Struct(r) = *ast.pat(*child) else { panic!("expected nested S pattern") };
+            let row = ast.row(r);
+            assert_eq!(restored.text(ast.segs(row.path.segs).last().unwrap().name), "S");
+            assert_eq!(row.rest(), main, "only the eager pattern has a trailing ..");
+            let [field] = ast.list(row.fields()) else { panic!("only the enabled field should survive") };
+            assert_eq!(restored.text(field.name), "x");
+            assert!(matches!(ast.pat(field.pat), Pat::Ident { name, .. } if restored.text(*name) == "x"));
             assert!(tree.block_attrs.is_mapped());
             assert!(tree.block_attrs.windows(2).all(|pair| pair[0].block.0 < pair[1].block.0));
             assert!(!tree.block_attrs.is_empty());

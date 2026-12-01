@@ -104,8 +104,9 @@ impl Fcx<'_> {
     fn has_explicit_mut_ref(&self, pat: PatId) -> bool {
         match *self.ast().pat(pat) {
             Pat::Ident { by_ref, mutbl, sub, .. } => by_ref && mutbl || sub.get().is_some_and(|pat| self.has_explicit_mut_ref(pat)),
-            Pat::Tuple(pats) | Pat::TupleStruct(_, pats) | Pat::Slice(pats) | Pat::Or(pats) => self.ast().list(pats).iter().any(|&pat| self.has_explicit_mut_ref(pat)),
-            Pat::Struct(_, _, fields) => self.ast().list(fields).iter().any(|field| self.has_explicit_mut_ref(field.pat)),
+            Pat::TupleStruct(r) => self.ast().list(self.ast().row(r).fields).iter().any(|&pat| self.has_explicit_mut_ref(pat)),
+            Pat::Tuple(pats) | Pat::Slice(pats) | Pat::Or(pats) => self.ast().list(pats).iter().any(|&pat| self.has_explicit_mut_ref(pat)),
+            Pat::Struct(r) => self.ast().list(self.ast().row(r).fields()).iter().any(|field| self.has_explicit_mut_ref(field.pat)),
             Pat::Ref(_, pat) | Pat::Paren(pat) | Pat::Box(pat) => self.has_explicit_mut_ref(pat),
             Pat::Wild | Pat::Rest | Pat::Lit(_) | Pat::Range(..) | Pat::Path(_) | Pat::Mac(_) => false,
         }

@@ -6306,10 +6306,10 @@ pub fn strip_cfg_nodes(ast: &mut Ast, src: Src, cfg: &CfgSet) {
         strip_attrs_list(src, cfg, ast.field_exprs.vec_mut(), ast.base[10], (&ast.attrs, ast.base[21]), &mut fields, |f| f.attrs());
         row.set_fields(fields);
     }
-    for x in ast.pats.iter_mut() {
-        if let Pat::Struct(_, _, fields) = x {
-            strip_attrs_list(src, cfg, ast.field_pats.vec_mut(), ast.base[13], (&ast.attrs, ast.base[21]), fields, |f| f.attrs());
-        }
+    for row in ast.struct_pats.iter_mut() {
+        let mut fields = row.fields();
+        strip_attrs_list(src, cfg, ast.field_pats.vec_mut(), ast.base[13], (&ast.attrs, ast.base[21]), &mut fields, |f| f.attrs());
+        row.set_fields(fields);
     }
 }
 

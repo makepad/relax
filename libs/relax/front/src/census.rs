@@ -710,13 +710,14 @@ impl<'p, 'a> Walker<'p, 'a> {
         let p = self.p;
         match p.ast.pat(id) {
             Pat::Ident { sub, .. } if let Some(s) = sub.get() => self.pat(s),
-            Pat::TupleStruct(_, v) | Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => {
+            Pat::TupleStruct(r) => for x in p.ast.list(p.ast.row(*r).fields) { self.pat(*x); },
+            Pat::Tuple(v) | Pat::Slice(v) | Pat::Or(v) => {
                 for x in p.ast.list(*v) {
                     self.pat(*x);
                 }
             }
-            Pat::Struct(_, _, f) => {
-                for x in p.ast.list(*f) {
+            Pat::Struct(r) => {
+                for x in p.ast.list(p.ast.row(*r).fields()) {
                     self.pat(x.pat);
                 }
             }

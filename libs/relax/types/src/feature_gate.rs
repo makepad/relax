@@ -941,13 +941,15 @@ impl<'a> Gates<'a> {
                 if let Some(e) = b.get() { self.expr(e) }
             }
             Pat::Path(path) => self.path(&path),
-            Pat::TupleStruct(path, l) => {
-                self.path(&path);
-                for &x in ast.list(l) { self.pat(x) }
+            Pat::TupleStruct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for &x in ast.list(row.fields) { self.pat(x) }
             }
-            Pat::Struct(_, path, l) => {
-                self.path(&path);
-                for f in ast.list(l).to_vec() {
+            Pat::Struct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for f in ast.list(row.fields()).to_vec() {
                     if self.attrs(f.attrs()).is_none() { continue; }
                     self.pat(f.pat);
                 }
@@ -1040,8 +1042,9 @@ impl<'a> Gates<'a> {
                     .is_some_and(|d| matches!(self.prog.def(d).kind, DefKind::Const | DefKind::Static | DefKind::Struct | DefKind::Variant | DefKind::AssocConst));
                 (self.pf.text(n) == name && !is_const()) || sub.get().is_some_and(|s| self.pat_binds(s, scope, name))
             }
-            Pat::TupleStruct(_, l) | Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => any(l),
-            Pat::Struct(_, _, l) => ast.list(l).iter().any(|f| self.pat_binds(f.pat, scope, name)),
+            Pat::TupleStruct(r) => any(ast.row(r).fields),
+            Pat::Tuple(l) | Pat::Slice(l) | Pat::Or(l) => any(l),
+            Pat::Struct(r) => ast.list(ast.row(r).fields()).iter().any(|f| self.pat_binds(f.pat, scope, name)),
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.pat_binds(x, scope, name),
             _ => false,
         }

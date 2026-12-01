@@ -415,10 +415,11 @@ fn relookup(v: &FileView<'_>, lookup: super::Lookup) -> Result<(Vec<Edit>, Strin
     let again = |name: &str, mutbl: bool| format!("let {}{name} = {r}.{method}({k}).unwrap();", if mutbl { "mut " } else { "" });
     // `Some(name)` / `Some(mut name)` with a by-value binding
     let some_binding = |pat: crate::ast::PatId| -> Option<(String, bool)> {
-        let crate::ast::Pat::TupleStruct(path, ps) = *ast.pat(pat) else { return None };
-        let segs = ast.segs(path.segs);
+        let crate::ast::Pat::TupleStruct(r) = *ast.pat(pat) else { return None };
+        let row = ast.row(r);
+        let segs = ast.segs(row.path.segs);
         if v.pf().text(segs.last()?.name) != "Some" { return None; }
-        let [p] = ast.list(ps) else { return None };
+        let [p] = ast.list(row.fields) else { return None };
         match *ast.pat(*p) {
             crate::ast::Pat::Ident { by_ref: false, mutbl, name, sub } if sub.is_none() => Some((v.pf().text(name).to_string(), mutbl)),
             _ => None,

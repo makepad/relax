@@ -603,6 +603,26 @@ impl FlatArray<ParenArgsRow> for Ast {
     }
 }
 
+impl FlatArray<TupleStructPatRow> for Ast {
+    const BASE: usize = 53;
+    fn array(a: &Ast) -> &[TupleStructPatRow] {
+        &a.tuple_struct_pats
+    }
+    fn array_mut(a: &mut Ast) -> &mut Vec<TupleStructPatRow> {
+        a.tuple_struct_pats.vec_mut()
+    }
+}
+
+impl FlatArray<StructPatRow> for Ast {
+    const BASE: usize = 54;
+    fn array(a: &Ast) -> &[StructPatRow] {
+        &a.struct_pats
+    }
+    fn array_mut(a: &mut Ast) -> &mut Vec<StructPatRow> {
+        a.struct_pats.vec_mut()
+    }
+}
+
 impl FlatArray<WherePred> for Ast {
     const BASE: usize = 30;
     fn array(a: &Ast) -> &[WherePred] {
@@ -1254,9 +1274,11 @@ pub enum Ty {
     CVarArgs,
 }
 
-// Ty was 36 bytes, Pat 36: their macro calls (32 bytes inline) are rows.
+// Macro calls and the two constructor pattern payloads live in row arenas.
 const _: () = assert!(std::mem::size_of::<Ty>() == 16);
-const _: () = assert!(std::mem::size_of::<Pat>() == 24);
+const _: () = assert!(std::mem::size_of::<Pat>() == 16);
+const _: () = assert!(std::mem::size_of::<TupleStructPatRow>() == 20);
+const _: () = assert!(std::mem::size_of::<StructPatRow>() == 20);
 
 #[derive(Debug, Clone, Copy)]
 pub struct FnPtr {
@@ -1284,8 +1306,8 @@ pub enum Pat {
     Lit(ExprId),
     Range(OptExprId, OptExprId, bool),
     Path(Path),
-    TupleStruct(Path, List<PatId>),
-    Struct(bool, Path, List<FieldPat>),
+    TupleStruct(Row<TupleStructPatRow>),
+    Struct(Row<StructPatRow>),
     Tuple(List<PatId>),
     Slice(List<PatId>),
     Ref(bool, PatId),
@@ -1293,6 +1315,47 @@ pub enum Pat {
     Paren(PatId),
     Box(PatId),
     Mac(Row<MacCall>),
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct TupleStructPatRow {
+    pub path: Path,
+    pub fields: List<PatId>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct StructPatRow {
+    pub path: Path,
+    fields_lo: u32,
+    fields_len_rest: u32, // bit 31 = `rest`
+}
+
+impl StructPatRow {
+    #[inline]
+    pub const fn new(rest: bool, path: Path, fields: List<FieldPat>) -> StructPatRow {
+        let (fields_lo, fields_len_rest) = pack_list_flag(fields, rest);
+        StructPatRow { path, fields_lo, fields_len_rest }
+    }
+    #[inline] pub fn fields(&self) -> List<FieldPat> { unpack_list(self.fields_lo, self.fields_len_rest) }
+    #[inline] pub fn rest(&self) -> bool { unpack_flag(self.fields_len_rest) }
+    #[inline]
+    pub fn set_fields(&mut self, fields: List<FieldPat>) {
+        let (lo, len_rest) = pack_list_flag(fields, self.rest());
+        self.fields_lo = lo;
+        self.fields_len_rest = len_rest;
+    }
+}
+
+impl std::fmt::Debug for StructPatRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("StructPatRow")
+            .field("path", &self.path)
+            .field("fields", &self.fields())
+            .field("rest", &self.rest())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1978,7 +2041,7 @@ const _: () = assert!(std::mem::size_of::<StructRow>() == 24);
 const _: () = assert!(std::mem::size_of::<ImplItem>() == 44);
 
 /// Number of id ranges a tree has (Ast::base / Ast::ends).
-pub const ARENAS: usize = 53;
+pub const ARENAS: usize = 55;
 
 /// The features whose syntax the parser records in `Ast::gated_syntax`.
 pub const GATED_SYNTAX: &[&str] = &["default_field_values", "async_trait_bounds", "stmt_expr_attributes", "closure_track_caller", "coroutines"];
@@ -2092,6 +2155,8 @@ pub struct Ast {
     pub generic_constraints: crate::arena::Arena<GenericConstraintRow>,
     pub paren_args: crate::arena::Arena<ParenArgsRow>,
     pub block_attrs: crate::arena::Arena<BlockAttrsRow>,
+    pub tuple_struct_pats: crate::arena::Arena<TupleStructPatRow>,
+    pub struct_pats: crate::arena::Arena<StructPatRow>,
     /// lint-level attributes (`#[allow(..)]` ..) of expression statements: cfg stripping drops the
     /// statement wrapper, this keeps the attributes for the lint passes (expression -> attributes)
     pub stmt_attrs: crate::arena::Arena<AttrsStmt>,
@@ -2484,6 +2549,8 @@ impl Ast {
             self.base[50] + self.generic_constraints.len() as u32,
             self.base[51] + self.paren_args.len() as u32,
             self.base[52] + self.block_attrs.len() as u32,
+            self.base[53] + self.tuple_struct_pats.len() as u32,
+            self.base[54] + self.struct_pats.len() as u32,
         ]
     }
     /// Where this tree stands while it is built: a look-ahead parse is undone to it (undo_to).
@@ -2504,7 +2571,7 @@ impl Ast {
             field_defs, variants, use_trees, item_lists, where_preds, method_calls, for_exprs, closure_exprs,
             struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items,
             union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods,
-            vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, stmt_attrs, gated_syntax, base: _, part: _,
+            vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, stmt_attrs, gated_syntax, base: _, part: _,
         } = self;
         // (the bases name where this tree's ids start; the lazily parsed part is made after the tree)
         exprs.truncate(n[0]);
@@ -2560,6 +2627,8 @@ impl Ast {
         generic_constraints.truncate(n[50]);
         paren_args.truncate(n[51]);
         block_attrs.truncate(n[52]);
+        tuple_struct_pats.truncate(n[53]);
+        struct_pats.truncate(n[54]);
         root_attrs.truncate(m.root_attrs);
         root_items.truncate(m.root_items);
         stmt_attrs.truncate(m.stmt_attrs);
@@ -2632,6 +2701,8 @@ impl Ast {
         self.generic_constraints.shrink_to_fit();
         self.paren_args.shrink_to_fit();
         self.block_attrs.shrink_to_fit();
+        self.tuple_struct_pats.shrink_to_fit();
+        self.struct_pats.shrink_to_fit();
     }
     /// Mutable block (cfg stripping of a tree being built).
     pub fn block_mut(&mut self, id: BlockId) -> &mut Block {
@@ -2654,6 +2725,47 @@ pub fn tuple_index(text: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
+    // Const evaluation rejects any uninitialized byte, including an unused variant word.
+    macro_rules! image_bytes {
+        ($ty:ty, $n:expr, $value:expr) => {
+            const _: [u8; $n] = unsafe { std::mem::transmute::<$ty, [u8; $n]>($value) };
+        };
+    }
+
+    #[test]
+    fn pat_is_16_bytes_and_struct_pat_row_strips_cfg() {
+        const PATH: Path = Path { segs: SegList { lo: 2, n: 1 }, lo: 7 };
+        const TUPLE: TupleStructPatRow = TupleStructPatRow { path: PATH, fields: List::new(1, 2) };
+        const STRUCT: StructPatRow = StructPatRow::new(true, PATH, List::new(3, LIST_LEN_MASK));
+        image_bytes!(TupleStructPatRow, 20, TUPLE);
+        image_bytes!(StructPatRow, 20, STRUCT);
+        assert_eq!(std::mem::size_of::<Pat>(), 16);
+        assert_eq!(std::mem::size_of::<TupleStructPatRow>(), 20);
+        assert_eq!(std::mem::size_of::<StructPatRow>(), 20);
+
+        let mut ast = Ast::default();
+        let main_tuple = ast.push_row(TUPLE);
+        let main_struct = ast.push_row(STRUCT);
+        let mut part = Ast { base: ast.ends().into(), ..Ast::default() };
+        let mark = part.mark();
+        let tuple = part.push_row(TUPLE);
+        let named = part.push_row(STRUCT);
+        part.undo_to(&mark);
+        assert_eq!(part.ends(), ast.ends());
+        assert_eq!(part.push_row(TupleStructPatRow { fields: List::EMPTY, ..TUPLE }), tuple);
+        assert_eq!(part.push_row(StructPatRow::new(false, PATH, List::EMPTY)), named);
+
+        for (row, rest) in [(ast.row_mut(main_struct), true), (part.row_mut(named), false)] {
+            row.set_fields(List::new(9, 1));
+            assert_eq!((row.fields(), row.rest()), (List::new(9, 1), rest));
+        }
+        ast.part.set(Box::new(part)).unwrap();
+        assert_eq!(ast.row(main_tuple).fields, TUPLE.fields);
+        assert_eq!(ast.row(tuple).fields, List::EMPTY);
+        assert!(ast.row(main_struct).rest());
+        assert!(!ast.row(named).rest());
+    }
+
     #[test]
     fn slice_5c1a_layouts_and_bit_packing_round_trip() {
         const NAME: Ident = Ident { lo: 7, hi: 11 };
@@ -2663,12 +2775,6 @@ mod tests {
         const CONSTRAINT: GenericConstraintRow = GenericConstraintRow { name: NAME, args: GenericArgsId(4), bounds: List::new(3, 5) };
         const PAREN: ParenArgsRow = ParenArgsRow { inputs: List::new(2, 1), ret: OptTyId(8) };
 
-        // Const evaluation rejects any uninitialized byte, including an unused variant word.
-        macro_rules! image_bytes {
-            ($ty:ty, $n:expr, $value:expr) => {
-                const _: [u8; $n] = unsafe { std::mem::transmute::<$ty, [u8; $n]>($value) };
-            };
-        }
         image_bytes!(Vis, 4, Vis::PRIVATE);
         image_bytes!(Vis, 4, Vis::in_path(Row::new(VIS_MAX_PATH)));
         image_bytes!(GenericArgs, 8, GenericArgs::angle(List::new(2, 3)));

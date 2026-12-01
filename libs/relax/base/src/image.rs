@@ -59,6 +59,8 @@ unsafe impl Pod for crate::ast::MethodCallRow {}
 unsafe impl Pod for crate::ast::ForRow {}
 unsafe impl Pod for crate::ast::ClosureRow {}
 unsafe impl Pod for crate::ast::StructRow {}
+unsafe impl Pod for crate::ast::TupleStructPatRow {}
+unsafe impl Pod for crate::ast::StructPatRow {}
 unsafe impl Pod for crate::ast::MacCall {}
 unsafe impl Pod for crate::ast::WhileRow {}
 unsafe impl Pod for crate::ast::LetStmt {}
@@ -81,7 +83,7 @@ unsafe impl Pod for crate::ast::BlockAttrsRow {}
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RFI1");
 /// bump when a section's meaning changes (layouts are covered by the codegen identity: relax-base is in it)
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 const HEAD: usize = 16;
 const ENTRY: usize = 24;

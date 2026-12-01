@@ -602,7 +602,9 @@ impl<'a> W<'a> {
                 }
                 _ => None,
             },
-            Pat::Path(path) | Pat::TupleStruct(path, _) | Pat::Struct(_, path, _) => Some(path.lo),
+            Pat::Path(path) => Some(path.lo),
+            Pat::TupleStruct(r) => Some(ast.row(r).path.lo),
+            Pat::Struct(r) => Some(ast.row(r).path.lo),
             Pat::Mac(m) => Some(ast.row(m).path.lo),
             Pat::Tuple(ps) => ast.list(ps).first().and_then(|x| self.pat_start(*x)).map(|s| self.back_char(s, b'(')),
             Pat::Slice(ps) => ast.list(ps).first().and_then(|x| self.pat_start(*x)).map(|s| self.back_char(s, b'[')),
@@ -868,11 +870,12 @@ impl<'a> W<'a> {
         let ast = self.ast;
         let at = self.pat_start(p).unwrap_or(fallback);
         match *ast.pat(p) {
-            Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
+            Pat::TupleStruct(r) => for &x in ast.list(ast.row(r).fields) { self.pat_parens(x, false, false, at); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
                 for &x in ast.list(ps) { self.pat_parens(x, false, false, at); }
             }
-            Pat::Struct(_, _, fs) => {
-                for f in ast.list(fs) { self.pat_parens(f.pat, false, false, at); }
+            Pat::Struct(r) => {
+                for f in ast.list(ast.row(r).fields()) { self.pat_parens(f.pat, false, false, at); }
             }
             Pat::Ident { sub, .. } if let Some(x) = sub.get() => self.pat_parens(x, true, false, at),
             Pat::Box(x) => self.pat_parens(x, true, false, at),
@@ -1350,13 +1353,15 @@ impl<'a> W<'a> {
                 if let Some(x) = b.get() { self.expr(x); }
             }
             Pat::Path(path) => self.path(&path),
-            Pat::TupleStruct(path, ps) => {
-                self.path(&path);
-                for &x in ast.list(ps) { self.pat(x, at); }
+            Pat::TupleStruct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for &x in ast.list(row.fields) { self.pat(x, at); }
             }
-            Pat::Struct(_, path, fs) => {
-                self.path(&path);
-                for f in ast.list(fs) {
+            Pat::Struct(r) => {
+                let row = ast.row(r);
+                self.path(&row.path);
+                for f in ast.list(row.fields()) {
                     self.enter(f.attrs());
                     self.pat(f.pat, at);
                     self.leave(f.attrs());

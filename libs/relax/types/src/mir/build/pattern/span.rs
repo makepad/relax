@@ -132,18 +132,20 @@ impl Cx<'_> {
                 let hi = ast.segs(path.segs).last().map(|s| s.name.hi)?;
                 Some((path.lo, hi))
             }
-            Pat::TupleStruct(path, v) => {
-                let hi0 = ast.segs(path.segs).last().map(|s| s.name.hi).unwrap_or(path.lo);
-                let inner = self.pats_range(ast, v).map_or(hi0, |(_, h)| h.max(hi0));
+            Pat::TupleStruct(r) => {
+                let row = ast.row(r);
+                let hi0 = ast.segs(row.path.segs).last().map(|s| s.name.hi).unwrap_or(row.path.lo);
+                let inner = self.pats_range(ast, row.fields).map_or(hi0, |(_, h)| h.max(hi0));
                 // the closing paren (an all-wild list has no leaf: scan from the path end)
                 let hi = self.close_after(hi0, inner, b'(', b')');
-                Some((path.lo, hi))
+                Some((row.path.lo, hi))
             }
-            Pat::Struct(_, path, fps) => {
-                let hi0 = ast.segs(path.segs).last().map(|s| s.name.hi).unwrap_or(path.lo);
-                let inner = ast.list(fps).iter().fold(None, |acc, f| Self::merge(acc, self.pat_range(f.pat).or(Some((f.name.lo, f.name.hi))))).map_or(hi0, |(_, h)| h.max(hi0));
+            Pat::Struct(r) => {
+                let row = ast.row(r);
+                let hi0 = ast.segs(row.path.segs).last().map(|s| s.name.hi).unwrap_or(row.path.lo);
+                let inner = ast.list(row.fields()).iter().fold(None, |acc, f| Self::merge(acc, self.pat_range(f.pat).or(Some((f.name.lo, f.name.hi))))).map_or(hi0, |(_, h)| h.max(hi0));
                 let hi = self.close_after(hi0, inner, b'{', b'}');
-                Some((path.lo, hi))
+                Some((row.path.lo, hi))
             }
             Pat::Tuple(v) => self.group_range(ast, v, b'(', b')'),
             Pat::Slice(v) => self.group_range(ast, v, b'[', b']'),

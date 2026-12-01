@@ -182,16 +182,17 @@ impl<'a> Lcx<'a> {
         let ast = self.ast();
         let mut out = Vec::new();
         match ast.pat(pat) {
-            Pat::TupleStruct(_, v) => {
+            Pat::TupleStruct(r) => {
+                let fields = ast.list(ast.row(*r).fields);
                 let n = self.variant_len(ty, vi);
-                let idx = seq_indices(ast, ast.list(*v), n);
+                let idx = seq_indices(ast, fields, n);
                 for (pi, fi) in idx {
                     let (fp, ft) = self.project(place, ty, vi, fi);
-                    out.push(Ob { place: fp, ty: ft, pat: ast.list(*v)[pi] });
+                    out.push(Ob { place: fp, ty: ft, pat: fields[pi] });
                 }
             }
-            Pat::Struct(_, _, fields) => {
-                for fp in ast.list(*fields) {
+            Pat::Struct(r) => {
+                for fp in ast.list(ast.row(*r).fields()) {
                     let fname = {
                         let tx = self.ident_text(fp.name);
                         match crate::ast::tuple_index(tx).ok_or(()) {

@@ -346,7 +346,7 @@ impl<'a> Cx<'a> {
                 Some(Res::Err) => Ok(node(PatKind::Error(ErrorGuaranteed))),
                 _ => self.pat_unresolved(span, "unresolved path pattern"),
             },
-            AstPat::TupleStruct(_, subs) => {
+            AstPat::TupleStruct(r) => {
                 let d = match tb.pat_res.get(&p.0).copied() {
                     Some(Res::Def(d)) => d,
                     Some(Res::Err) => return Ok(node(PatKind::Error(ErrorGuaranteed))),
@@ -355,15 +355,15 @@ impl<'a> Cx<'a> {
                 let TyKind::Adt(adt, _, _) = *tcx.tys.kind(ty) else { return self.pat_unresolved(span, "tuple struct pattern of a non-ADT type") };
                 let variant = if self.root.cx.prog.def(d).kind == DefKind::Variant { self.root.cx.prog.def(d).sub } else { 0 };
                 let arity = self.adt_variant_fields(adt, variant);
-                let subpatterns = self.lower_seq_subpats(ast.list(subs), arity, span)?;
+                let subpatterns = self.lower_seq_subpats(ast.list(ast.row(r).fields), arity, span)?;
                 self.lower_variant_or_leaf(UserTypeKey::Pattern(p.0), ty, Some(d), subpatterns, span)
             }
-            AstPat::Struct(_, _, fields) => {
+            AstPat::Struct(r) => {
                 let Some(Res::Def(d)) = tb.pat_res.get(&p.0).copied() else { return self.pat_unresolved(span, "unresolved struct pattern") };
                 let TyKind::Adt(adt, _, _) = *tcx.tys.kind(ty) else { return self.pat_unresolved(span, "struct pattern of a non-ADT type") };
                 let variant = if self.root.cx.prog.def(d).kind == DefKind::Variant { self.root.cx.prog.def(d).sub } else { 0 };
                 let mut subpatterns = Vec::new();
-                for fp in ast.list(fields) {
+                for fp in ast.list(ast.row(r).fields()) {
                     let Some(field) = self.field_index(adt, variant, fp.name) else { return self.pat_unresolved(span, "unknown field in a struct pattern") };
                     let mut pattern = self.lower_pattern(fp.pat)?;
                     if let PatKind::Binding { is_shorthand, .. } = &mut pattern.kind {

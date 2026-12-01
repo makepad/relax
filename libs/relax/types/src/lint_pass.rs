@@ -324,8 +324,8 @@ impl<'a> Visitor<'a> for Late<'a> {
                     if self.prog.def(*c).kind == DefKind::Const { self.site().upper("constant in pattern", name); }
                 }
             }
-            Pat::Struct(_, _, fs) => {
-                for f in self.ast.list(fs) {
+            Pat::Struct(r) => {
+                for f in self.ast.list(self.ast.row(r).fields()) {
                     self.enter_attrs(f.attrs());
                     if !(f.is_shorthand() && matches!(self.ast.pat(f.pat), Pat::Ident { .. })) { self.pat(f.pat); }
                     self.leave_attrs(f.attrs());

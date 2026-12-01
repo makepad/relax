@@ -402,17 +402,9 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
             Pat::Path(_) => if let Some(Res::Def(d)) = self.body.pat_res.get(&pat.0) {
                 if matches!(self.cx.prog.def(*d).kind, DefKind::Const | DefKind::AssocConst) { self.delegate.borrow(p, BorrowKind::Imm); }
             },
-            Pat::Tuple(v) | Pat::TupleStruct(_, v) => {
-                let n = self.tcx.place_n_fields(p.ty(), vi);
-                let ps = self.ast().list(v).to_vec();
-                let rest = ps.iter().position(|p| matches!(self.ast().pat(*p), Pat::Rest));
-                for (i, sp) in ps.iter().enumerate() {
-                    if Some(i) == rest { continue; }
-                    let fi = if rest.is_some_and(|r| i > r) { n - (ps.len() - i) } else { i } as u32;
-                    if let Some(t) = self.tcx.place_field_ty(self.cx.prog, self.cx, p.ty(), vi, fi) { self.walk_pat(*sp, p.clone().project(Projection::Field(vi, fi), t), guard); }
-                }
-            }
-            Pat::Struct(_, _, fs) => for f in self.ast().list(fs).to_vec() {
+            Pat::Tuple(v) => self.walk_tuple_fields(v, p, vi, guard),
+            Pat::TupleStruct(r) => self.walk_tuple_fields(self.ast().row(r).fields, p, vi, guard),
+            Pat::Struct(r) => for f in self.ast().list(self.ast().row(r).fields()).to_vec() {
                 let name = self.cx.prog.files[self.body.file as usize].text(f.name);
                 for fi in 0..self.tcx.place_n_fields(p.ty(), vi) as u32 {
                     if self.tcx.place_field_name(self.cx.prog, p.ty(), vi, fi) == name {
@@ -437,6 +429,16 @@ impl<D: Delegate> ExprUseVisitor<'_, '_, D> {
             Pat::Or(v) => for s in self.ast().list(v).to_vec() { self.walk_pat(s, p.clone(), guard); },
             Pat::Wild | Pat::Rest => (),
             Pat::Mac(_) => self.errors.push((p.expr, "unexpanded pattern macro")),
+        }
+    }
+    fn walk_tuple_fields(&mut self, fields: List<PatId>, p: Place, vi: u32, guard: bool) {
+        let n = self.tcx.place_n_fields(p.ty(), vi);
+        let ps = self.ast().list(fields).to_vec();
+        let rest = ps.iter().position(|p| matches!(self.ast().pat(*p), Pat::Rest));
+        for (i, sp) in ps.iter().enumerate() {
+            if Some(i) == rest { continue; }
+            let fi = if rest.is_some_and(|r| i > r) { n - (ps.len() - i) } else { i } as u32;
+            if let Some(t) = self.tcx.place_field_ty(self.cx.prog, self.cx, p.ty(), vi, fi) { self.walk_pat(*sp, p.clone().project(Projection::Field(vi, fi), t), guard); }
         }
     }
     fn walk_macro(&mut self, e: ExprId, m: MacCall) {

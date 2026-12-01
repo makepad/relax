@@ -754,8 +754,16 @@ impl DefCollector<'_> {
             Pat::Lit(e) => self.visit_expr(e),
             Pat::Range(a, b, _) => { if let Some(e) = a.get() { self.visit_expr(e); } if let Some(e) = b.get() { self.visit_expr(e); } }
             Pat::Path(p) => self.visit_path(p, false),
-            Pat::TupleStruct(p, ps) => { self.visit_path(p, false); for p in self.ast.list(ps) { self.visit_pat(*p); } }
-            Pat::Struct(_, p, fs) => { self.visit_path(p, false); for f in self.ast.list(fs) { self.visit_pat(f.pat); } }
+            Pat::TupleStruct(r) => {
+                let row = self.ast.row(r);
+                self.visit_path(row.path, false);
+                for p in self.ast.list(row.fields) { self.visit_pat(*p); }
+            }
+            Pat::Struct(r) => {
+                let row = self.ast.row(r);
+                self.visit_path(row.path, false);
+                for f in self.ast.list(row.fields()) { self.visit_pat(f.pat); }
+            }
             Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => for p in self.ast.list(ps) { self.visit_pat(*p); },
             Pat::Mac(m) => { let m = *self.ast.row(m); self.visit_mac(m) }
             Pat::Wild | Pat::Rest | Pat::Ident { .. } => {}
@@ -852,10 +860,11 @@ impl DefCollector<'_> {
                 if let Some(p) = sub.get() { self.bind_pat(p); }
             }
             Pat::Ref(_, p) | Pat::Paren(p) | Pat::Box(p) => self.bind_pat(p),
-            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) | Pat::TupleStruct(_, ps) => {
+            Pat::TupleStruct(r) => for &p in self.ast.list(self.ast.row(r).fields) { self.bind_pat(p); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
                 for &p in self.ast.list(ps) { self.bind_pat(p); }
             }
-            Pat::Struct(_, _, fs) => for f in self.ast.list(fs) { self.bind_pat(f.pat); },
+            Pat::Struct(r) => for f in self.ast.list(self.ast.row(r).fields()) { self.bind_pat(f.pat); },
             _ => {}
         }
     }

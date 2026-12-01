@@ -659,19 +659,19 @@ impl<'a> BodyRefs<'a> {
         let (adt, vi) = self.variant_of(d);
         self.use_def(adt);
         match *ast.pat(p) {
-            Pat::Struct(_, _, fs) => {
+            Pat::Struct(r) => {
                 let Some(a) = self.tcx.adts.get(&adt) else { return };
                 let Some(var) = a.variants.get(vi as usize) else { return };
-                for f in ast.list(fs) {
+                for f in ast.list(ast.row(r).fields()) {
                     if matches!(ast.pat(f.pat), Pat::Wild) { continue; }
                     let name = self.prog.files[self.body.file as usize].text(f.name);
                     if let Some(i) = var.fields.iter().position(|ft| self.prog.syms.str(ft.name) == name) { self.out.push(Ref::Field((adt, vi, i as u32))); }
                 }
             }
-            Pat::TupleStruct(_, ps) => {
+            Pat::TupleStruct(r) => {
                 let Some(a) = self.tcx.adts.get(&adt) else { return };
                 let Some(var) = a.variants.get(vi as usize) else { return };
-                let list = ast.list(ps);
+                let list = ast.list(ast.row(r).fields);
                 let dotdot = list.iter().position(|x| matches!(ast.pat(*x), Pat::Rest)).unwrap_or(list.len());
                 let n = list.iter().filter(|x| !matches!(ast.pat(**x), Pat::Rest)).count();
                 let missing = var.fields.len().saturating_sub(n);
@@ -731,13 +731,13 @@ impl<'a> BodyRefs<'a> {
         let ast = self.ast;
         match *ast.pat(p) {
             Pat::Or(_) => {}
-            Pat::Struct(_, _, fs) => {
+            Pat::Struct(r) => {
                 if let Some(Res::Def(d)) = self.body.pat_res.get(&p.0) { if self.prog.def(*d).kind == DefKind::Variant { out.push(*d); } }
-                for f in ast.list(fs) { self.necessary_variants(f.pat, out); }
+                for f in ast.list(ast.row(r).fields()) { self.necessary_variants(f.pat, out); }
             }
-            Pat::TupleStruct(_, ps) => {
+            Pat::TupleStruct(r) => {
                 if let Some(Res::Def(d)) = self.body.pat_res.get(&p.0) { if self.prog.def(*d).kind == DefKind::Variant { out.push(*d); } }
-                for &x in ast.list(ps) { self.necessary_variants(x, out); }
+                for &x in ast.list(ast.row(r).fields) { self.necessary_variants(x, out); }
             }
             Pat::Path(_) | Pat::Ident { .. } => {
                 if let Some(Res::Def(d)) = self.body.pat_res.get(&p.0) { if self.prog.def(*d).kind == DefKind::Variant { out.push(*d); } }
@@ -815,13 +815,15 @@ impl<'a> Visitor<'a> for BodyRefs<'a> {
     fn pat(&mut self, p: PatId) {
         let ast = self.ast;
         let was = std::mem::replace(&mut self.in_pat, true);
+        let constructor = |this: &mut Self, path: &Path| {
+            this.tw.path_args(path);
+            this.tw.alias_uses(path);
+            if let Some(Res::Def(d)) = this.body.pat_res.get(&p.0).copied() { this.handle_res(d); }
+            this.pat_fields(p);
+        };
         match *ast.pat(p) {
-            Pat::Struct(_, path, ..) | Pat::TupleStruct(path, _) => {
-                self.tw.path_args(&path);
-                self.tw.alias_uses(&path);
-                if let Some(Res::Def(d)) = self.body.pat_res.get(&p.0).copied() { self.handle_res(d); }
-                self.pat_fields(p);
-            }
+            Pat::Struct(r) => constructor(self, &ast.row(r).path),
+            Pat::TupleStruct(r) => constructor(self, &ast.row(r).path),
             Pat::Path(path) => {
                 self.tw.path_args(&path);
                 self.tw.alias_uses(&path);

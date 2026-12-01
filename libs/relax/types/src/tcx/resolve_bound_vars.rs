@@ -924,16 +924,25 @@ impl BoundVarContext<'_> {
     }
 
     fn visit_pat(&mut self, p: ast::PatId) {
-        match *self.prog.files[self.file as usize].ast.pat(p) {
+        let ast = &self.prog.files[self.file as usize].ast;
+        match *ast.pat(p) {
             ast::Pat::Ident { sub, .. } if let Some(p) = sub.get() => self.visit_pat(p),
             ast::Pat::Ref(_, p) | ast::Pat::Paren(p) | ast::Pat::Box(p) => self.visit_pat(p),
             ast::Pat::Lit(e) => self.visit_expr(e),
             ast::Pat::Range(a, b, _) => { if let Some(e) = a.get() { self.visit_expr(e); } if let Some(e) = b.get() { self.visit_expr(e); } }
             ast::Pat::Path(p) => self.visit_path(&p, true),
-            ast::Pat::TupleStruct(p, ps) => { self.visit_path(&p, true); for p in self.prog.files[self.file as usize].ast.list(ps) { self.visit_pat(*p); } }
-            ast::Pat::Struct(_, p, fs) => { self.visit_path(&p, true); for f in self.prog.files[self.file as usize].ast.list(fs) { self.visit_pat(f.pat); } }
-            ast::Pat::Tuple(ps) | ast::Pat::Slice(ps) | ast::Pat::Or(ps) => for p in self.prog.files[self.file as usize].ast.list(ps) { self.visit_pat(*p); },
-            ast::Pat::Mac(m) => { let m = *self.prog.files[self.file as usize].ast.row(m); self.visit_mac(m) }
+            ast::Pat::TupleStruct(r) => {
+                let row = ast.row(r);
+                self.visit_path(&row.path, true);
+                for p in ast.list(row.fields) { self.visit_pat(*p); }
+            }
+            ast::Pat::Struct(r) => {
+                let row = ast.row(r);
+                self.visit_path(&row.path, true);
+                for f in ast.list(row.fields()) { self.visit_pat(f.pat); }
+            }
+            ast::Pat::Tuple(ps) | ast::Pat::Slice(ps) | ast::Pat::Or(ps) => for p in ast.list(ps) { self.visit_pat(*p); },
+            ast::Pat::Mac(m) => { let m = *ast.row(m); self.visit_mac(m) }
             ast::Pat::Wild | ast::Pat::Rest | ast::Pat::Ident { .. } => {}
         }
     }

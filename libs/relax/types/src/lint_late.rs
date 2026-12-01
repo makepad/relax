@@ -621,10 +621,11 @@ impl<'a> Late<'a> {
         match *ast.pat(p) {
             Pat::Wild => out.push((Some(p), top)),
             Pat::Ident { sub, .. } if let Some(s) = sub.get() => self.collect_wilds(s, false, out),
-            Pat::TupleStruct(_, ps) | Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
+            Pat::TupleStruct(r) => for &q in ast.list(ast.row(r).fields) { self.collect_wilds(q, false, out); },
+            Pat::Tuple(ps) | Pat::Slice(ps) | Pat::Or(ps) => {
                 for &q in ast.list(ps) { self.collect_wilds(q, false, out); }
             }
-            Pat::Struct(_, _, fs) => { for f in ast.list(fs) { self.collect_wilds(f.pat, false, out); } }
+            Pat::Struct(r) => { for f in ast.list(ast.row(r).fields()) { self.collect_wilds(f.pat, false, out); } }
             Pat::Ref(_, x) | Pat::Paren(x) | Pat::Box(x) => self.collect_wilds(x, false, out),
             _ => {}
         }
@@ -871,11 +872,14 @@ impl<'a> Visitor<'a> for Late<'a> {
     }
 
     fn pat(&mut self, p: PatId) {
-        match *self.ast.pat(p) {
-            Pat::TupleStruct(path, _) | Pat::Struct(_, path, _) | Pat::Path(path) => {
-                if let Some(Res::Def(d)) = self.body.pat_res.get(&p.0) { self.check_deprecated(*d, path.lo); }
-            }
-            _ => {}
+        let path = match *self.ast.pat(p) {
+            Pat::TupleStruct(r) => Some(self.ast.row(r).path),
+            Pat::Struct(r) => Some(self.ast.row(r).path),
+            Pat::Path(path) => Some(path),
+            _ => None,
+        };
+        if let Some(path) = path {
+            if let Some(Res::Def(d)) = self.body.pat_res.get(&p.0) { self.check_deprecated(*d, path.lo); }
         }
         // check_match: a by-value binding named like a unit variant of the matched enum (the lint level
         // is that of the enclosing arm, statement, .. attributes)
@@ -895,9 +899,9 @@ impl<'a> Visitor<'a> for Late<'a> {
             }
         }
         // rustc NonShorthandFieldPatterns: `field: field` (any binding mode) can be `field`
-        if let Pat::Struct(_, _, fs) = *self.ast.pat(p) {
+        if let Pat::Struct(r) = *self.ast.pat(p) {
             let pf = &self.prog.files[self.body.file as usize];
-            for f in self.ast.list(fs) {
+            for f in self.ast.list(self.ast.row(r).fields()) {
                 if f.is_shorthand() { continue; }
                 if let Pat::Ident { name, sub, .. } = *self.ast.pat(f.pat) {
                     if sub.is_none() {
