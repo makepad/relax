@@ -99,9 +99,12 @@ pub(crate) use transaction::{apply_full};
 pub(crate) use landing::{mark_unit_suspect, unit_suspect, realtime_disarmed, set_pinned, pinned, hold_landing, take_landing, release_landing, landing_held};
 pub(crate) use domain_inputs::{domain_loaded, watch_kick, DockGate};
 pub(crate) use patched::{told_resources, UNVERIFIED_PATCHES, unverified_why, PendingPatch, settle_verdicts};
-pub(crate) use restart::{running_old_code, update_failed_at_call, recover_compile_ice, restart_begins, NATIVE_RECEIPTS, next_run_env, carry_restore, restart_state_file, write_new_private, offer_restart, RESTART_CONFIRMED, check_failed_pending, patch_verified_event, patch_refused_event};
+pub(crate) use restart::{running_old_code, update_failed_at_call, recover_compile_ice, restart_begins, next_run_env, carry_restore, offer_restart, RESTART_CONFIRMED, check_failed_pending, patch_verified_event, patch_refused_event};
 #[cfg(unix)]
-pub(crate) use restart::{hand_over, hand_back};
+pub(crate) use restart::{hand_over, hand_back, NATIVE_RECEIPTS, restart_state_file};
+// (restart_parent.rs's Unix request, and the Unix tests)
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
+pub(crate) use restart::write_new_private;
 pub(crate) use session_log::{live_log_file, live_log, session_summary};
 pub(crate) use streams::{apply_module_stream, finish_module_stream, forget_module_stream, hold_module_stream, module_stream_settled};
 pub(crate) use driver::{input_paths, outside_packages, relax_vfs_note, read_by_program, own_source_file, live_edit_reaches};

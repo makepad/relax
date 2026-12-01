@@ -105,7 +105,7 @@ pub struct ProbePoint {
     pub params: Vec<(String, TyId)>,
 }
 
-/// makepad inspect's field watch (inspect/watch.rs): every assignment `x.field = v` / `x.field op= v`
+/// makepad inspect's field watch (relax-inspect's watch.rs): every assignment `x.field = v` / `x.field op= v`
 /// to field `field` of struct `adt` in slot `slot`'s body is followed by a call of the runtime's
 /// watch hit with the field's address (`idx`: the watch). Set (thread-local) around a re-lowering of
 /// the slot on the owner thread, as PROBE_POINTS; the lines it instrumented go to WATCH_RESULTS.
