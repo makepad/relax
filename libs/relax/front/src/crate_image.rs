@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 // Expansion-made imports retain each path and its visibility in file images and replay.
 // An item's relax-api hint attributes stay on it, rewritten (item_hints), instead of expanding.
-pub const VERSION: u32 = 31;
+pub const VERSION: u32 = 32;
 
 pub(crate) mod strings;
 
@@ -410,14 +410,15 @@ impl Codec for crate::ast::BlockId {
         Some(Self(u32::get(r)?))
     }
 }
-impl Codec for CrateAhead {
-    // (the fields RecordHead reads first)
-    fn put(&self, w: &mut Vec<u8>) {
+impl CrateAhead {
+    fn put_head(&self, w: &mut Vec<u8>) {
         self.inputs.put(w);
         self.probes.put(w);
         self.deferred.put(w);
         self.demand_plan.put(w);
         self.complete.put(w);
+    }
+    fn put_tail(&self, w: &mut Vec<u8>) {
         self.name.put(w);
         self.defs.put(w);
         self.aliases.put(w);
@@ -425,6 +426,9 @@ impl Codec for CrateAhead {
         self.mods.put(w);
         self.files.put(w);
     }
+}
+impl Codec for CrateAhead {
+    fn put(&self, w: &mut Vec<u8>) { self.put_head(w); self.put_tail(w); }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
         Some(Self {
             inputs: Codec::get(r)?,
@@ -576,13 +580,20 @@ pub struct Record {
 // tables and the files' images after them.
 impl Codec for Record {
     fn put(&self, w: &mut Vec<u8>) {
+        let start = w.len();
+        0u32.put(w);
         self.name.put(w); self.root.put(w); self.edition.put(w); self.cfg.put(w); self.proc_macro.put(w);
         self.deps.put(w); self.dep_fps.put(w); self.lazy_auto.put(w); self.parse_options.put(w); self.selection_hash.put(w);
         self.files.len().put(w);
         for f in &self.files { f.path.put(w); f.hash.put(w); }
-        self.ahead.put(w); self.files.put(w); self.proc_fps.put(w);
+        self.ahead.put_head(w);
+        let head_len = u32::try_from(w.len() - start).expect("front metadata length");
+        w[start..start + 4].copy_from_slice(&head_len.to_le_bytes());
+        self.ahead.put_tail(w); self.files.put(w); self.proc_fps.put(w);
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
+        let len = usize::get(r)?;
+        if len.checked_sub(4)? > r.bytes.len() { return None; }
         let (name, root, edition, cfg, proc_macro) = (Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?);
         let (deps, dep_fps, lazy_auto, parse_options, selection_hash) = (Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?, Codec::get(r)?);
         let _hashes: Vec<(String, u128)> = Codec::get(r)?;
@@ -603,12 +614,13 @@ pub struct RecordHead {
     pub complete: bool,
 }
 pub fn decode_record_head(b: &[u8]) -> Option<RecordHead> {
-    let mut r = Decode { bytes: b, depth: 0 };
-    let r = &mut r;
+    let len = u32::from_le_bytes(*b.first_chunk::<4>()?) as usize;
+    let r = &mut Decode::new(b.get(4..len)?);
     let (name, root) = (String::get(r)?, String::get(r)?);
     u16::get(r)?; Vec::<String>::get(r)?; bool::get(r)?; Vec::<(String, String)>::get(r)?; Vec::<u128>::get(r)?; bool::get(r)?; u128::get(r)?; u128::get(r)?;
     let files = Codec::get(r)?;
-    Some(RecordHead { name, root, files, inputs: Codec::get(r)?, probes: Codec::get(r)?, deferred: Codec::get(r)?, demand_plan: Codec::get(r)?, complete: Codec::get(r)? })
+    let head = RecordHead { name, root, files, inputs: Codec::get(r)?, probes: Codec::get(r)?, deferred: Codec::get(r)?, demand_plan: Codec::get(r)?, complete: Codec::get(r)? };
+    r.bytes.is_empty().then_some(head)
 }
 impl Record {
     pub fn file_hashes(&self) -> Vec<u128> {
@@ -750,7 +762,7 @@ impl GraphRecipe {
 
 /// One certificate for every authored/schema input and module probe in the graph.
 /// ASTs stay in per-file images in the named crate stores; no name index is needed.
-pub struct GraphImage {
+pub struct GraphHead {
     pub identity: u128,
     pub crates: Vec<(crate::preload::CrateKey, u128)>,
     pub inputs: Vec<(String, u128)>,
@@ -758,23 +770,91 @@ pub struct GraphImage {
     /// has none (virtual) or changed too close to `recorded_ns` to trust a stat ("racy")
     pub stamps: Vec<Option<crate::vfs::FileStat>>,
     pub probes: Vec<(String, bool)>,
+}
+
+pub struct GraphImage {
+    pub head: GraphHead,
     /// Whole-plan selection proof, independent of any one crate's identity.
     pub demand_image: Option<Arc<crate::preload::DemandImage>>,
 }
 fields!(crate::vfs::FileStat, size, mtime_ns, ctime_ns, ino);
-fields!(GraphImage, identity, crates, inputs, stamps, probes, demand_image);
+fields!(GraphHead, identity, crates, inputs, stamps, probes);
 
-/// Share the whole frozen options identity with the code cache. This is conservative, but
-/// preserves sharing between apps with the same target and compiler options.
-/// rustc: compiler/rustc_session/src/options.rs:280-303 (tracked inputs).
-/// It holds the policy for third-party compile-time code too (compile_time.rs: bare `relax` Open,
-/// `makepad` Sandboxed, two binaries of one codegen identity): a registry package's proc macro
-/// expands from other inputs under each (confined, it reads nothing of the process environment
-/// or the files), so the front stores, graphs and collected programs that hold its expansions
-/// are each policy's own.
+impl GraphHead {
+    /// Metadata sufficient to certify and restore an intact collected image. The
+    /// separate demand suffix is read only when a planner asks for its selection.
+    pub fn from_record(header: &[u8]) -> Option<(Self, bool)> {
+        let n = u32::from_le_bytes(*header.first_chunk::<4>()?) as usize;
+        if n != header.len() { return None; }
+        decode(header.get(4..)?)
+    }
+}
+
+impl Codec for GraphImage {
+    fn put(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        0u32.put(out);
+        self.head.put(out);
+        self.demand_image.is_some().put(out);
+        let len = u32::try_from(out.len() - start).expect("front metadata length");
+        out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+        if let Some(plan) = &self.demand_image { plan.put(out); }
+    }
+
+    fn get(r: &mut Decode<'_>) -> Option<Self> {
+        let n = usize::get(r)?.checked_sub(4)?;
+        let (head, has_plan) = decode::<(GraphHead, bool)>(r.take(n)?)?;
+        let demand_image = if has_plan { Some(Codec::get(r)?) } else { None };
+        Some(Self { head, demand_image })
+    }
+}
+
+/// Inputs to parsed files, macro expansion and the collected program. Per-crate
+/// cfg sets and dependency graphs are hashed by the recipe and crate fingerprint.
+/// The effective body parser mode is also in the recipe and front store name.
 pub fn parse_options(options: &crate::options::Options) -> u128 {
     let mut h = crate::sip::Sip128::new();
-    h.u128(options.fingerprint());
+    h.str(options.check_target.triple());
+    for flag in [options.no_asm, options.derives, options.pre_derives, options.native_bitflags,
+        options.lazy_bodies, options.source_eager, options.rs_lazy, options.lazy_macro_output] {
+        h.u8(flag as u8);
+    }
     h.u8((crate::compile_time::policy() == crate::compile_time::Policy::Sandboxed) as u8);
     h.finish128()
+}
+
+#[cfg(test)]
+mod parse_option_tests {
+    use super::parse_options;
+    use crate::options::Options;
+
+    #[test]
+    fn front_identity_tracks_parse_and_collection_inputs() {
+        let options = Options::default();
+        let base = parse_options(&options);
+        let mut code = options.clone();
+        code.no_avx = !code.no_avx;
+        code.no_windows = !code.no_windows;
+        code.check_windows = !code.check_windows;
+        code.const_fuel = !code.const_fuel;
+        code.tier1 = !code.tier1;
+        code.gandalf = !code.gandalf;
+        code.live_stream = !code.live_stream;
+        assert_ne!(options.fingerprint(), code.fingerprint());
+        assert_eq!(base, parse_options(&code));
+        for change in [
+            |o: &mut Options| o.no_asm = !o.no_asm,
+            |o: &mut Options| o.derives = !o.derives,
+            |o: &mut Options| o.pre_derives = !o.pre_derives,
+            |o: &mut Options| o.native_bitflags = !o.native_bitflags,
+            |o: &mut Options| o.lazy_bodies = !o.lazy_bodies,
+            |o: &mut Options| o.source_eager = !o.source_eager,
+            |o: &mut Options| o.rs_lazy = !o.rs_lazy,
+            |o: &mut Options| o.lazy_macro_output = !o.lazy_macro_output,
+        ] {
+            let mut changed = options.clone();
+            change(&mut changed);
+            assert_ne!(base, parse_options(&changed));
+        }
+    }
 }

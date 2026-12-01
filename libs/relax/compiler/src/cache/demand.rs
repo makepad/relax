@@ -66,7 +66,7 @@ impl<'a> Images<'a> {
     /// names; checksummed.
     fn file_image(&mut self, key: u128) -> Option<(Arc<Store>, usize)> {
         let ix = self.store.index.binary_search_by_key(&key, |e| e.key).ok()?;
-        let (kind, b) = self.store.get_at(ix, key)?;
+        let (kind, b) = self.store.get_mapped_at(ix, key)?;
         let (st, i) = match kind {
             KIND_FRONT => (self.store.clone(), ix),
             KIND_FRONT_REF => {
@@ -101,7 +101,7 @@ impl DemandWriter for Images<'_> {
             self.main.insert(main, found);
         }
         let same_src = self.main[&main].as_ref().is_some_and(|(st, i)| {
-            let Some((_, b)) = st.get_at(*i, st.index[*i].key) else { return false };
+            let Some((_, b)) = st.get_mapped_at(*i, st.index[*i].key) else { return false };
             // SAFETY: only read here, while `st` (held in self.main) keeps the mapping
             let b: &'static [u8] = unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) };
             Reader::new(b).and_then(|r| r.slice::<u8>(0, 1)).is_some_and(|s| s.starts_with(src))
@@ -185,7 +185,7 @@ mod tests {
         assert!(stores.find(&dir, name, 2).is_none());
         put(2);
         let (c, i) = stores.find(&dir, name, 2).unwrap();
-        assert_eq!(c.get_at(i, 2).unwrap().1, [2u8; 16]);
+        assert_eq!(c.get_mapped_at(i, 2).unwrap().1, [2u8; 16]);
         drop((a, b, c, stores));
         let _ = std::fs::remove_dir_all(&dir);
     }

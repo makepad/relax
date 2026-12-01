@@ -236,7 +236,7 @@ impl Cache {
                 let Some(payload) = self.image_payload(*k, pend) else { continue };
                 // which payload of the key the image's code is (a stored one's checksum is the
                 // index's, which image_payload checked it against)
-                let sum = if pend.contains_key(k) { crate::store::sum64(payload) } else { let Some(s) = self.entry_sum(*k) else { continue }; s };
+                let sum = if pend.contains_key(k) { crate::store::stored_sum(KIND_CODE, &payload) } else { let Some(s) = self.entry_sum(*k) else { continue }; s };
                 let Some(bytes) = self.slot_bytes_known(*id) else { continue };
                 let mut cr: Vec<u32> = crates.clone();
                 // (a twin call kept counts the first failing clause: crate::jit::twin_kept_summary)
@@ -247,7 +247,7 @@ impl Cache {
                     if let Some(why) = why { crate::jit::TWIN_KEPT[1][why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                     why.is_none()
                 };
-                if image_slot(tab, slots, blob, *k, sum, bytes, payload, &mut cr, &self.crate_by_ident, &retarget).is_some() {
+                if image_slot(tab, slots, blob, *k, sum, bytes, &payload, &mut cr, &self.crate_by_ident, &retarget).is_some() {
                     resume.n += 1;
                     set_bit(&mut resume.placed, *id);
                 }
@@ -501,7 +501,7 @@ impl Cache {
         // (only a value this run certified: a stored one that no longer holds stays out)
         if !self.const_live.contains(&key) { return None; }
         let payload = match pend.get(&key) {
-            Some(&i) => &self.pending[i].1.payload[..],
+            Some(&i) => Payload::Mapped(&self.pending[i].1.payload),
             None => match self.get(key) {
                 Some((KIND_CONST, p)) => p,
                 _ => return None,
@@ -517,7 +517,7 @@ impl Cache {
     fn image_data_obj(&self, tab: &mut ImageTables, data: &mut ImageData, o: usize, pend: &HashMap<u128, usize>) {
         let key = data.objs[o].key;
         let payload = match pend.get(&key) {
-            Some(&i) => Some(&self.pending[i].1.payload[..]),
+            Some(&i) => Some(Payload::Mapped(&self.pending[i].1.payload)),
             // (checksummed: a corrupt stored entry must not enter a fresh image's checksum)
             None => match self.image_get_checked(key) {
                 Some((KIND_DATA, p)) => Some(p),
@@ -525,7 +525,7 @@ impl Cache {
             },
         };
         let rec = payload.and_then(|p| (|| {
-            let mut d = D { b: p, p: 0 };
+            let mut d = D { b: &p, p: 0 };
             if d.u32()? != ENTRY_VERSION {
                 return None;
             }
@@ -588,7 +588,7 @@ impl Cache {
         let linked = self.linked_key.get(&id).copied();
         let valid = |k: u128| -> bool {
             let Some(p) = self.image_payload(k, pend) else { return false };
-            !self.cert_rejected.contains(&k) && (pend.contains_key(&k) || linked == Some(k) || self.cert_fast_path(p))
+            !self.cert_rejected.contains(&k) && (pend.contains_key(&k) || linked == Some(k) || self.cert_fast_path(&p))
         };
         if let Some(k) = linked.filter(|&k| valid(k)) {
             return Some(k);
@@ -645,7 +645,8 @@ impl Cache {
             // (each slot a store read of its code and its callees' keys: asked at every one)
             if stop() { return Err(()); }
             let k = chosen[resume.at].1;
-            let callees: Vec<u32> = self.image_payload(k, pend).and_then(call_targets)
+            let payload = self.image_payload(k, pend);
+            let callees: Vec<u32> = payload.as_deref().and_then(call_targets)
                 .unwrap_or_default().into_iter().filter_map(|b| by_bytes.get(b).copied()).collect();
             for (j, c) in callees.into_iter().enumerate() {
                 if j % 16 == 15 && stop() { return Err(()); }
@@ -676,11 +677,11 @@ impl Cache {
     }
 
     /// A code entry's payload: recorded this run (not yet written), or in the index.
-    fn image_payload<'a>(&'a self, k: u128, pend: &HashMap<u128, usize>) -> Option<&'a [u8]> {
+    fn image_payload<'a>(&'a self, k: u128, pend: &HashMap<u128, usize>) -> Option<Payload<'a>> {
         #[cfg(test)]
         self.image_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(&i) = pend.get(&k) {
-            return Some(&self.pending[i].1.payload);
+            return Some(Payload::Mapped(&self.pending[i].1.payload));
         }
         // (checksummed: a corrupt stored entry must not enter a fresh image's checksum)
         match self.image_get_checked(k) {
@@ -690,7 +691,7 @@ impl Cache {
         }
     }
 
-    fn image_get_checked(&self, key: u128) -> Option<(u32, &[u8])> {
+    fn image_get_checked(&self, key: u128) -> Option<(u32, Payload<'_>)> {
         #[cfg(test)]
         self.image_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.get_checked(key)
@@ -2509,8 +2510,8 @@ impl super::Cache {
         let key = self.slot_key(u, id).expect("the split host has a cache key");
         let (pack, _) = self.index_at(key).expect("the split host was recorded on disk");
         let store = &self.stores[pack as usize];
-        let (kind, entry) = store.get_checked(key).expect("intact entry before corruption");
-        let mut d = D { b: entry, p: 0 };
+        let (kind, entry) = store.get_payload_checked(key).expect("intact entry before corruption");
+        let mut d = D { b: &entry, p: 0 };
         d.u32().unwrap();
         d.str().unwrap();
         skip_build_inputs(&mut d).unwrap();
@@ -2521,7 +2522,7 @@ impl super::Cache {
         let im = parse_image(image.bytes(), image._store.clone(), |_, _| true).unwrap();
         let slot = im.slots.iter().find(|s| s.entry == key).expect("the image contains the split host");
         let manifest_key = self.manifest_key(self.manifest_root.unwrap()).unwrap();
-        let (manifest_kind, manifest) = image._store.get_checked(manifest_key).unwrap();
+        let (manifest_kind, manifest) = image._store.get_mapped_checked(manifest_key).unwrap();
         let at = im.blob.as_ptr() as usize - manifest.as_ptr() as usize + slot.code.0;
         let end = at + slot.code.1;
         assert_eq!(&manifest[at..end], code, "the image holds the same recorded host and part");
@@ -2529,7 +2530,7 @@ impl super::Cache {
         // P may not start at the host entry. Keep both store checksums valid so
         // prelink and the subsequent disk lookup each exercise trailer validation.
         for (path, key, kind, bytes, end) in [
-            (&store.path, key, kind, entry, d.p),
+            (&store.path, key, kind, entry.as_ref(), d.p),
             (&image._store.path, manifest_key, manifest_kind, manifest, end),
         ] {
             let mut payload = bytes.to_vec();

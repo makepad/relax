@@ -5,7 +5,7 @@
 /// Every store file starts with the magic ...
 pub const MAGIC: &[u8; 4] = b"RCS1";
 /// ... then its store format (u32, little-endian): a build of another format cannot read it.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 /// The header's bytes.
 pub const HEADER: usize = 128;
 /// Where the header names the Relax build that wrote the store (u64, little-endian).

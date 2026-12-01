@@ -115,7 +115,7 @@ fn copy_match(dst: &mut [std::mem::MaybeUninit<u8>], at: usize, offset: usize, n
     }
 }
 
-fn decode_into(mut src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) -> Option<()> {
+fn decode_into<const PREFIX: bool>(mut src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>], full_len: usize) -> Option<()> {
     let mut at = 0;
     loop {
         let (&token, rest) = src.split_first()?;
@@ -144,10 +144,16 @@ fn decode_into(mut src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) -> Option<
         }
         let n = read_length(token >> 4, &mut src)?;
         let (bytes, rest) = src.split_at_checked(n)?;
+        if PREFIX && n >= dst.len() - at {
+            if n > full_len - at { return None; }
+            let left = dst.len() - at;
+            dst[at..].write_copy_of_slice(&bytes[..left]);
+            return Some(());
+        }
         dst.get_mut(at..)?.get_mut(..n)?.write_copy_of_slice(bytes);
         at += n;
         if rest.is_empty() {
-            return (at == dst.len() && code == 0).then_some(());
+            return (at == full_len && code == 0).then_some(());
         }
         let (offset, rest) = rest.split_first_chunk::<2>()?;
         let offset = u16::from_le_bytes(*offset) as usize;
@@ -156,8 +162,12 @@ fn decode_into(mut src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) -> Option<
         let n = read_length(code, &mut src)?.checked_add(MIN_MATCH)?;
         // Standard block termination: the last match starts at least twelve
         // bytes before the end and leaves at least five literals.
-        let remaining = dst.len() - at;
+        let remaining = full_len - at;
         if remaining < MATCH_LIMIT || n > remaining - LAST_LITERALS { return None; }
+        if PREFIX && n >= dst.len() - at {
+            copy_match(dst, at, offset, dst.len() - at);
+            return Some(());
+        }
         copy_match(dst, at, offset, n);
         at += n;
     }
@@ -167,7 +177,7 @@ fn decode(src: &[u8], dst: &mut Vec<u8>, expected: usize) -> Option<()> {
     // Each length-extension byte adds at most 255 output bytes.
     if expected > src.len().saturating_mul(255) { return None; }
     dst.try_reserve_exact(expected).ok()?;
-    decode_into(src, &mut dst.spare_capacity_mut()[..expected])?;
+    decode_into::<false>(src, &mut dst.spare_capacity_mut()[..expected], expected)?;
     // SAFETY: decode_into succeeds only after initializing exactly this
     // prefix with literals and copies of earlier, initialized output.
     unsafe { dst.set_len(expected); }
@@ -201,7 +211,7 @@ pub fn compress_framed(src: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn decompress_framed(src: &[u8], max_len: usize) -> Option<Vec<u8>> {
+fn frame(src: &[u8], max_len: usize) -> Option<(usize, &[u8])> {
     let (n, mut block) = src.split_first_chunk::<4>()?;
     let mut n = u32::from_le_bytes(*n) as usize;
     if n == u32::MAX as usize {
@@ -211,7 +221,26 @@ pub fn decompress_framed(src: &[u8], max_len: usize) -> Option<Vec<u8>> {
         block = rest;
     }
     if n > max_len { return None; }
+    Some((n, block))
+}
+
+pub fn decompress_framed(src: &[u8], max_len: usize) -> Option<Vec<u8>> {
+    let (n, block) = frame(src, max_len)?;
     decompress_block(block, n)
+}
+
+/// Decode exactly the leading bytes needed by a record reader. The caller verifies the
+/// stored frame's checksum separately. An unread suffix is never used as match history.
+pub fn decompress_framed_prefix(src: &[u8], len: usize) -> Option<Vec<u8>> {
+    let (n, block) = frame(src, u32::MAX as usize)?;
+    if len > n || n > block.len().saturating_mul(255) { return None; }
+    if len == n { return decompress_block(block, n); }
+    let mut dst = Vec::new();
+    dst.try_reserve_exact(len).ok()?;
+    decode_into::<true>(block, &mut dst.spare_capacity_mut()[..len], n)?;
+    // SAFETY: the partial decoder returned after initializing every byte of this prefix.
+    unsafe { dst.set_len(len); }
+    Some(dst)
 }
 
 #[cfg(test)]
@@ -223,6 +252,10 @@ mod tests {
         let frame = compress_framed(b);
         assert_eq!(decompress_framed(&frame, b.len()).as_deref(), Some(b));
         if !b.is_empty() { assert!(decompress_framed(&frame, b.len() - 1).is_none()); }
+        for len in [0, 1, 4, 17, 64, b.len() / 2, b.len().saturating_sub(1), b.len()] {
+            if len <= b.len() { assert_eq!(decompress_framed_prefix(&frame, len).as_deref(), Some(&b[..len])); }
+        }
+        assert!(decompress_framed_prefix(&frame, b.len() + 1).is_none());
     }
 
     #[test]

@@ -85,7 +85,7 @@ impl FrontSink {
         if stores.is_empty() { return None; }
         let key = crate::store::encoded_run_key(base, image.len(), &|out| image.write_to(out)).ok()?;
         for st in stores {
-            let Some((KIND_FRONT, bytes)) = st.get(key) else { continue };
+            let Some((KIND_FRONT, bytes)) = st.get_mapped(key) else { continue };
             if bytes.len() != image.len() || !crate::store::same_image(bytes, &|out| image.write_to(out)).ok()?
                 || crate::store::header_generation(&st.path) != Some(st.generation) { continue; }
             let loc = ImageLoc { store: st.path.file_name()?.to_str()?.into(), key };
@@ -230,7 +230,7 @@ pub(super) fn resolve(dir: &Path, b: &[u8], check: bool) -> Option<(ImageLoc, &'
             }
         }
     })?;
-    let (kind, img) = st.get_at(i, key)?;
+    let (kind, img) = st.get_mapped_at(i, key)?;
     if kind != KIND_FRONT || (check && !st.verify_at(i)) { return None; }
     // SAFETY: FRONT_STORES keeps the store (and its mapping) for the rest of the process, and a
     // committed payload never changes (store.rs)
@@ -392,7 +392,7 @@ mod tests {
                 assert!(certified.is_none(), "cut: a certified commit past the file's end was opened");
             } else {
                 let certified = certified.expect("the certified commit");
-                assert_eq!(certified.get(one).unwrap().1, &image(1)[..], "{shape}: the first commit's certified image");
+                assert_eq!(certified.get_mapped(one).unwrap().1, &image(1)[..], "{shape}: the first commit's certified image");
                 let got = certified.get(two).map(|x| x.1.to_vec());
                 assert_eq!(got, whole.then(|| image(2)), "{shape}: the certified image of the second commit");
             }

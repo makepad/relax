@@ -10,7 +10,7 @@
 //!     the writing Relax build u64 (the codegen identity's low half, codegen_id.rs: build_of);
 //!     header checksum u64 last
 //!   index slot 0, index slot 1 (capacity x INDEX_ENTRY bytes each): sorted (key u128, offset u64,
-//!     length u32, kind u32, payload checksum u64)
+//!     stored length u32, kind u32 with optional KIND_LZ4 flag, checksum of the stored bytes u64)
 //!   entries (8-byte aligned payloads) up to the active slot's data end
 //! Readers take a shared lock, copy the active slot's index and map the file; payloads below a
 //! committed data end never change. A writer (exclusive lock) appends payloads past data end,
@@ -81,6 +81,51 @@ pub struct Ix {
 // The disk index is exactly these 40 little-endian bytes, at 8-byte alignment.
 unsafe impl crate::image::Pod for Ix {}
 
+/// The payload on disk is a size-prefixed LZ4 block. The entry checksum and length
+/// describe that frame; callers see the logical kind and uncompressed bytes.
+pub const KIND_LZ4: u32 = 1 << 31;
+
+impl Ix {
+    pub fn logical_kind(&self) -> u32 { self.kind & !KIND_LZ4 }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Payload<'a> {
+    Mapped(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl<'a> Payload<'a> {
+    pub fn into_owned(self) -> Vec<u8> {
+        match self { Self::Mapped(bytes) => bytes.to_vec(), Self::Owned(bytes) => bytes }
+    }
+}
+
+impl AsRef<[u8]> for Payload<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self { Self::Mapped(bytes) => bytes, Self::Owned(bytes) => bytes }
+    }
+}
+
+impl std::ops::Deref for Payload<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { self.as_ref() }
+}
+
+fn decompress(stored: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    tests::DECOMPRESSIONS.with(|n| n.set(n.get() + 1));
+    relax_base::lz4::decompress_framed(stored, u32::MAX as usize)
+}
+
+fn payload(kind: u32, stored: &[u8]) -> Option<(u32, Payload<'_>)> {
+    if kind & KIND_LZ4 == 0 {
+        Some((kind, Payload::Mapped(stored)))
+    } else {
+        Some((kind & !KIND_LZ4, Payload::Owned(decompress(stored)?)))
+    }
+}
+
 /// Incremental form of the store checksum. Chunk boundaries do not affect the hash.
 struct Sum64 {
     h: [u64; 4],
@@ -141,11 +186,18 @@ pub trait Entry {
     fn key(&self) -> u128;
     fn kind(&self) -> u32;
     fn write_payload(&self, out: &mut dyn Write) -> std::io::Result<()>;
+    /// Contiguous input for compression. Already encoded entries can lend their bytes.
+    fn payload_bytes(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+        let mut bytes = Vec::new();
+        self.write_payload(&mut bytes)?;
+        Ok(bytes.into())
+    }
 }
 impl Entry for NewEntry {
     fn key(&self) -> u128 { self.key }
     fn kind(&self) -> u32 { self.kind }
     fn write_payload(&self, out: &mut dyn Write) -> std::io::Result<()> { out.write_all(&self.payload) }
+    fn payload_bytes(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> { Ok(self.payload.as_slice().into()) }
 }
 
 struct PayloadWriter<'a> {
@@ -163,15 +215,46 @@ impl Write for PayloadWriter<'_> {
     }
     fn flush(&mut self) -> std::io::Result<()> { self.out.flush() }
 }
+fn smaller_frame(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 128 { return None; }
+    let frame = relax_base::lz4::compress_framed(raw);
+    (frame.len() as u64 * 10 < raw.len() as u64 * 9).then_some(frame)
+}
+
+/// Checksum a cache entry as it will be stored, including the frame when compression wins.
+pub(crate) fn stored_sum(kind: u32, raw: &[u8]) -> u64 {
+    if crate::cache::compressible_kind(kind) {
+        if let Some(frame) = smaller_frame(raw) { return sum64(&frame); }
+    }
+    sum64(raw)
+}
+
 fn write_entry(out: &mut dyn Write, off: &mut u64, e: &impl Entry) -> std::io::Result<Ix> {
     let at = align8(*off);
     out.write_all(&[0; 7][..(at - *off) as usize])?;
     let mut w = PayloadWriter { out, sum: Sum64::new() };
-    e.write_payload(&mut w)?;
+    let mut kind = e.kind();
+    if kind & KIND_LZ4 != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "reserved store kind bit"));
+    }
+    if crate::cache::compressible_kind(kind) {
+        let raw = e.payload_bytes()?;
+        if raw.len() > u32::MAX as usize {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "store payload exceeds u32"));
+        }
+        if let Some(frame) = smaller_frame(&raw) {
+            kind |= KIND_LZ4;
+            w.write_all(&frame)?;
+        } else {
+            w.write_all(&raw)?;
+        }
+    } else {
+        e.write_payload(&mut w)?;
+    }
     let len = w.sum.len as u32;
     let sum = w.sum.finish();
     *off = at + len as u64;
-    Ok(Ix { key: e.key(), kind: e.kind(), off: at, len, sum })
+    Ok(Ix { key: e.key(), kind, off: at, len, sum })
 }
 
 /// One slot's commit, as the header records it.
@@ -638,8 +721,7 @@ fn seal_by_evidence(file: &Path, stop: &dyn Fn() -> bool) -> Option<Option<u64>>
                 eprintln!("relax store: a payload an earlier boot committed to {} does not match its checksum: the store is removed (the next run makes it again)", file.display());
             }
             drop(f);
-            delete_checked(file);
-            return Some(None);
+            return delete_checked(file).then_some(None);
         }
     }
     // under the lock: the commit now must still be the one checked, or one built on it in this
@@ -985,7 +1067,54 @@ impl Store {
     /// payload checksums run in the background for front images (`verify_at`), so a warm start
     /// does not read every page of what it maps. A torn write is the store file generations'
     /// business, not the reader's.
-    pub fn get_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
+    pub fn get_at(&self, i: usize, key: u128) -> Option<(u32, Payload<'_>)> {
+        let (kind, stored) = self.stored_at(i, key)?;
+        payload(kind, stored)
+    }
+
+    /// The checked record header and a fingerprint of its entire stored generation.
+    /// Both come from one immutable mapping, even across a concurrent replacement.
+    pub fn certified_header(&self, key: u128, kind: u32) -> Option<(Payload<'_>, u128)> {
+        let (disk_kind, stored) = self.header_record(key, kind)?;
+        let mut h = crate::sip::Sip128::new();
+        h.u32(disk_kind);
+        h.write(stored);
+        Some((Self::header_bytes(disk_kind, stored)?, h.finish128()))
+    }
+
+    /// Read a record header whose leading u32 gives the header's total length.
+    pub fn sized_header(&self, key: u128, kind: u32) -> Option<Payload<'_>> {
+        let (disk_kind, stored) = self.header_record(key, kind)?;
+        Self::header_bytes(disk_kind, stored)
+    }
+
+    fn header_record(&self, key: u128, kind: u32) -> Option<(u32, &[u8])> {
+        let i = self.index.binary_search_by_key(&key, |e| e.key).ok()?;
+        let ix = self.index[i];
+        if ix.logical_kind() != kind { return None; }
+        // Verify even the unread suffix before accepting a partial LZ4 decode.
+        if ix.kind & KIND_LZ4 != 0 { self.checked_stored_at(i, key) } else { self.stored_at(i, key) }
+    }
+
+    fn header_bytes(kind: u32, stored: &[u8]) -> Option<Payload<'_>> {
+        if kind & KIND_LZ4 == 0 {
+            let n = u32::from_le_bytes(*stored.first_chunk::<4>()?) as usize;
+            if n < 4 { return None; }
+            return stored.get(..n).map(Payload::Mapped);
+        }
+        let prefix = relax_base::lz4::decompress_framed_prefix(stored, 4)?;
+        let n = u32::from_le_bytes(prefix.as_slice().try_into().ok()?) as usize;
+        if n < 4 { return None; }
+        relax_base::lz4::decompress_framed_prefix(stored, n).map(Payload::Owned)
+    }
+
+    /// Fetch a payload that must borrow from this map. A compressed entry is a miss.
+    pub fn get_mapped_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
+        if self.index.get(i)?.kind & KIND_LZ4 != 0 { return None; }
+        self.stored_at(i, key)
+    }
+
+    fn stored_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
         let got = self.get_unchecked_at(i, key)?;
         let off = self.index[i].off;
         if off >= self.suspect.0 && off < self.suspect.1 && !self.checked_at(i) {
@@ -997,10 +1126,11 @@ impl Store {
     /// `get_at` without the check of a suspect payload.
     fn get_unchecked_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
         let e = self.index.get(i)?;
-        if e.key != key || e.off + e.len as u64 > self.data_end {
+        let end = e.off.checked_add(e.len as u64)?;
+        if e.key != key || end > self.data_end {
             return None;
         }
-        let p = self.data.get(e.off as usize..e.off as usize + e.len as usize)?;
+        let p = self.data.get(usize::try_from(e.off).ok()?..usize::try_from(end).ok()?)?;
         Some((e.kind, p))
     }
 
@@ -1025,19 +1155,33 @@ impl Store {
         }
     }
 
-    /// `get_at`, with the payload's checksum verified over the mapped bytes the caller then uses:
-    /// for payloads that become executable code or are linked as data (code entries, the startup
-    /// manifest and its image). A mismatch is a miss: never executed.
-    pub fn get_checked_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
+    /// Verify the stored bytes before decoding any frame. Code and linked data use
+    /// this path even in the current epoch; a checksum mismatch is a miss.
+    pub fn get_checked_at(&self, i: usize, key: u128) -> Option<(u32, Payload<'_>)> {
+        let (kind, stored) = self.checked_stored_at(i, key)?;
+        payload(kind, stored)
+    }
+
+    fn checked_stored_at(&self, i: usize, key: u128) -> Option<(u32, &[u8])> {
         let (kind, p) = self.get_unchecked_at(i, key)?;
         (sum64(p) == self.index[i].sum).then_some((kind, p))
     }
 
     /// `get` with the payload checksum verified (`get_checked_at`).
-    pub fn get_checked(&self, key: u128) -> Option<(u32, &[u8])> {
+    pub fn get_payload_checked(&self, key: u128) -> Option<(u32, Payload<'_>)> {
         let i = self.index.binary_search_by(|e| { let k = e.key; k.cmp(&key) }).ok()?;
         self.get_checked_at(i, key)
     }
+
+    /// Verify a raw payload in place, preserving the lifetime of the mapped bytes.
+    pub fn get_mapped_checked(&self, key: u128) -> Option<(u32, &[u8])> {
+        let i = self.index.binary_search_by_key(&key, |e| e.key).ok()?;
+        if self.index[i].kind & KIND_LZ4 != 0 { return None; }
+        self.checked_stored_at(i, key)
+    }
+
+    /// Checked borrowed reads in the check-reuse store namespace.
+    pub fn get_checked(&self, key: u128) -> Option<(u32, &[u8])> { self.get_mapped_checked(key) }
 
     /// Whether index entry `i`'s payload matches its checksum.
     pub fn verify_at(&self, i: usize) -> bool {
@@ -1078,7 +1222,9 @@ impl Store {
     pub fn matches_sum(&self, key: u128, kind: u32, len: u32, sum: u64) -> bool {
         let Ok(i) = self.index.binary_search_by_key(&key, |e| e.key) else { return false; };
         let e = self.index[i];
-        e.kind == kind && e.len == len && e.sum == sum && self.verify_at(i)
+        if e.logical_kind() != kind { return false; }
+        if e.kind & KIND_LZ4 == 0 { return e.len == len && e.sum == sum && self.verify_at(i); }
+        self.get_checked_at(i, key).is_some_and(|(_, p)| p.len() == len as usize && sum64(&p) == sum)
     }
 
     /// Whether the store holds exactly `entries`, as `append` with `drop_all` would leave it: their
@@ -1093,9 +1239,14 @@ impl Store {
     }
 
     /// The payload of `key` (binary search).
-    pub fn get(&self, key: u128) -> Option<(u32, &[u8])> {
+    pub fn get(&self, key: u128) -> Option<(u32, Payload<'_>)> {
         let i = self.index.binary_search_by(|e| { let k = e.key; k.cmp(&key) }).ok()?;
         self.get_at(i, key)
+    }
+
+    pub fn get_mapped(&self, key: u128) -> Option<(u32, &[u8])> {
+        let i = self.index.binary_search_by_key(&key, |e| e.key).ok()?;
+        self.get_mapped_at(i, key)
     }
 
     pub fn file_len(&self) -> u64 {
@@ -1103,7 +1254,7 @@ impl Store {
     }
 }
 
-/// The length and checksum an entry's payload gets in a store, from streaming it once.
+/// The logical length and checksum of an entry's uncompressed payload, from streaming it once.
 pub fn entry_sum(entry: &impl Entry) -> Option<(u32, u64)> {
     let mut sink = std::io::sink();
     let mut out = PayloadWriter { out: &mut sink, sum: Sum64::new() };
@@ -1183,7 +1334,8 @@ fn read_payload(f: &mut std::fs::File, e: &Ix) -> std::io::Result<Option<Vec<u8>
     let mut b = vec![0u8; e.len as usize];
     f.seek(SeekFrom::Start(e.off))?;
     f.read_exact(&mut b)?;
-    Ok((sum64(&b) == e.sum).then_some(b))
+    if sum64(&b) != e.sum { return Ok(None); }
+    Ok(if e.kind & KIND_LZ4 != 0 { decompress(&b) } else { Some(b) })
 }
 
 /// Ok(None): written; Ok(Some): the ledger merge refused the batch, which comes back unwritten.
@@ -1526,6 +1678,7 @@ impl RunStore {
     /// the payload's length and checksum (equal payloads, equal keys). Threads append in
     /// parallel: only the range reservation and the index push take the lock.
     pub fn append(&self, key: u128, kind: u32, len: usize, write: &dyn Fn(&mut dyn Write) -> std::io::Result<()>) -> Appended {
+        if kind & KIND_LZ4 != 0 { return Appended::Failed(std::io::Error::other("reserved store kind bit")); }
         if u32::try_from(len).is_err() { return Appended::Failed(std::io::Error::other("run store image exceeds u32")); }
         let bucket = self.images.by_input.lock().unwrap_or_else(|e| e.into_inner())
             .entry((key, len)).or_insert_with(|| std::sync::Arc::new(relax_session::sync::Mutex::new(Vec::with_capacity(1)))).clone();
@@ -1678,54 +1831,61 @@ impl Drop for RunStore {
 /// the header lock immediately, so replace the inode instead of shortening a
 /// mapping. Returns logical bytes reclaimed, or zero when busy or invalid.
 pub fn trim_uncommitted_tail(path: &Path) -> u64 {
-    fn trim(path: &Path) -> Option<u64> {
-        let name = path.file_name()?.to_str()?;
-        if !name.starts_with("front_run-") || !name.ends_with(".rcs") || !name_ours(name)
-            || !std::fs::symlink_metadata(path).ok()?.is_file() { return None; }
-        let dir = path.parent()?;
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).ok()?;
-        let mut hb = [0; HEADER];
-        read_at(&f, &mut hb, 0).ok()?;
-        let build = u64_at(&hb, BUILD_AT);
-        if build == 0 { return None; }
-        let lock_path = live_lock(dir, build);
-        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
-        lock.try_lock().ok()?;
-        if !still_at(&lock, &lock_path) { return None; }
-        f.try_lock().ok()?;
-        if !still_at(&f, path) { return None; }
-        read_at(&f, &mut hb, 0).ok()?;
-        let h = Header::parse(&hb)?;
-        if u64_at(&hb, BUILD_AT) != build { return None; }
-        let len = f.metadata().ok()?.len();
-        let active = h.slots[h.active as usize];
-        if active.n == 0 && h.slots.iter().all(|s| s.n == 0 && s.end == h.data_start() && s.sum == sum64(&[])) {
-            std::fs::remove_file(path).ok()?;
-            return Some(len);
-        }
-        if active.n == 0 || active.end >= len || h.slots.iter().any(|s| s.end > active.end || s.n > h.cap as u64) {
-            return None;
-        }
-        slot_index(&mut f, &h, h.active, len)?;
-        // Copy both index slots and the committed payloads. Leave unused index
-        // capacity sparse, as the original writer does.
-        crate::pack::write_atomic_with(dir, name, |out| {
-            out.write_all(&hb)?;
-            for (at, count) in [(h.slot_off(0), h.slots[0].n * INDEX_ENTRY as u64),
-                (h.slot_off(1), h.slots[1].n * INDEX_ENTRY as u64),
-                (h.data_start(), active.end - h.data_start())] {
-                f.seek(SeekFrom::Start(at))?;
-                out.seek(SeekFrom::Start(at))?;
-                if std::io::copy(&mut (&mut f).take(count), out)? != count {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
-            }
-            out.set_len(active.end)?;
-            out.sync_all()
-        }).ok()?;
-        Some(len - active.end)
+    reclaim_retired_run(path, false).unwrap_or(0)
+}
+
+/// Removes an unreachable run under the same build and header locks as a tail trim.
+pub(crate) fn delete_retired_run(path: &Path) -> bool {
+    reclaim_retired_run(path, true).is_some()
+}
+
+fn reclaim_retired_run(path: &Path, delete: bool) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    if !name.starts_with("front_run-") || !name.ends_with(".rcs") || !name_ours(name)
+        || !std::fs::symlink_metadata(path).ok()?.is_file() { return None; }
+    let dir = path.parent()?;
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let mut hb = [0; HEADER];
+    read_at(&f, &mut hb, 0).ok()?;
+    let build = u64_at(&hb, BUILD_AT);
+    if build == 0 { return None; }
+    std::fs::create_dir_all(dir.join("live")).ok()?;
+    let lock_path = live_lock(dir, build);
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
+    lock.try_lock().ok()?;
+    if !still_at(&lock, &lock_path) { return None; }
+    f.try_lock().ok()?;
+    if !still_at(&f, path) { return None; }
+    read_at(&f, &mut hb, 0).ok()?;
+    let h = Header::parse(&hb)?;
+    if u64_at(&hb, BUILD_AT) != build { return None; }
+    let len = f.metadata().ok()?.len();
+    let active = h.slots[h.active as usize];
+    if delete || active.n == 0 && h.slots.iter().all(|s| s.n == 0 && s.end == h.data_start() && s.sum == sum64(&[])) {
+        std::fs::remove_file(path).ok()?;
+        return Some(len);
     }
-    trim(path).unwrap_or(0)
+    if active.n == 0 || active.end >= len || h.slots.iter().any(|s| s.end > active.end || s.n > h.cap as u64) {
+        return None;
+    }
+    slot_index(&mut f, &h, h.active, len)?;
+    // Copy both index slots and the committed payloads. Leave unused index
+    // capacity sparse, as the original writer does.
+    crate::pack::write_atomic_with(dir, name, |out| {
+        out.write_all(&hb)?;
+        for (at, count) in [(h.slot_off(0), h.slots[0].n * INDEX_ENTRY as u64),
+            (h.slot_off(1), h.slots[1].n * INDEX_ENTRY as u64),
+            (h.data_start(), active.end - h.data_start())] {
+            f.seek(SeekFrom::Start(at))?;
+            out.seek(SeekFrom::Start(at))?;
+            if std::io::copy(&mut (&mut f).take(count), out)? != count {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        out.set_len(active.end)?;
+        out.sync_all()
+    }).ok()?;
+    Some(len - active.end)
 }
 
 /// Buffers small writes; large slices go to the file directly (positioned, no seek).
@@ -1875,7 +2035,20 @@ fn still_at(f: &std::fs::File, p: &Path) -> bool {
         let (Ok(a), Ok(b)) = (f.metadata(), std::fs::metadata(p)) else { return false };
         (a.dev(), a.ino()) == (b.dev(), b.ino())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        fn id(f: &std::fs::File) -> Option<(u32, u32, u32)> {
+            use std::os::windows::io::AsRawHandle;
+            use makepad_windows_sys::Win32::Foundation::HANDLE;
+            use makepad_windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
+            Some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+        }
+        let Some(opened) = id(f) else { return false };
+        std::fs::File::open(p).ok().and_then(|current| id(&current)) == Some(opened)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (f, p);
         true
@@ -2081,13 +2254,8 @@ pub fn peek(p: &Path, kind: u32) -> Option<Vec<Vec<u8>>> {
         let (k, ix) = usable_slot(&mut f, &h, len)?;
         let end = h.slots[k as usize].end;
         let mut out = Vec::new();
-        for e in ix.into_iter().filter(|e| e.kind == kind && e.off + e.len as u64 <= end) {
-            let mut b = vec![0u8; e.len as usize];
-            f.seek(SeekFrom::Start(e.off)).ok()?;
-            f.read_exact(&mut b).ok()?;
-            if sum64(&b) == e.sum {
-                out.push(b);
-            }
+        for e in ix.into_iter().filter(|e| e.logical_kind() == kind && e.off.checked_add(e.len as u64).is_some_and(|x| x <= end)) {
+            if let Some(b) = read_payload(&mut f, &e).ok()? { out.push(b); }
         }
         Some(out)
     })();
@@ -2114,17 +2282,15 @@ pub fn name_ours(n: &str) -> bool {
 }
 
 /// Deletes one store file after checking it is one: a regular file with our name whose header
-/// carries the store magic.
+/// carries the store magic. Hold its header lock through unlink so a busy writer or a
+/// replacement that won the race to this name keeps its file.
 pub fn delete_checked(p: &Path) -> bool {
-    let name_ok = p.file_name().map_or(false, |n| name_ours(&n.to_string_lossy()));
-    let file_ok = std::fs::symlink_metadata(p).map_or(false, |m| m.file_type().is_file());
-    let magic_ok = file_ok
-        && std::fs::File::open(p).ok().and_then(|mut f| {
-            let mut m = [0u8; 4];
-            f.read_exact(&mut m).ok()?;
-            Some(&m == MAGIC)
-        }) == Some(true);
-    name_ok && magic_ok && std::fs::remove_file(p).is_ok()
+    if !p.file_name().is_some_and(|n| name_ours(&n.to_string_lossy())) || !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    let mut magic = [0; 4];
+    f.try_lock().is_ok() && f.read_exact(&mut magic).is_ok() && &magic == MAGIC && still_at(&f, p) && std::fs::remove_file(p).is_ok()
 }
 
 /// Tests: the payload reads this thread made since the last call (payload_matches,
@@ -2148,6 +2314,7 @@ mod tests {
     thread_local! {
         /// The payload reads this thread made (payload_matches, Store::verify_at)
         pub(super) static PAYLOAD_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        pub(super) static DECOMPRESSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     /// The epoch every store of this process is taken to be of (`set_epoch`; 0: the real one).
@@ -2205,8 +2372,8 @@ mod tests {
         assert!(Store::open(&run.path).is_some_and(|st| st.index.is_empty()), "nothing is visible before a commit");
         run.commit().unwrap();
         let st = Store::open(&run.path).unwrap();
-        assert_eq!(st.get(a).map(|x| x.1), Some(&b"first payload"[..]));
-        assert_eq!(st.get(b).map(|x| x.1), Some(&b"second"[..]));
+        assert_eq!(st.get_mapped(a).map(|x| x.1), Some(&b"first payload"[..]));
+        assert_eq!(st.get_mapped(b).map(|x| x.1), Some(&b"second"[..]));
         assert!((0..st.index.len()).all(|i| st.verify_at(i)));
         // a commit with nothing new changes nothing
         run.commit().unwrap();
@@ -2294,6 +2461,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn compressed_entries_preserve_logical_bytes_and_their_storage_policy() {
+        let d = tmpdir("compression");
+        // A crate named check uses the compiler cache namespace. Check-reuse owns a
+        // separate store whose name has the same shape and whose records are borrowed.
+        let p = d.join("check-0000000000000001.rcs");
+        let check = d.join("check-0000000000000002.rcs");
+        // This block saves a few bytes, less than the required 10% including its frame.
+        let barely = (0u8..128).chain([0; 20]).collect::<Vec<_>>();
+        let encoded = relax_base::lz4::compress_framed(&barely).len();
+        assert!(encoded < barely.len() && encoded * 10 >= barely.len() * 9);
+        let entries = || vec![
+            NewEntry { key: 1, kind: crate::cache::KIND_CODE, payload: vec![0x31; 128] },
+            NewEntry { key: 2, kind: crate::cache::KIND_CODE, payload: vec![0x32; 127] },
+            NewEntry { key: 3, kind: crate::cache::KIND_CODE, payload: (0..=255).collect() },
+            NewEntry { key: 4, kind: 6, payload: vec![0x34; 256] },
+            NewEntry { key: 5, kind: crate::cache::KIND_LEDGER, payload: barely.clone() },
+        ];
+        append(&p, entries(), false).unwrap();
+        let st = Store::open(&p).unwrap();
+        let originals = entries();
+        assert!(st.holds_exactly(&originals), "logical lengths and checksums match every entry");
+        for (i, entry) in originals.iter().enumerate() {
+            let ix = st.index[i];
+            assert_eq!(ix.kind & KIND_LZ4 != 0, i == 0, "incorrect storage for key {}", entry.key);
+            let (kind, got) = st.get_payload_checked(entry.key).unwrap();
+            assert_eq!(kind, entry.kind);
+            assert_eq!(got.as_ref(), entry.payload);
+            assert_eq!(matches!(got, Payload::Owned(_)), i == 0);
+            assert_eq!(st.get_mapped_at(i, entry.key).is_some(), i != 0);
+            let (_, stored) = st.get_unchecked_at(i, entry.key).unwrap();
+            assert_eq!(sum64(stored), { ix.sum });
+            assert_eq!(stored_sum(kind, &entry.payload), { ix.sum });
+        }
+        assert!(st.get_mapped_checked(1).is_none());
+        assert_eq!(peek(&p, crate::cache::KIND_CODE).unwrap(), originals[..3].iter().map(|e| e.payload.clone()).collect::<Vec<_>>());
+        let mut changed = originals;
+        changed[0].payload[0] ^= 1;
+        assert!(!st.holds_exactly(&changed), "same logical length, different contents");
+        append(&check, vec![NewEntry { key: 1, kind: 1, payload: vec![0x31; 128] }], false).unwrap();
+        let check_store = Store::open(&check).unwrap();
+        assert_eq!(check_store.get_mapped_checked(1).unwrap().1, &[0x31; 128]);
+        drop((st, check_store));
+        append(&p, vec![NewEntry { key: 6, kind: crate::cache::KIND_LEDGER, payload: vec![0x31; 128] }], false).unwrap();
+        let mut merge = |disk: Option<&[u8]>| {
+            assert_eq!(disk, Some(&[0x31; 128][..]), "the ledger merge sees logical bytes");
+            Some(NewEntry { key: 6, kind: crate::cache::KIND_LEDGER, payload: vec![0x41; 128] })
+        };
+        assert!(append_ledgered(&p, vec![], 6, &mut merge).unwrap().is_none());
+        assert_eq!(Store::open(&p).unwrap().get_payload_checked(6).unwrap().1.as_ref(), &[0x41; 128]);
+        let header = 23u32.to_le_bytes();
+        let body = [header.as_slice(), &[0x51; 512]].concat();
+        for (key, kind) in [(7, crate::cache::KIND_LEDGER), (8, 6)] {
+            append(&p, vec![NewEntry { key, kind, payload: body.clone() }], false).unwrap();
+            let st = Store::open(&p).unwrap();
+            let head = st.sized_header(key, kind).unwrap();
+            assert_eq!(head.as_ref(), &body[..23]);
+            assert_eq!(matches!(head, Payload::Owned(_)), kind == crate::cache::KIND_LEDGER);
+            assert!(st.sized_header(key, 0).is_none());
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn compressed_checks_seals_and_rewrites_operate_on_stored_bytes() {
+        isolated_test!(compressed_checks_seals_and_rewrites_operate_on_stored_bytes);
+        let d = tmpdir("compressed-seal");
+        let p = d.join("core-0000000000000003.rcs");
+        set_epoch(1);
+        let entry = |key| NewEntry { key, kind: crate::cache::KIND_CODE, payload: vec![key as u8; 500] };
+        append(&p, vec![entry(1), entry(2)], false).unwrap();
+        set_epoch(2);
+        DECOMPRESSIONS.with(|c| c.set(0));
+        let st = Store::open(&p).unwrap();
+        let stored = st.get_unchecked_at(0, 1).unwrap().1.to_vec();
+        assert!(stored.len() < 500);
+        let sealed = seal_suspects(&|| false);
+        assert_eq!((sealed.stores, sealed.bytes), (1, st.index.iter().map(|e| e.len as u64).sum()));
+        assert!(st.verify_at(1));
+        let bad_at = st.index[1].off + st.index[1].len as u64 - 1;
+        drop(st);
+        // Change just a final literal. The block still decodes to its promised length.
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        write_at(&f, &[19], bad_at).unwrap();
+        drop(f);
+        let st = Store::open(&p).unwrap();
+        assert!(!st.verify_at(1));
+        assert!(st.get_checked_at(1, 2).is_none());
+        assert!(st.get_payload_checked(2).is_none());
+        assert!(!st.matches_sum(2, crate::cache::KIND_CODE, 500, sum64(&entry(2).payload)));
+        assert_eq!(DECOMPRESSIONS.with(|c| c.get()), 0, "seal and failed checks must precede decoding");
+        assert_eq!(st.get(2).unwrap().1.last(), Some(&19), "the checksum alone caught the corruption");
+        drop(st);
+        // Force a capacity rewrite. It must keep the original frame and drop the torn one.
+        DECOMPRESSIONS.with(|c| c.set(0));
+        append(&p, (3..=MIN_CAP as u128 + 1).map(|key| NewEntry { key, kind: crate::cache::KIND_CODE, payload: vec![] }).collect(), false).unwrap();
+        let st = Store::open(&p).unwrap();
+        assert_eq!(st.get_unchecked_at(0, 1), Some((crate::cache::KIND_CODE | KIND_LZ4, stored.as_slice())));
+        assert!(st.get(2).is_none());
+        assert_eq!(DECOMPRESSIONS.with(|c| c.get()), 0, "generation rewrites copy frames directly");
+        assert_eq!(st.get_payload_checked(1).unwrap().1.as_ref(), &entry(1).payload);
+        drop(st);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     /// An update replaces and deletes store files that running programs have mapped: neither may
     /// fail, what the programs hold stays readable, and a new program opens what is there now.
     #[test]
@@ -2306,17 +2578,17 @@ mod tests {
         let q = d.join("next-0123456789abcdef.rcs");
         append(&q, vec![NewEntry { key: 5, kind: 1, payload: b"next".to_vec() }], false).unwrap();
         crate::pack::write_atomic(&d, name, &std::fs::read(&q).unwrap()).unwrap();
-        assert_eq!(held.get(5).unwrap().1, b"held");
+        assert_eq!(held.get(5).unwrap().1.as_ref(), b"held");
         let next = Store::open(&p).unwrap();
-        assert_eq!(next.get(5).unwrap().1, b"next");
+        assert_eq!(next.get(5).unwrap().1.as_ref(), b"next");
         assert!(delete_checked(&p), "a mapped store is deleted");
         assert!(!p.exists());
-        assert_eq!(held.get(5).unwrap().1, b"held");
-        assert_eq!(next.get(5).unwrap().1, b"next");
+        assert_eq!(held.get(5).unwrap().1.as_ref(), b"held");
+        assert_eq!(next.get(5).unwrap().1.as_ref(), b"next");
         // the name is free at once, for a store of that name written while the old one is mapped
         append(&p, vec![NewEntry { key: 5, kind: 1, payload: b"new".to_vec() }], false).unwrap();
-        assert_eq!(Store::open(&p).unwrap().get(5).unwrap().1, b"new");
-        assert_eq!(held.get(5).unwrap().1, b"held");
+        assert_eq!(Store::open(&p).unwrap().get(5).unwrap().1.as_ref(), b"new");
+        assert_eq!(held.get(5).unwrap().1.as_ref(), b"held");
         drop((held, next));
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2330,7 +2602,7 @@ mod tests {
         let s = Store::open(&p).unwrap();
         let writer = std::fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
         writer.lock().unwrap();
-        assert_eq!(s.get(5).unwrap().1, b"five");
+        assert_eq!(s.get(5).unwrap().1.as_ref(), b"five");
         assert!(s.verify_at(0));
         assert_eq!(Bytes::map(&p).unwrap().len() as u64, std::fs::metadata(&p).unwrap().len(), "and it is mapped under that lock");
         writer.unlock().unwrap();
@@ -2362,27 +2634,27 @@ mod tests {
         let p = d.join("core-0123456789abcdef.rcs");
         append(&p, vec![NewEntry { key: 5, kind: 1, payload: b"five".to_vec() }, NewEntry { key: 2, kind: 1, payload: b"two".to_vec() }], false).unwrap();
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.get(5).unwrap().1, b"five");
-        assert_eq!(s.get(2).unwrap().1, b"two");
+        assert_eq!(s.get(5).unwrap().1.as_ref(), b"five");
+        assert_eq!(s.get(2).unwrap().1.as_ref(), b"two");
         let snapshot = Box::leak(s.index.to_vec().into_boxed_slice());
         let certified = Store::open_certified(&p, snapshot, s.generation).unwrap();
         assert!(certified.index.is_mapped());
         // appends past the end; the old mapping stays valid
         append(&p, vec![NewEntry { key: 5, kind: 1, payload: b"FIVE".to_vec() }, NewEntry { key: 9, kind: 2, payload: vec![9; 100] }], false).unwrap();
-        assert_eq!(s.get(5).unwrap().1, b"five");
+        assert_eq!(s.get(5).unwrap().1.as_ref(), b"five");
         assert!(Store::open_certified(&p, snapshot, s.generation).is_none());
-        assert_eq!(certified.get(5).unwrap().1, b"five");
+        assert_eq!(certified.get(5).unwrap().1.as_ref(), b"five");
         let s2 = Store::open(&p).unwrap();
-        assert_eq!(s2.get(5).unwrap().1, b"FIVE");
+        assert_eq!(s2.get(5).unwrap().1.as_ref(), b"FIVE");
         assert_eq!(s2.get(9).unwrap().1.len(), 100);
-        assert_eq!(s2.get(2).unwrap().1, b"two");
+        assert_eq!(s2.get(2).unwrap().1.as_ref(), b"two");
         // many entries: the index slot overflows and the file is rewritten
         let many: Vec<NewEntry> = (100..1100u128).map(|k| NewEntry { key: k, kind: 1, payload: k.to_le_bytes().to_vec() }).collect();
         append(&p, many, false).unwrap();
         let s3 = Store::open(&p).unwrap();
         assert_eq!(s3.index.len(), 1003);
-        assert_eq!(s3.get(777).unwrap().1, 777u128.to_le_bytes());
-        assert_eq!(s3.get(5).unwrap().1, b"FIVE");
+        assert_eq!(s3.get(777).unwrap().1.as_ref(), 777u128.to_le_bytes());
+        assert_eq!(s3.get(5).unwrap().1.as_ref(), b"FIVE");
         // drop_all replaces the contents
         append(&p, vec![NewEntry { key: 1, kind: 1, payload: b"one".to_vec() }], true).unwrap();
         let s4 = Store::open(&p).unwrap();
@@ -2390,8 +2662,8 @@ mod tests {
         // each rewrite wrote a new generation; none replaced a file another reader holds
         assert!(gen_path(&p, 1).is_file() && gen_path(&p, 2).is_file());
         assert_eq!(current(&p), gen_path(&p, 2));
-        assert_eq!(s2.get(5).unwrap().1, b"FIVE");
-        assert_eq!(s3.get(777).unwrap().1, 777u128.to_le_bytes());
+        assert_eq!(s2.get(5).unwrap().1.as_ref(), b"FIVE");
+        assert_eq!(s3.get(777).unwrap().1.as_ref(), 777u128.to_le_bytes());
         for g in 0..3 {
             assert!(delete_checked(&gen_path(&p, g)));
         }
@@ -2452,7 +2724,7 @@ mod tests {
         let before = Store::open(&p).unwrap();
         assert!(append(&p, vec![Fails], false).is_err());
         let after = Store::open(&p).unwrap();
-        assert_eq!(after.get(1).unwrap().1, before.get(1).unwrap().1);
+        assert_eq!(after.get(1).unwrap().1.as_ref(), before.get(1).unwrap().1.as_ref());
         assert!(after.get(42).is_none());
         // A failed rewrite must leave the original inode and no temporary file behind.
         assert!(append(&p, vec![Fails], true).is_err());
@@ -2467,15 +2739,15 @@ mod tests {
         append(&p, (100..400).map(|k| entry(k, vec![k as u8; 37])).collect(), false).unwrap();
         let grown = Store::open(&p).unwrap();
         assert!(grown.get(1).is_none());
-        assert_eq!(grown.get(2).unwrap().1, &[2; 131_077]);
-        assert_eq!(grown.get(399).unwrap().1, &[399u32 as u8; 37]);
+        assert_eq!(grown.get(2).unwrap().1.as_ref(), &[2; 131_077]);
+        assert_eq!(grown.get(399).unwrap().1.as_ref(), &[399u32 as u8; 37]);
         // Dead-space compaction also handles newly streamed replacements and empty payloads.
         append(&p, vec![entry(2, vec![3; 3 << 20])], false).unwrap();
         append(&p, vec![entry(2, Vec::new())], false).unwrap();
         let compact = Store::open(&p).unwrap();
-        assert_eq!(compact.get(2).unwrap().1, &[]);
+        assert_eq!(compact.get(2).unwrap().1.as_ref(), &[]);
         assert!(compact.file_len() < 1 << 20);
-        assert_eq!(grown.get(2).unwrap().1, &[2; 131_077]);
+        assert_eq!(grown.get(2).unwrap().1.as_ref(), &[2; 131_077]);
         for g in 0..8 {
             let f = gen_path(&p, g);
             assert!(!f.exists() || delete_checked(&f));
@@ -2511,12 +2783,12 @@ mod tests {
         append(&p, vec![NewEntry { key: 2, kind: 1, payload: b"two".to_vec() }], false).unwrap();
         assert_eq!(current(&p), gen_path(&p, 1));
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.get(2).unwrap().1, b"two");
+        assert_eq!(s.get(2).unwrap().1.as_ref(), b"two");
         assert!(Store::open_certified(&gen_path(&p, 0), Box::leak(held.index.to_vec().into_boxed_slice()), held.generation).is_none());
         // generation 0 is as it was
         let g0 = std::fs::read(&p).unwrap();
         assert!(g0.windows(3).any(|w| w == b"old") && !g0.windows(3).any(|w| w == b"two"));
-        assert_eq!(held.get(1).unwrap().1, b"old");
+        assert_eq!(held.get(1).unwrap().1.as_ref(), b"old");
         drop((held, s));
         for g in 0..2 {
             assert!(delete_checked(&gen_path(&p, g)));
@@ -2573,7 +2845,7 @@ mod tests {
         assert_eq!((a.epoch, a.epoch_from), (A, a.tail), "an append in the commit's own epoch keeps where its payloads begin");
         reads();
         let st = Store::open(&p).unwrap();
-        assert_eq!((st.get(1).unwrap().1, st.get(2).unwrap().1, st.get(3).unwrap().1), (&payload(1)[..], &payload(2)[..], &payload(3)[..]));
+        assert_eq!((st.get(1).unwrap().1.as_ref(), st.get(2).unwrap().1.as_ref(), st.get(3).unwrap().1.as_ref()), (&payload(1)[..], &payload(2)[..], &payload(3)[..]));
         assert_eq!(reads(), 0, "an open and reads of the current epoch's payloads read none of them");
         assert!(!suspects_pending(), "nothing of the current epoch's waits for a seal");
         drop(st);
@@ -2589,12 +2861,12 @@ mod tests {
         drop(f);
         reads();
         let st = Store::open(&p).unwrap();
-        assert_eq!(st.get(4).unwrap().1, &payload(4)[..]);
+        assert_eq!(st.get(4).unwrap().1.as_ref(), &payload(4)[..]);
         assert_eq!(reads(), 0, "the open and the current epoch's payload read nothing");
-        assert_eq!(st.get(1).unwrap().1, &payload(1)[..]);
+        assert_eq!(st.get(1).unwrap().1.as_ref(), &payload(1)[..]);
         assert_eq!(reads(), 1, "an earlier epoch's payload is checked at its first read");
         assert!(st.get(2).is_none(), "a suspect payload that did not reach the disk is a miss");
-        assert_eq!(st.get(3).unwrap().1, &payload(3)[..], "and the others are served");
+        assert_eq!(st.get(3).unwrap().1.as_ref(), &payload(3)[..], "and the others are served");
         assert_eq!(reads(), 2);
         assert!(st.get(1).is_some() && st.get(2).is_none() && st.get(3).is_some());
         assert_eq!(reads(), 0, "each is checked once");
@@ -2617,7 +2889,7 @@ mod tests {
         assert_eq!(s.tail, s.end, "an earlier epoch's whole commit is sealed to its end");
         let st = Store::open(&r).expect("a store sealed to its end opens");
         reads();
-        assert_eq!(st.get(1).unwrap().1, &payload(1)[..]);
+        assert_eq!(st.get(1).unwrap().1.as_ref(), &payload(1)[..]);
         assert_eq!(reads(), 0, "and its reads check nothing");
         drop(st);
 
@@ -2648,7 +2920,7 @@ mod tests {
         let st = Store::open(&q).unwrap();
         assert!(st.get(1).is_some() && st.get(2).is_some());
         assert_eq!(reads(), 0, "sealed payloads are not checked again");
-        assert_eq!(st.get(3).unwrap().1, &payload(3)[..]);
+        assert_eq!(st.get(3).unwrap().1.as_ref(), &payload(3)[..]);
         assert_eq!(reads(), 1);
         drop(st);
 
@@ -2659,12 +2931,12 @@ mod tests {
         run.commit().unwrap();
         reads();
         let st = Store::open(&run.path).unwrap();
-        assert_eq!(st.get(one).unwrap().1, &[1u8; 3000][..]);
+        assert_eq!(st.get(one).unwrap().1.as_ref(), &[1u8; 3000][..]);
         assert_eq!(reads(), 0, "a run store's reads in its own epoch check nothing");
         drop(st);
         set_epoch(B);
         let st = Store::open(&run.path).unwrap();
-        assert_eq!(st.get(one).unwrap().1, &[1u8; 3000][..]);
+        assert_eq!(st.get(one).unwrap().1.as_ref(), &[1u8; 3000][..]);
         assert_eq!(reads(), 1, "an earlier epoch's run store is checked at its reads");
         drop((st, run));
         let _ = std::fs::remove_dir_all(&d);
@@ -2685,14 +2957,14 @@ mod tests {
         let generation = header_generation(&p).unwrap();
         std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(two + 2500).unwrap();
         let st = Store::open(&p).expect("the commit before");
-        assert_eq!(st.get(1).unwrap().1, &[1u8; 5000][..], "the commit before stays warm");
+        assert_eq!(st.get(1).unwrap().1.as_ref(), &[1u8; 5000][..], "the commit before stays warm");
         assert!(st.get(2).is_none(), "nothing of a commit past the file's end is served");
         assert!(Store::open_certified(&p, Box::leak(ix.into_boxed_slice()), generation).is_none());
         assert_eq!(peek(&p, 1).unwrap(), vec![vec![1u8; 5000]], "a peek reads the commit before");
         append(&p, vec![NewEntry { key: 3, kind: 1, payload: vec![3; 100] }], false).unwrap();
         let next = Store::open(&p).unwrap();
-        assert_eq!(next.get(1).unwrap().1, &[1u8; 5000][..]);
-        assert_eq!(next.get(3).unwrap().1, &[3u8; 100][..]);
+        assert_eq!(next.get(1).unwrap().1.as_ref(), &[1u8; 5000][..]);
+        assert_eq!(next.get(3).unwrap().1.as_ref(), &[3u8; 100][..]);
         assert!(next.get(2).is_none());
         drop((st, next));
         let _ = std::fs::remove_dir_all(&d);

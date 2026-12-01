@@ -31,7 +31,7 @@ use crate::types::AliasTyKind;
 use crate::types::{AliasTy};
 use crate::jit::{FnKey, Unit};
 use crate::pack::{self, NewEntry};
-use crate::store::Store;
+use crate::store::{Payload, Store};
 use crate::program::{DefId, DefKind, NO_DEF};
 use relax_backend::rir::{Reloc, RelocAt, RelocKind, Sym};
 use crate::sip::Sip128;
@@ -56,13 +56,15 @@ pub use front_run::FrontSink;
 #[cfg(test)]
 use front_run::commit_runs;
 
-const KIND_CODE: u32 = 1;
-const KIND_DATA: u32 = 2;
-const KIND_LEDGER: u32 = 3;
+// Store format 4 reserves kinds 1 through 6 for the borrowed check-verdict records.
+// Compressed kinds have distinct IDs across both users of the store writer.
+pub(super) const KIND_CODE: u32 = 25;
+const KIND_DATA: u32 = 26;
+pub(super) const KIND_LEDGER: u32 = 27;
 /// part of the codegen configuration hash (store format changes invalidate entries)
 const STORE_FORMAT: u32 = 5;
 /// borrowck lane: a clean borrow-check verdict (empty payload)
-const KIND_BORROWCK: u32 = 4;
+const KIND_BORROWCK: u32 = 28;
 /// the checker's own version: bump when its rules change (old verdicts are then ignored)
 pub const BORROWCK_VERSION: u32 = 2;
 /// the coherence check's own version: bump when its rules change
@@ -112,7 +114,7 @@ impl OwnerVerdicts {
         crate::stable::def_ident(prog, def, &mut h);
         let key = h.finish128();
         let stored = match self.store.as_ref().and_then(|st| st.get(key)) {
-            Some((KIND_BORROWCK, p)) => dec_verdict(p),
+            Some((KIND_BORROWCK, p)) => dec_verdict(&p),
             _ => None,
         };
         (Some(key), stored)
@@ -197,6 +199,13 @@ const KIND_TEST_WARNINGS: u32 = 21;
 const KIND_RT_SET: u32 = 22;
 /// Each part holds the slot keys and trait-object types added to the real-time set.
 const KIND_RT_SET_PART: u32 = 23;
+/// Cache kinds decoded into values at their use. Images whose readers keep a
+/// pointer into the mapping and the reference lists read by prune stay raw.
+pub(crate) fn compressible_kind(kind: u32) -> bool {
+    matches!(kind, KIND_CODE | KIND_DATA | KIND_LEDGER | KIND_BORROWCK | KIND_CONST
+        | KIND_FRONT_CRATE | KIND_FRONT_GRAPH | KIND_DEMAND_PART | KIND_FRONT_ORDER
+        | KIND_TEST_WARNINGS | KIND_RT_SET | KIND_RT_SET_PART)
+}
 const TIER_PARKED_SALT: u128 = 0x7469_6572_2d76_6572_6469_6374_2d70_6b64;
 const TIER_QUEUED_SALT: u128 = 0x7469_6572_2d71_7565_7565_642d_7261_7465;
 /// stores a front image was mapped from: kept for the rest of the process (the arrays point
@@ -1457,7 +1466,7 @@ impl Cache {
         // the policy for third-party compile-time code (sandbox.rs Policy): `relax` and `makepad`
         // of one tree share the codegen identity, and a registry proc macro expands from other
         // inputs under each (crate_image::parse_options holds it for the front's stores)
-        cfgh.u8((crate::sandbox::policy() == crate::sandbox::Policy::Sandboxed) as u8);
+        cfgh.u8((relax_base::compile_time::policy() == crate::sandbox::Policy::Sandboxed) as u8);
         // the static a #[global_allocator] program's allocator shim calls: code inlining a shim
         // caller (core::heap::alloc & co) is certified by crate fingerprints, which do not show
         // whether or which allocator the program has (the static's type is in the shim callers'
@@ -1781,7 +1790,7 @@ impl Cache {
             let restored = |k: usize| prog.front_restored.get(k).copied().unwrap_or(false);
             let deps_restored = prog.crates[ci].deps.iter().all(|&(_, k)| restored(k as usize))
                 && (0..prog.crates.len()).filter(|&k| matches!(prog.syms.str(prog.crates[k].name), "core" | "alloc" | "std") && k != ci).all(restored);
-            if prog.record_front && !restored(ci) && deps_restored && st.index.iter().any(|e| e.kind == KIND_FRONT_CRATE) {
+            if prog.record_front && !restored(ci) && deps_restored && st.index.iter().any(|e| e.logical_kind() == KIND_FRONT_CRATE) {
                 c.stale[ci] = true;
                 c.stats.packs_rejected += 1;
                 warm_count::add(warm_count::STORES_REJECTED, 1);
@@ -1797,7 +1806,7 @@ impl Cache {
             replay_store_ledger(&st, &present, &late);
             let si = c.stores.len() as u32;
             if mapped_index.is_none() { for (e, ix) in st.index.iter().enumerate() {
-                if ix.kind == KIND_FRONT || ix.kind == KIND_FRONT_REF || ix.kind == KIND_FRONT_CRATE {
+                if matches!(ix.logical_kind(), KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) {
                     c.index.insert(ix.key, (si, e as u32));
                 }
             }
@@ -1817,7 +1826,11 @@ impl Cache {
                 roles.insert("graph".to_string(), name(&front_graph_path(&dir, g.identity)));
                 roles.insert("collected".to_string(), name(&collected::path(&dir, g.identity)));
             }
-            crate::store::note_program(*root as u64, &roles);
+            let features = prog.crates.iter().zip(&c.crate_ident).flat_map(|(krate, &id)| {
+                krate.cfg.set.iter().filter_map(move |cfg| cfg.strip_prefix("feature=").map(|feature| (id, feature)))
+            }).collect();
+            let set = program_store_set(*root, crate::crate_image::parse_options(options), crate::parser::lazy_auto(), features);
+            crate::store::note_program(set, &roles);
         }
         // replaced and unused stores, and room on the volume: pruned off the start's critical
         // path, after this run's stores are open (so marked live: store::live)
@@ -1849,7 +1862,7 @@ impl Cache {
             } else {
                 for (si, st) in c.stores.iter().enumerate() {
                     for (ei, e) in st.index.iter().enumerate() {
-                        if e.kind == KIND_FRONT || e.kind == KIND_FRONT_REF || e.kind == KIND_FRONT_CRATE { c.index.insert(e.key, (si as u32, ei as u32)); }
+                        if matches!(e.logical_kind(), KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) { c.index.insert(e.key, (si as u32, ei as u32)); }
                     }
                 }
             }
@@ -1866,7 +1879,7 @@ impl Cache {
             replay_store_ledger(&st, &present, &late);
             let si = c.stores.len() as u32;
             for (e, ix) in st.index.iter().enumerate() {
-                if ix.kind != KIND_LEDGER && ix.kind != KIND_MANIFEST && ix.kind != KIND_FRONT && ix.kind != KIND_FRONT_REF && ix.kind != KIND_FRONT_CRATE {
+                if !matches!(ix.logical_kind(), KIND_LEDGER | KIND_MANIFEST | KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) {
                     c.index.insert(ix.key, (si, e as u32));
                 }
             }
@@ -1891,10 +1904,10 @@ impl Cache {
             replay_store_ledger_named(&st, &name_of, &late);
             let si = c.stores.len() as u32;
             for (e, ix) in st.index.iter().enumerate() {
-                if matches!(ix.kind, KIND_LEDGER | KIND_MANIFEST | KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) { continue; }
+                if matches!(ix.logical_kind(), KIND_LEDGER | KIND_MANIFEST | KIND_FRONT | KIND_FRONT_REF | KIND_FRONT_CRATE) { continue; }
                 let key = ix.key;
                 if c.index.contains_key(&key) {
-                    let shared_tier = st.get_at(e, key).filter(|(k, _)| *k == KIND_CODE).and_then(|(_, p)| payload_tier(p));
+                    let shared_tier = st.get_at(e, key).filter(|(k, _)| *k == KIND_CODE).and_then(|(_, p)| payload_tier(&p));
                     if !shared_tier.zip(c.entry_tier(key)).is_some_and(|(n, o)| tier_rank(n) > tier_rank(o)) { continue; }
                 }
                 c.index.insert(key, (si, e as u32));
@@ -1952,7 +1965,7 @@ impl Cache {
     }
 
     pub fn has_code_entries(&self) -> bool {
-        self.stores.iter().any(|s| s.index.iter().any(|e| e.kind == KIND_CODE))
+        self.stores.iter().any(|s| s.index.iter().any(|e| e.logical_kind() == KIND_CODE))
     }
 
     /// Image availability is local to the crate's store, even when another world already
@@ -2035,16 +2048,16 @@ impl Cache {
     fn entry_tier(&self, key: u128) -> Option<u8> {
         let (kind, p) = self.get(key)?;
         if kind != KIND_CODE { return None; }
-        payload_tier(p)
+        payload_tier(&p)
     }
 
-    fn get(&self, key: u128) -> Option<(u32, &[u8])> {
+    fn get(&self, key: u128) -> Option<(u32, Payload<'_>)> {
         let (p, e) = self.index_at(key)?;
         self.stores[p as usize].get_at(e as usize, key)
     }
 
     /// `get` with the payload checksum verified (payloads linked as code or data).
-    fn get_checked(&self, key: u128) -> Option<(u32, &[u8])> {
+    fn get_checked(&self, key: u128) -> Option<(u32, Payload<'_>)> {
         let (p, e) = self.index_at(key)?;
         self.stores[p as usize].get_checked_at(e as usize, key)
     }
@@ -3206,11 +3219,11 @@ impl Cache {
         let key = self.rt_set_key(u, root);
         let Some(store) = Store::open(&self.rt_set_path(key)) else { return Default::default() };
         let Some((KIND_RT_SET, b)) = store.get(key) else { return Default::default() };
-        let Ok(head) = b.try_into() else { return Default::default() };
+        let Ok(head) = b.as_ref().try_into() else { return Default::default() };
         let mut set = RtSet::default();
         for part in 0..u32::from_le_bytes(head) {
             let Some((KIND_RT_SET_PART, b)) = store.get(Self::rt_set_part_key(key, part)) else { break };
-            let mut d = D { b, p: 0 };
+            let mut d = D { b: &b, p: 0 };
             for _ in 0..d.u32().unwrap_or(0) {
                 let Some(miss) = d.u8() else { break };
                 let Some(k) = d.bytes() else { break };
@@ -3565,7 +3578,7 @@ impl Cache {
         let stored = key.and_then(|k| {
             let (si, _) = self.index_at(k)?;
             let store = self.stores.get(si as usize)?.clone();
-            let (kind, p) = self.get_checked(k)?;
+            let (kind, p) = store.get_mapped_checked(k)?;
             if kind != KIND_DEPS { return None; }
             // SAFETY: `store` (kept by the graph) holds the mapping
             let p: &'static [u8] = unsafe { std::slice::from_raw_parts(p.as_ptr(), p.len()) };
@@ -3913,7 +3926,7 @@ impl Cache {
     /// (record_test_warnings); None: no such check is stored.
     pub fn test_warnings(&self, keys: &[u128]) -> Option<Vec<String>> {
         let Some((KIND_TEST_WARNINGS, p)) = self.get(Self::test_warnings_key(keys)) else { return None };
-        let mut d = D { b: p, p: 0 };
+        let mut d = D { b: &p, p: 0 };
         (0..d.u32()?).map(|_| d.str().map(str::to_owned)).collect()
     }
 
@@ -3976,7 +3989,7 @@ impl Cache {
     /// The verdict stored for this key (on disk, or recorded by this run).
     pub fn borrowck_stored(&self, key: u128) -> Option<StoredVerdict> {
         match self.get(key) {
-            Some((KIND_BORROWCK, p)) => dec_verdict(p),
+            Some((KIND_BORROWCK, p)) => dec_verdict(&p),
             _ => self.pending_verdicts.get(&key).cloned(),
         }
     }
@@ -4575,7 +4588,7 @@ impl Cache {
         };
         // the same code again (a hot slot rebuilt by every run): the entry and the startup
         // image that holds it stay as they are, nothing is appended
-        if replace && existing && !self.pending_keys.contains(&key) && self.get(key).is_some_and(|(kind, p)| kind == KIND_CODE && p == &payload[..]) {
+        if replace && existing && !self.pending_keys.contains(&key) && self.get(key).is_some_and(|(kind, p)| kind == KIND_CODE && p.as_ref() == &payload[..]) {
             if o3.is_some() { warm_count::add(warm_count::O3_SAME, 1); }
             return;
         }
@@ -5125,7 +5138,7 @@ impl Cache {
         let Some(key) = self.manifest_key(root) else { return };
         if let Some(pk) = self.stores.iter().find(|st| st.path == self.code_path[root as usize]).cloned() {
             // checksummed before use: its image section becomes executable code (prelink)
-            if let Some((KIND_MANIFEST, p)) = pk.get_checked(key) {
+            if let Some((KIND_MANIFEST, p)) = pk.get_mapped_checked(key) {
                 let mut d = D { b: p, p: 0 };
                 let mut out = Vec::new();
                 let mut keys = Vec::new();
@@ -5158,7 +5171,7 @@ impl Cache {
                     // recorded from these very sources: its keys are this run's keys; else those
                     // of the slots whose crates its image records with this run's fingerprints
                     let sources = self.manifest_sources_key(key);
-                    let same = pk.get(sources).is_some_and(|(kind, p)| kind == KIND_MANIFEST && D { b: p, p: 0 }.u128() == Some(self.sources_fp()));
+                    let same = pk.get_mapped(sources).is_some_and(|(kind, p)| kind == KIND_MANIFEST && D { b: p, p: 0 }.u128() == Some(self.sources_fp()));
                     let crates = if same { Some(None) } else {
                         self.image.as_ref().and_then(|im| image::image_crates(im.bytes())).map(|recorded| {
                             let recorded: HashMap<u128, u128> = recorded.into_iter().collect();
@@ -5169,7 +5182,7 @@ impl Cache {
                     // past this manifest's, seeded after them (jit::spec_seed_manifest); their keys
                     // only when recorded from these very sources
                     let main = out.len();
-                    if let Some((KIND_MANIFEST, t)) = pk.get_checked(self.manifest_tail_key(key)) {
+                    if let Some((KIND_MANIFEST, t)) = pk.get_mapped_checked(self.manifest_tail_key(key)) {
                         let fp = self.sources_fp();
                         let seen: HashSet<u128> = out.iter().map(|b| identity_hash(b)).collect();
                         let mut d = D { b: t, p: 0 };
@@ -5225,7 +5238,7 @@ impl Cache {
         let store_path = &self.code_path[root as usize];
         if crate::reload::edited_crates().is_empty() && crate::store::header_generation(store_path) != Some(self.manifest_store_gen) {
             if let Some(st) = Store::open(store_path) {
-                if let Some((KIND_MANIFEST, p)) = st.get(sources_key) {
+                if let Some((KIND_MANIFEST, p)) = st.get_mapped(sources_key) {
                     let want = self.sources_fp();
                     if want != 0 && (D { b: p, p: 0 }).u128() == Some(want) {
                         return false; // dropping the file releases the lock
@@ -5656,10 +5669,10 @@ impl Cache {
         let mut tiers: KeyMap<u8> = KeyMap::default();
         for (si, st) in self.stores.iter().enumerate() {
             for (e, ix) in st.index.iter().enumerate() {
-                if ix.kind != KIND_CODE || self.index_at(ix.key) != Some((si as u32, e as u32)) {
+                if ix.logical_kind() != KIND_CODE || self.index_at(ix.key) != Some((si as u32, e as u32)) {
                     continue;
                 }
-                if let Some(t) = st.get_at(e, ix.key).and_then(|(_, p)| payload_tier(p)) {
+                if let Some(t) = st.get_at(e, ix.key).and_then(|(_, p)| payload_tier(&p)) {
                     tiers.insert(ix.key, t);
                 }
             }
@@ -6313,7 +6326,7 @@ fn ledger_current_named(p: &Store, name_of: &dyn Fn(&str) -> Option<String>, mem
         Some((KIND_LEDGER, b)) => b,
         _ => return false,
     };
-    let mut d = D { b: payload, p: 0 };
+    let mut d = D { b: &payload, p: 0 };
     let n = match d.u32() {
         Some(n) => n,
         None => return false,
@@ -6347,7 +6360,7 @@ fn replay_store_ledger(p: &Store, present: &HashSet<String>, memo: &HashMap<(u8,
 /// restore include ownership when cached code did not expand the calls in this run.
 fn replay_store_ledger_named(p: &Store, name_of: &dyn Fn(&str) -> Option<String>, memo: &HashMap<(u8, String, String), u128>) {
     let Some((KIND_LEDGER, payload)) = p.get(LEDGER_KEY) else { return };
-    let mut d = D { b: payload, p: 0 };
+    let mut d = D { b: &payload, p: 0 };
     let Some(n) = d.u32() else { return };
     let mut files = HashSet::default();
     for _ in 0..n {
@@ -6357,7 +6370,7 @@ fn replay_store_ledger_named(p: &Store, name_of: &dyn Fn(&str) -> Option<String>
         crate::sip::note_late_hash(&c, k, name, cur);
         if crate::sip::late_base(k) == crate::sip::LATE_FILE { files.insert(name.to_string()); }
     }
-    if let Some(sites) = ledger_include_sites(payload) { replay_include_sites(&sites, &files); }
+    if let Some(sites) = ledger_include_sites(&payload) { replay_include_sites(&sites, &files); }
 }
 
 /// The include sites after a ledger's late-input rows. Every ledger has them: each store's key
@@ -6569,10 +6582,11 @@ pub fn app_store_files(dir: &std::path::Path, krate: &str) -> Vec<PathBuf> {
         let Some(st) = Store::open(&g) else { continue };
         for i in 0..st.index.len() {
             let Some(e) = st.index.get(i).copied() else { continue };
-            let (key, kind) = (e.key, e.kind);
+            let (key, kind) = (e.key, e.logical_kind());
             if kind != KIND_FRONT_GRAPH { continue; }
             let Some((_, bytes)) = st.get_at(i, key) else { continue };
-            let Some(graph) = crate::crate_image::decode::<crate::crate_image::GraphImage>(bytes) else { continue };
+            let Some(graph) = crate::crate_image::decode::<crate::crate_image::GraphImage>(&bytes) else { continue };
+            let graph = graph.head;
             if graph.crates.iter().any(|((name, _, _), _)| name == krate) {
                 bases.push(g.clone());
                 bases.push(collected::path(dir, graph.identity));
@@ -6814,18 +6828,55 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
             let _ = pack::write_atomic_with(&sets, &format!("{me:016x}.retiring"), |f| std::io::Write::write_all(f, text.as_bytes()));
         }
     }
-    // run stores (file images) no store refers to: once per process (the scan reads every store's
-    // references), at its first prune
-    static RUNS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if files.iter().any(|f| family(&name(&f.1)) == RUN_STORE_FAMILY && !keep(f)) && !RUNS_CHECKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        // a store that cannot be read right now (a writer has it) may refer to any of them
-        let referenced: Option<HashSet<String>> = files.iter().filter(|f| mine(f) && family(&name(&f.1)) != RUN_STORE_FAMILY)
-            .map(|f| crate::store::peek(&f.1, KIND_FRONT_REF)).collect::<Option<Vec<_>>>()
-            .map(|v| v.iter().flatten().filter_map(|b| front_run::decode_ref(b).map(|(n, _)| n.to_string())).collect());
-        if let Some(referenced) = referenced { files.retain(|f| {
+    // A surviving crate store of any build can refer to an older run. A writer may hold an
+    // uncommitted tail between appends, including a sibling process of this same build.
+    let current_runs = std::cell::OnceCell::new();
+    let protected = |p: &PathBuf, n: &str| live.contains(&crate::store::base_path(p)) || open.contains(p) || running.contains(p) || in_pass(n);
+    let run_build_idle = |p: &PathBuf| match builds[p] {
+        Some(0) | None => false,
+        Some(b) if b == me => !*current_runs.get_or_init(|| crate::store::build_runs(&dir, me)),
+        Some(_) => !running.contains(p),
+    };
+    let idle_run = |f: &(std::time::SystemTime, PathBuf, u64)| {
+        let n = name(&f.1);
+        family(&n) == RUN_STORE_FAMILY && run_build_idle(&f.1) && !protected(&f.1, &n)
+    };
+    // Keep references grouped by owner. An age or pressure eviction below can remove the
+    // last owner of a run, or the only unreadable store, after the first sweep made room.
+    type RunOwners = HashMap<PathBuf, Option<HashSet<String>>>;
+    fn referenced_runs(owners: &RunOwners) -> Option<HashSet<&str>> {
+        let mut referenced = HashSet::new();
+        for names in owners.values() {
+            referenced.extend(names.as_ref()?.iter().map(String::as_str));
+        }
+        Some(referenced)
+    }
+    let mut owners = RunOwners::new();
+    if files.iter().any(idle_run) {
+        for (_, p, _) in files.iter().filter(|f| family(&name(&f.1)) != RUN_STORE_FAMILY) {
+            let names: Option<HashSet<String>> = crate::store::peek(p, KIND_FRONT_REF).map(|refs| refs.iter()
+                .filter_map(|entry| front_run::decode_ref(entry).map(|(n, _)| n.to_owned())).collect());
+            if names.as_ref().is_none_or(|v| !v.is_empty()) {
+                owners.insert(p.clone(), names);
+            }
+        }
+        let referenced = referenced_runs(&owners);
+        files.retain_mut(|f| {
+            if !idle_run(f) { return true; }
             let n = name(&f.1);
-            !(family(&n) == RUN_STORE_FAMILY && !referenced.contains(&n) && !keep(f) && crate::store::delete_checked(&f.1))
-        }); }
+            if referenced.as_ref().is_some_and(|r| !r.contains(n.as_str())) {
+                if crate::store::delete_retired_run(&f.1) { return false; }
+            } else {
+                // Even when a writer prevented the reference scan, nothing published can refer to
+                // bytes past a run's committed end. The helper also unlinks a wholly uncommitted run.
+                crate::store::trim_uncommitted_tail(&f.1);
+            }
+            // A writer may have finished, or another prune trimmed the file, since read_dir.
+            match f.1.symlink_metadata() {
+                Ok(m) => { f.2 = m.len(); true }
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            }
+        });
     }
     let mut total: u64 = files.iter().map(|f| f.2).sum();
     // whole stores: the ones no run used for UNUSED_FOR, another build's for OTHER_UNUSED_FOR
@@ -6839,7 +6890,10 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
     // the volume lacks, it frees nothing: the cache is not what fills the volume
     let futile = need.is_none() && lack > 0 && {
         let evictable: u64 = files.iter()
-            .filter(|(_, p, _)| !(live.contains(&crate::store::base_path(p)) || running.contains(p) || in_pass(&name(p))))
+            .filter(|(_, p, _)| {
+                let n = name(p);
+                !protected(p, &n) && (family(&n) != RUN_STORE_FAMILY || run_build_idle(p))
+            })
             .map(|f| f.2).sum();
         let futile = evictable < lack / FUTILE_SHARE;
         static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -6852,6 +6906,7 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
     let lack = if futile { 0 } else { lack };
     files.sort();
     let mut evicted: HashSet<&PathBuf> = HashSet::new();
+    let mut owner_evicted = false;
     let (mut freed, mut unused, mut pressed) = (0u64, (0usize, 0u64), (0usize, 0u64));
     let mut lines: Vec<String> = Vec::new();
     for (t, p, len) in &files {
@@ -6864,15 +6919,17 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
         }
         let n = name(p);
         let aged = old && family(&n) != RUN_STORE_FAMILY;
-        if (!aged && freed >= lack) || live.contains(&crate::store::base_path(p)) || running.contains(p) || in_pass(&n) {
+        if (!aged && freed >= lack) || protected(p, &n) {
             continue;
         }
-        if !crate::store::delete_checked(p) {
+        let deleted = if family(&n) == RUN_STORE_FAMILY { crate::store::delete_retired_run(p) } else { crate::store::delete_checked(p) };
+        if !deleted {
             continue;
         }
         total -= len;
         freed += len;
         evicted.insert(p);
+        owner_evicted |= owners.remove(p).is_some();
         let why = if aged {
             unused.0 += 1;
             unused.1 += len;
@@ -6886,6 +6943,17 @@ fn prune(root: &std::path::Path, live: &HashSet<PathBuf>, open: &HashSet<PathBuf
             }
         };
         lines.push(format!("{n} {} MB, last used {} h ago: {why}", len >> 20, age.as_secs() / 3600));
+    }
+    if owner_evicted {
+        if let Some(referenced) = referenced_runs(&owners) {
+            for f in &files {
+                if !evicted.contains(&f.1) && idle_run(f) && !referenced.contains(name(&f.1).as_str()) && crate::store::delete_retired_run(&f.1) {
+                    total -= f.2;
+                    freed += f.2;
+                    evicted.insert(&f.1);
+                }
+            }
+        }
     }
     if !lines.is_empty() {
         note_evicted(&dir, &lines);
@@ -6977,11 +7045,28 @@ fn set_files(sets: &std::path::Path, build: u64) -> Vec<String> {
         .collect()
 }
 
+/// A root can keep an eager check, a demand-planned run and multiple Cargo
+/// feature selections warm. Edits replace stores within the same selection.
+fn program_store_set(root: u128, parse: u128, lazy_auto: bool, mut features: Vec<(u128, &str)>) -> u64 {
+    let mut h = Sip128::new();
+    h.str("program-store-set");
+    h.u128(root);
+    h.u128(parse);
+    h.u8(lazy_auto as u8);
+    features.sort_unstable();
+    features.dedup();
+    for (krate, feature) in features {
+        h.u128(krate);
+        h.str(feature);
+    }
+    h.finish128() as u64
+}
+
 /// Store sets: each program this process runs (`programs`, store::note_program) names the
 /// stores it uses, one per role (a crate's front store, its code store, the program's graph
-/// stores), in `<cache>/sets/<build>-<program>` (`role name` lines). A crate store the previous
-/// run's set named and the program's set no longer names was replaced (an edit changed the
-/// crate's fingerprint, or the crate left the program): it joins `<cache>/sets/<build>.retiring`
+/// stores), in `<cache>/sets/<build>-<program>` (`role name` lines). A store the previous
+/// run's set named and the program's set no longer names was replaced (a crate or the graph
+/// changed): it joins `<cache>/sets/<build>.retiring`
 /// until it can go (prune; a retained demand part still naming an old front store keeps it,
 /// KIND_DEMAND_STORES). Returns every store name the build's sets hold now, and the retiring list.
 fn write_sets(sets: &std::path::Path, build: u64, programs: &[(u64, std::collections::BTreeMap<String, String>)]) -> (HashSet<String>, HashSet<String>) {
@@ -6992,7 +7077,7 @@ fn write_sets(sets: &std::path::Path, build: u64, programs: &[(u64, std::collect
             let file = format!("{build:016x}-{prog:016x}");
             let prev = std::fs::read_to_string(sets.join(&file)).unwrap_or_default();
             let now: HashSet<&String> = roles.values().collect();
-            retiring.extend(prev.lines().filter_map(|l| l.rsplit_once(' ')).filter(|(r, _)| r.starts_with("code ") || r.starts_with("front "))
+            retiring.extend(prev.lines().filter_map(|l| l.rsplit_once(' ')).filter(|(r, _)| r.starts_with("code ") || r.starts_with("front ") || matches!(*r, "graph" | "collected"))
                 .map(|(_, n)| n.to_string()).filter(|n| !now.contains(n) && crate::store::name_ours(n)));
             let text: String = roles.iter().map(|(r, n)| format!("{r} {n}\n")).collect();
             // (unchanged: not renamed over again)
@@ -7237,7 +7322,7 @@ impl Cache {
             None => return Some(true),
         };
         let cached = match self.get(key) {
-            Some((KIND_CODE, p)) => p.to_vec(),
+            Some((KIND_CODE, p)) => p.into_owned(),
             _ => return Some(true),
         };
         let rir = u.fns[id as usize].rir.as_ref();
@@ -7694,7 +7779,8 @@ fn code_store_name(options: &crate::options::Options, name: &str, iface: u128, a
     h.str(&crate::codegen_id::target_tag());
     h.u128(iface);
     h.u8(crate::parser::lazy_auto() as u8);
-    h.u128(crate::crate_image::parse_options(options));
+    h.u128(options.fingerprint());
+    h.u8((relax_base::compile_time::policy() == crate::sandbox::Policy::Sandboxed) as u8);
     format!("{}-{:016x}.rcs", name, h.finish128() as u64)
 }
 /// A crate image's key: name and root (a package's lib and bin crates share the name)
@@ -7740,7 +7826,7 @@ fn read_front_order(dir: &std::path::Path, set: u128) -> Option<Vec<crate::prelo
     let store = Store::open(&front_order_path(dir, set))?;
     let (kind, bytes) = store.get(front_order_key(set))?;
     if kind != KIND_FRONT_ORDER { return None; }
-    crate::crate_image::decode(bytes)
+    crate::crate_image::decode(&bytes)
 }
 /// Records `recipe`'s order as its crate set's last one (after its collected image is written:
 /// the next start loads in this order and restores that image). Unchanged: nothing written.
@@ -7770,11 +7856,46 @@ fn demand_stores_key(identity: u128) -> u128 {
 fn front_graph_path(dir: &std::path::Path, identity: u128) -> PathBuf {
     dir.join(format!("front_graph-{:016x}.rcs", front_graph_key(identity) as u64))
 }
-fn read_front_graph(dir: &std::path::Path, identity: u128) -> Option<crate::crate_image::GraphImage> {
+/// A graph generation and its verified metadata. A whole collected restore only
+/// needs the header. An edited load can decode its demand selection from this
+/// same immutable mapping, even when a concurrent writer publishes a new graph.
+pub(crate) struct StoredFrontGraph {
+    head: crate::crate_image::GraphHead,
+    fingerprint: u128,
+    demand: Option<StoredDemand>,
+}
+
+struct StoredDemand {
+    store: Store,
+    key: u128,
+    start: usize,
+    image: std::sync::OnceLock<Option<std::sync::Arc<crate::preload::DemandImage>>>,
+}
+
+impl StoredFrontGraph {
+    fn demand_image(&self) -> Option<std::sync::Arc<crate::preload::DemandImage>> {
+        let demand = self.demand.as_ref()?;
+        demand.image.get_or_init(|| {
+            let (_, bytes) = demand.store.get(demand.key)?;
+            crate::crate_image::decode(bytes.get(demand.start..)?)
+        }).clone()
+    }
+}
+
+impl std::ops::Deref for StoredFrontGraph {
+    type Target = crate::crate_image::GraphHead;
+    fn deref(&self) -> &Self::Target { &self.head }
+}
+
+fn read_front_graph(dir: &std::path::Path, identity: u128) -> Option<StoredFrontGraph> {
     let store = Store::open(&front_graph_path(dir, identity))?;
-    let (kind, bytes) = store.get(front_graph_key(identity))?;
-    if kind != KIND_FRONT_GRAPH { return None; }
-    crate::crate_image::decode(bytes)
+    let key = front_graph_key(identity);
+    let (bytes, fingerprint) = store.certified_header(key, KIND_FRONT_GRAPH)?;
+    let (head, has_plan) = crate::crate_image::GraphHead::from_record(&bytes)?;
+    let start = bytes.len();
+    drop(bytes);
+    let demand = has_plan.then(|| StoredDemand { store, key, start, image: Default::default() });
+    Some(StoredFrontGraph { head, fingerprint, demand })
 }
 
 /// Published after all eager crate stores exist. A stable graph key replaces the
@@ -7961,7 +8082,7 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
     let mut mark = |name: &'static str| marks.push((name, t0.elapsed().as_secs_f64() * 1e3));
     let (dir, recipe, fps) = (&job.dir, &job.recipe, &job.fps);
     let mut graph = crate::crate_image::GraphImage {
-        identity: recipe.identity, crates: Vec::new(), inputs: Vec::new(), stamps: Vec::new(), probes: Vec::new(),
+        head: crate::crate_image::GraphHead { identity: recipe.identity, crates: Vec::new(), inputs: Vec::new(), stamps: Vec::new(), probes: Vec::new() },
         demand_image: match &job.demand {
             Some(plan) => Some(plan.ready()?.image.clone()),
             None => None,
@@ -7973,9 +8094,8 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
     for (ci, key) in recipe.crates.iter().enumerate() {
         let fp = fps.get(ci).copied().flatten()?;
         let store = Store::open(&dir.join(front_store_name(&job.options, &key.0, fp)))?;
-        let (kind, bytes) = store.get(front_crate_key(&key.0, &key.1))?;
-        if kind != KIND_FRONT_CRATE { return None; }
-        let rec = crate::crate_image::decode_record_head(bytes)?;
+        let bytes = store.sized_header(front_crate_key(&key.0, &key.1), KIND_FRONT_CRATE)?;
+        let rec = crate::crate_image::decode_record_head(&bytes)?;
         if !rec.complete || rec.name != key.0 || rec.root != key.1 { return None; }
         for (path, hash) in rec.inputs.into_iter().chain(rec.files) {
             if inputs.insert(path, hash).is_some_and(|old| old != hash) { return None; }
@@ -7983,7 +8103,7 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
         for (path, exists) in rec.probes {
             if probes.insert(path, exists).is_some_and(|old| old != exists) { return None; }
         }
-        graph.crates.push((key.clone(), fp));
+        graph.head.crates.push((key.clone(), fp));
     }
     // Selection reads even skipped files and negative module candidates. Keep
     // that global proof in the graph, not in any crate's input certificate.
@@ -7999,17 +8119,17 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
     }
     drop(crates_span);
     mark("crates");
-    graph.inputs = inputs.into_iter().collect();
+    graph.head.inputs = inputs.into_iter().collect();
     let _stamps = crate::load_profile::span(job.profile, "front-graph-stamps", "graph writer");
     // each input's stat, taken only where the recorded hash is the file's hash right now and the
     // file has been quiet for a while: validation then trusts an equal stat (see begin_load)
     let now_ns = record_now_ns();
     // read and hashed on the loader's worker count (1600 Calculator inputs: 0.2 s on one)
-    graph.stamps = par_map(&graph.inputs, |(p, h)| crate::source_context::input_stamp(p, *h, now_ns));
-    graph.probes = probes.into_iter().collect();
+    graph.head.stamps = par_map(&graph.head.inputs, |(p, h)| crate::source_context::input_stamp(p, *h, now_ns));
+    graph.head.probes = probes.into_iter().collect();
     drop(_stamps);
     mark("stamps");
-    if job.profile { eprintln!("front-graph-inputs: {} inputs, {} probes", graph.inputs.len(), graph.probes.len()); }
+    if job.profile { eprintln!("front-graph-inputs: {} inputs, {} probes", graph.head.inputs.len(), graph.head.probes.len()); }
     let path = front_graph_path(dir, recipe.identity);
     let mut entries = Vec::new();
     if let Some(demand) = &graph.demand_image {
@@ -8021,7 +8141,7 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
         if recorded.len() != demand.parts.len() { return None; }
         let mut sites = crate::builtins::recorded_include_sites();
         for st in &previous {
-            if let Some((KIND_LEDGER, payload)) = st.get(LEDGER_KEY) { sites.extend(ledger_include_sites(payload)?); }
+            if let Some((KIND_LEDGER, payload)) = st.get(LEDGER_KEY) { sites.extend(ledger_include_sites(&payload)?); }
         }
         let mut late = demand.late_inputs.clone();
         for part in &recorded { late.extend(part.late_inputs.iter().cloned()); }
@@ -8049,7 +8169,7 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
                 None => {
                     let (kind, bytes) = previous.iter().find_map(|st| st.get(part.key))?;
                     if kind != KIND_DEMAND_PART { return None; }
-                    (part.key, bytes.to_vec())
+                    (part.key, bytes.into_owned())
                 }
             };
             part_stores.insert(crate::preload::DemandPart::image_store(&payload)?);
@@ -8078,7 +8198,7 @@ fn write_front_graph(job: &FrontGraphWrite) -> Option<()> {
     if crate::preload::trace() {
         let mut prev = 0.0;
         let parts: Vec<String> = marks.iter().map(|&(n, t)| { let d = t - prev; prev = t; format!("{}={:.0}", n, d) }).collect();
-        eprintln!("relax front: graph recorded ({} crates, {} inputs) in {:.0} ms: {}", graph.crates.len(), graph.inputs.len(), prev, parts.join(" "));
+        eprintln!("relax front: graph recorded ({} crates, {} inputs) in {:.0} ms: {}", graph.head.crates.len(), graph.head.inputs.len(), prev, parts.join(" "));
     }
     if let (Some(source), Some(written)) = (&job.demand, &graph.demand_image) {
         source.ready()?.image.recording_written(written.parts.clone());
@@ -8153,8 +8273,8 @@ pub(crate) fn record_added_crates(prog: &crate::program::Program, dir: &std::pat
     }
     let (inputs, stamps) = inputs.into_iter().map(|(p, (h, s))| ((p, h), s)).unzip();
     let graph = crate::crate_image::GraphImage {
-        identity: recipe.identity, crates: recipe.crates.iter().cloned().zip(stored.iter().copied()).collect(),
-        inputs, stamps, probes: probes.into_iter().collect(), demand_image: None,
+        head: crate::crate_image::GraphHead { identity: recipe.identity, crates: recipe.crates.iter().cloned().zip(stored.iter().copied()).collect(),
+            inputs, stamps, probes: probes.into_iter().collect() }, demand_image: None,
     };
     let entry = NewEntry { key: front_graph_key(recipe.identity), kind: KIND_FRONT_GRAPH, payload: crate::crate_image::encode(&graph) };
     let _io = spill_io_write();
@@ -8176,10 +8296,10 @@ pub struct FrontImages {
     content_hashes: std::sync::atomic::AtomicU64,
     probes: relax_session::sync::Mutex<Option<HashMap<String, bool>>>,
     stores: relax_session::sync::Mutex<HashMap<crate::preload::CrateKey, PathBuf>>,
-    certificate: relax_session::sync::Mutex<Option<std::sync::Arc<crate::crate_image::GraphImage>>>,
+    certificate: relax_session::sync::Mutex<Option<std::sync::Arc<StoredFrontGraph>>>,
     /// the begun load's graph as read from its store (begin_load), certified or not: the restore and
     /// the demand plan's lookups read it once
-    graph_read: relax_session::sync::Mutex<Option<std::sync::Arc<crate::crate_image::GraphImage>>>,
+    graph_read: relax_session::sync::Mutex<Option<std::sync::Arc<StoredFrontGraph>>>,
     begun: relax_session::sync::Mutex<Option<u128>>,
     /// the crates a partial collected restore kept (name, fingerprint): the crates loaded after
     /// them name them as dependencies (restore_collected, full_deps)
@@ -8227,7 +8347,7 @@ impl FrontImages {
         true
     }
     /// Graph `identity` as its store holds it: the begun load's read when it is that graph.
-    pub(crate) fn front_graph(&self, identity: u128) -> Option<std::sync::Arc<crate::crate_image::GraphImage>> {
+    pub(crate) fn front_graph(&self, identity: u128) -> Option<std::sync::Arc<StoredFrontGraph>> {
         if let Some(g) = self.graph_read.lock().unwrap().as_ref().filter(|g| g.identity == identity) { return Some(g.clone()); }
         read_front_graph(&self.dir, identity).map(std::sync::Arc::new)
     }
@@ -8252,7 +8372,7 @@ impl FrontImages {
     }
     /// The stored graph of `pre` when it is current: its certificate (begin_load validates it;
     /// a load of `pre` after this one does not again).
-    pub(crate) fn certificate(&self, pre: &[crate::preload::PreCrate]) -> Option<std::sync::Arc<crate::crate_image::GraphImage>> {
+    pub(crate) fn certificate(&self, pre: &[crate::preload::PreCrate]) -> Option<std::sync::Arc<StoredFrontGraph>> {
         crate::crate_image::CrateImages::begin_load(self, pre);
         self.certificate.lock().unwrap().clone()
     }
@@ -8320,7 +8440,7 @@ impl FrontImages {
             return None;
         }
         why.set("record decode");
-        let mut rec: Record = decode(b)?;
+        let mut rec: Record = decode(&b)?;
         why.set("context demand selection");
         if selection.is_some_and(|(plan, deferred)| rec.ahead.demand_plan != plan || rec.ahead.deferred != deferred) {
             if crate::preload::trace() {
@@ -8496,7 +8616,7 @@ impl FrontImages {
         for (_, st) in stores {
             let path = st.path.clone();
             let Some((KIND_FRONT_CRATE, b)) = st.get(front_crate_key(&c.name, &c.root)) else { continue };
-            let Some(rec) = decode::<Record>(b) else { tr(&path, "decode"); continue };
+            let Some(rec) = decode::<Record>(&b) else { tr(&path, "decode"); continue };
             let same = rec.name == c.name && rec.root == c.root && rec.edition == c.edition && rec.cfg == cfg && rec.proc_macro == c.proc_macro
                 && rec.deps == c.image_dep_names && (deps.as_ref().is_some_and(|d| rec.dep_fps == *d) || rec.proc_fps.is_some_and(|p| proc_fps.contains(&p))) && rec.lazy_auto == crate::parser::lazy_auto()
                 && rec.parse_options == crate::crate_image::parse_options(options) && rec.ahead.complete;
@@ -8687,7 +8807,7 @@ impl crate::crate_image::CrateImages for FrontImages {
         let recipe = crate::crate_image::GraphRecipe::new(crates);
         let saved = self.front_graph(recipe.identity)?;
         if saved.identity != recipe.identity || saved.crates.iter().map(|(key, _)| key).ne(recipe.crates.iter()) { return None; }
-        let image = saved.demand_image.clone()?;
+        let image = saved.demand_image()?;
         if image.graph != graph || image.eager_prefix > crates.len() { return None; }
         let indexed: std::collections::BTreeSet<_> = image.files.iter().map(|f| (f.ci, f.path.as_str())).collect();
         if indexed.iter().any(|(ci, _)| *ci >= crates.len())
@@ -8718,7 +8838,7 @@ impl crate::crate_image::CrateImages for FrontImages {
         let st = Store::open(&front_graph_path(&self.dir, recipe.identity))?;
         let Some((KIND_LEDGER, payload)) = st.get(LEDGER_KEY) else { return None };
         let files = late.iter().filter(|(_, k, _, _, _)| crate::sip::late_base(*k) == crate::sip::LATE_FILE).map(|(_, _, p, _, _)| (*p).clone()).collect();
-        replay_include_sites(&ledger_include_sites(payload)?, &files);
+        replay_include_sites(&ledger_include_sites(&payload)?, &files);
         for (c, kind, name, _, content) in late { crate::sip::note_late_input(c, kind, name, content.as_deref()); }
         Some(image)
     }
@@ -8726,7 +8846,7 @@ impl crate::crate_image::CrateImages for FrontImages {
         let recipe = crate::crate_image::GraphRecipe::new(crates);
         let saved = self.front_graph(recipe.identity)?;
         if saved.identity != recipe.identity || saved.crates.iter().map(|(key, _)| key).ne(recipe.crates.iter()) { return None; }
-        self.carried_demand(&saved, crates, None)
+        self.carried_demand(saved.demand_image(), crates, None)
     }
     fn take_demand_plan(&self, crates: &[crate::preload::PreCrate]) -> Option<std::sync::Arc<crate::preload::DemandPlan>> {
         let (identity, plan) = self.pending_plan.lock().unwrap().take()?;
@@ -8750,18 +8870,18 @@ impl crate::crate_image::CrateImages for FrontImages {
         let at: HashMap<_, usize> = saved.crates.iter().enumerate().map(|(j, (key, _))| (key, j)).collect();
         let from: Vec<usize> = recipe.crates.iter().map(|key| at.get(key).copied()).collect::<Option<_>>()?;
         if !reordered && from.iter().enumerate().any(|(k, &j)| k != j) { return None; }
-        let Some(image) = saved.demand_image.clone().filter(|image| image.graph == graph && image.parts.len() == crates.len()) else { return None; };
+        let Some(image) = saved.demand_image().filter(|image| image.graph == graph && image.parts.len() == crates.len()) else { return None; };
         let path = front_graph_path(&self.dir, identity);
         let store = Store::open(&path)?;
         // the graph's ledger (write_front_graph writes one beside every demand image)
         let Some((KIND_LEDGER, ledger)) = store.get(LEDGER_KEY) else { return None };
-        let sites = ledger_include_sites(ledger)?;
+        let sites = ledger_include_sites(&ledger)?;
         let profile = crates.first().is_some_and(|c| c.cfg.session.runtime.profile);
         let keys = from.iter().zip(crates).map(|(&j, c)| {
             let part = &image.parts[j];
             let (kind, bytes) = store.get(part.key)?;
             if kind != KIND_DEMAND_PART { return None; }
-            let part = crate::preload::DemandPart::read_header(part.key, bytes)?;
+            let part = crate::preload::DemandPart::read_header(part.key, &bytes)?;
             if let Some((p, _)) = part.probes.iter().find(|(p, e)| !self.probe_current(p, *e)) {
                 if profile { eprintln!("rust-demand-part-invalid: {} probe {p}", c.name); }
                 return None;
@@ -8813,7 +8933,7 @@ impl crate::crate_image::CrateImages for FrontImages {
                         let (kind, bytes) = store.as_ref()?.get(key)?;
                         if kind != KIND_DEMAND_PART { return None; }
                         let mut images = demand::ReadImages::new(opened);
-                        let part = crate::preload::DemandPart::read(key, bytes, n * chunk + i, &mut |name, key| images.get(image_dir, name, key));
+                        let part = crate::preload::DemandPart::read(key, &bytes, n * chunk + i, &mut |name, key| images.get(image_dir, name, key));
                         if crates_profile && part.is_none() { eprintln!("rust-demand-part-invalid: {name} payload decode"); }
                         part.map(std::sync::Arc::new)
                     }).collect::<Vec<_>>() })
@@ -8843,7 +8963,7 @@ fn replay_front_ledger(st: &Store) -> Option<()> {
     if kind != KIND_LEDGER {
         return None;
     }
-    let mut d = D { b, p: 0 };
+    let mut d = D { b: &b, p: 0 };
     let n = d.u32()?;
     let mut files = HashSet::default();
     for _ in 0..n {
@@ -8854,7 +8974,7 @@ fn replay_front_ledger(st: &Store) -> Option<()> {
         crate::sip::note_late_input(c, k, name, crate::crates::late_value_now(c, k, name).as_deref());
         if crate::sip::late_base(k) == crate::sip::LATE_FILE { files.insert(name.to_string()); }
     }
-    replay_include_sites(&ledger_include_sites(b)?, &files);
+    replay_include_sites(&ledger_include_sites(&b)?, &files);
     Some(())
 }
 impl Cache {
@@ -9044,7 +9164,7 @@ fn front_record_from(prog: &FrontRecordView) -> Option<crate::crate_image::Recor
 /// structure only here (bounds; the image reader checks every section), the payload proven by
 /// Store::get_at (its epoch, or a check at its first read).
 fn front_entry(st: &std::sync::Arc<Store>, e: usize, key: u128, check: bool) -> Option<(Option<crate::parser::ImageLoc>, &'static [u8])> {
-    let (kind, b) = st.get_at(e, key)?;
+    let (kind, b) = st.get_mapped_at(e, key)?;
     if check && !st.verify_at(e) {
         return None;
     }
@@ -9548,7 +9668,10 @@ mod cold_tests {
         flush_front_graphs().expect("the graph with its finished plan must be writable");
         assert!(!front_graph_pending(), "the successful flush must empty the queue");
         let graph = read_front_graph(&store, identity).expect("the flush must write a readable graph");
-        assert!(graph.demand_image.is_some(), "the stored graph must include its demand image");
+        let pending = graph.demand.as_ref().expect("a stored demand proof");
+        assert!(pending.image.get().is_none(), "graph certification must leave the planner cold");
+        let plan = graph.demand_image().expect("the stored graph must include its demand image");
+        assert!(std::sync::Arc::ptr_eq(&plan, &graph.demand_image().unwrap()), "one decode per graph generation");
         planning.join().expect("the planning thread must finish normally");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -9584,7 +9707,7 @@ mod cold_tests {
         ColdFront::default().finish_in(&mut prog, store.clone());
         let identity = prog.front_graph.as_ref().unwrap().identity;
         let graph = read_front_graph(&store, identity).unwrap();
-        assert!(graph.demand_image.is_some());
+        assert!(graph.demand_image().is_some());
         let mut tcx = crate::tcx::Tcx::new();
         tcx.collect(&prog);
         let mut unit = Unit::new(prog, tcx, 0);
@@ -9662,7 +9785,9 @@ mod cold_tests {
         assert_eq!(append(&mut warm, "fx_a"), 1, "warm startup loads the module afresh");
         assert_eq!(append(&mut warm, "fx_b"), 2);
         assert_eq!(warm.prog.crates.len(), unit.prog.crates.len());
-        assert_eq!(crate::crate_image::encode(&read_front_graph(&store, identity).unwrap()), crate::crate_image::encode(&graph),
+        let reread = read_front_graph(&store, identity).unwrap();
+        assert_eq!(reread.fingerprint, graph.fingerprint, "the stored graph still proves the same boot");
+        assert_eq!(crate::crate_image::encode(&reread.demand_image()), crate::crate_image::encode(&graph.demand_image()),
             "run-time preload and collected publication must not alter the boot demand certificate");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -12731,7 +12856,7 @@ mod data_tests {
                 for key in [Cache::front_key(path, hash), Cache::front_part_key(path, hash)] {
                     let Some((kind, b)) = st.get(key) else { continue };
                     assert_eq!(kind, KIND_FRONT_REF);
-                    let (name, image) = front_run::decode_ref(b).unwrap();
+                    let (name, image) = front_run::decode_ref(&b).unwrap();
                     let run = Store::open(&c.dir.join(name)).expect("the run store's committed index");
                     assert_eq!(run.get(image).map(|x| x.0), Some(KIND_FRONT), "{path}: a reference to an uncommitted image");
                     checked += 1;
@@ -13434,7 +13559,7 @@ impl Linker {
         }
         if !self.cache().linking_data.insert(key) { return None; }
         let _link = LinkGuard { cache: self.cache, key, data: true };
-        let (kind, payload) = { let c = self.cache(); let (k, p) = c.get_checked(key)?; (k, p.to_vec()) };
+        let (kind, payload) = { let c = self.cache(); let (k, p) = c.get_checked(key)?; (k, p.into_owned()) };
         if kind != KIND_DATA {
             return None;
         }
@@ -13514,7 +13639,7 @@ impl Linker {
         if let Some((KIND_CODE, payload)) = pack.as_ref().and_then(|pk| pk.get_checked_at(at.map_or(0, |a| a.1) as usize, key)).filter(|(_, p)| !p.is_empty()) {
             // a slot its code took in changed: not this run's code (compiled and recorded anew)
             // (an undecodable payload is link_entry's failure, as before)
-            if self.cert_valid(u, payload) == Some(false) {
+            if self.cert_valid(u, &payload) == Some(false) {
                 self.cache().cert_rejected.insert(key);
                 self.cache().stats.cert_rejects += 1;
                 warm_count::add(warm_count::INVALIDATED, 1);
@@ -13522,7 +13647,7 @@ impl Linker {
             } else {
                 found = true;
                 trace_lookup(u, id, "hit");
-                r = self.link_entry(u, id, payload);
+                r = self.link_entry(u, id, &payload);
                 if r.is_some() && at.is_some_and(|(p, _)| self.cache().is_shared_store(p)) {
                     self.cache().stats.shared_hits += 1;
                 }
@@ -13540,8 +13665,8 @@ impl Linker {
                 let at = self.cache().index_at(tk);
                 let pack = at.map(|(p, _)| self.cache().stores[p as usize].clone());
                 if let Some((KIND_CODE, payload)) = pack.as_ref().and_then(|pk| pk.get_checked_at(at.map_or(0, |a| a.1) as usize, tk)).filter(|(_, p)| !p.is_empty()) {
-                    if self.cert_valid(u, payload) != Some(false) {
-                        if let Some(x) = self.link_entry(u, id, payload) {
+                    if self.cert_valid(u, &payload) != Some(false) {
+                        if let Some(x) = self.link_entry(u, id, &payload) {
                             trace_keyed(u, id, "hit:twin", Some(tk));
                             warm_count::add(warm_count::TWIN_ENTRY, 1);
                             self.cache().stats.hits += 1;
@@ -13610,7 +13735,7 @@ impl Linker {
         let (kind, payload) = pack.get_checked_at(i as usize, key)?;
         if kind != KIND_CODE || payload.is_empty() { return None; }
         let t0 = relax_session::clock::cpu_ns();
-        let r = self.cert_valid_inner(u, payload);
+        let r = self.cert_valid_inner(u, &payload);
         self.cache().stats.cert_check_ns += relax_session::clock::cpu_ns() - t0;
         r
     }
@@ -14044,11 +14169,11 @@ impl Cache {
         let pack = self.stores[p as usize].clone();
         let (kind, payload) = pack.get_checked_at(i as usize, key)?;
         if kind != KIND_CODE || payload.is_empty() { return None; }
-        let mut d = D { b: payload, p: 0 };
+        let mut d = D { b: &payload, p: 0 };
         if d.u32()? != ENTRY_VERSION { return None; }
         d.str()?;
         let (_, nounwind_end) = skip_build_inputs(&mut d)?;
-        let mut d = D { b: payload, p: nounwind_end };
+        let mut d = D { b: &payload, p: nounwind_end };
         let nc = d.u32()? as usize;
         for _ in 0..nc { d.u128()?; }
         d.u128()?;
@@ -14289,7 +14414,7 @@ impl Cache {
     fn miss_reason(&self, u: &Unit, id: u32, code_key: u128) -> (String, Option<u128>) {
         let outcome = self.get(self.outcome_key(u, id)).and_then(|(kind, bytes)| {
             if kind != KIND_WARM_OUTCOME { return None; }
-            let mut d = D { b: bytes, p: 0 };
+            let mut d = D { b: &bytes, p: 0 };
             Some((d.u128()?, d.str()?.to_owned()))
         });
         match outcome {
@@ -14318,7 +14443,7 @@ mod prune_tests {
             p
         };
         let graph = |identity: u128, app: &str| crate::crate_image::encode(&crate::crate_image::GraphImage {
-            identity, crates: vec![(("core".into(), "/s/core/lib.rs".into(), false), 1), ((app.into(), format!("/w/{app}/main.rs"), false), 2)], inputs: Vec::new(), stamps: Vec::new(), probes: Vec::new(), demand_image: None,
+            head: crate::crate_image::GraphHead { identity, crates: vec![(("core".into(), "/s/core/lib.rs".into(), false), 1), ((app.into(), format!("/w/{app}/main.rs"), false), 2)], inputs: Vec::new(), stamps: Vec::new(), probes: Vec::new() }, demand_image: None,
         });
         let own = put("calc_app-0000000000000001.rcs", KIND_DATA, vec![1]);
         let own_gen = crate::store::gen_path(&own, 1);
@@ -14434,12 +14559,16 @@ mod prune_tests {
         isolated_test!(replaced_crate_stores_retire_by_store_sets);
         let root = std::env::temp_dir().join(format!("relax-sets-{}-{}", std::process::id(), crate::clock::wall_ns()));
         let dir = root.join("cache");
+        let seed = root.join("writer");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         let stamp = |p: &PathBuf, t: std::time::SystemTime| std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
         let store = |name: &str, entries: Vec<NewEntry>| -> PathBuf {
             let p = dir.join(name);
-            crate::store::append(&p, entries, true).unwrap();
+            // Stores left by a previous process of this build. This prune has no writer lock.
+            crate::store::append(&seed.join(name), entries, true).unwrap();
+            std::fs::rename(seed.join(name), &p).unwrap();
             stamp(&p, old);
             p
         };
@@ -14459,20 +14588,26 @@ mod prune_tests {
         let parted_v1 = store("parted-0000000000000007.rcs", data());
         let parted_v2 = store("parted-0000000000000017.rcs", data());
         let graph = store("front_graph-0000000000000008.rcs", vec![NewEntry { key: 3, kind: KIND_DEMAND_STORES, payload: b"parted-0000000000000007.rcs\n".to_vec() }]);
+        let graph_v1 = store("front_graph-0000000000000018.rcs", data());
+        let collected_v1 = store("collected_graph-0000000000000019.rcs", data());
+        let collected_v2 = store("collected_graph-0000000000000009.rcs", data());
         let me = crate::store::this_build();
-        let (prog, other) = (0x5eed_u64, 0x0ade_u64);
+        let prog = program_store_set(0x5eed, 1, true, vec![]);
+        let other = program_store_set(0x5eed, 2, false, vec![]);
         let sets = dir.join("sets");
         pack::ensure_private_dir(&sets).unwrap();
-        std::fs::write(sets.join(format!("{me:016x}-{prog:016x}")), "code w widgets-0000000000000001.rcs\nfront w widgets-0000000000000021.rcs\ncode r removed-0000000000000004.rcs\ncode s shared-0000000000000005.rcs\nfront p parted-0000000000000007.rcs\ngraph front_graph-0000000000000008.rcs\n").unwrap();
-        // another program of this build still uses the old `shared`
+        std::fs::write(sets.join(format!("{me:016x}-{prog:016x}")), "code w widgets-0000000000000001.rcs\nfront w widgets-0000000000000021.rcs\ncode r removed-0000000000000004.rcs\ncode s shared-0000000000000005.rcs\nfront p parted-0000000000000007.rcs\ngraph front_graph-0000000000000018.rcs\ncollected collected_graph-0000000000000019.rcs\n").unwrap();
+        // The same program in the other parser mode still uses the old `shared`.
         std::fs::write(sets.join(format!("{me:016x}-{other:016x}")), "code s shared-0000000000000005.rcs\n").unwrap();
         let roles: std::collections::BTreeMap<String, String> = [("code w", "widgets-0000000000000011.rcs"), ("front w", "widgets-0000000000000031.rcs"),
-            ("code s", "shared-0000000000000015.rcs"), ("front p", "parted-0000000000000017.rcs"), ("graph", "front_graph-0000000000000008.rcs")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+            ("code s", "shared-0000000000000015.rcs"), ("front p", "parted-0000000000000017.rcs"), ("graph", "front_graph-0000000000000008.rcs"),
+            ("collected", "collected_graph-0000000000000009.rcs")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         let live: HashSet<PathBuf> = [code_v2.clone(), front_v2.clone(), parted_v2.clone(), graph.clone()].into_iter().collect();
         // a replaced store another running pass uses stays for now
         let pass = other_pass(&dir, "4243", &["removed-0000000000000004.rcs"]);
         prune(&root, &live, &HashSet::new(), &[(prog, roles.clone())], Some(0));
         assert!(!code_v1.exists() && !front_v1.exists(), "replaced crate stores go");
+        assert!(!graph_v1.exists() && !collected_v1.exists() && graph.exists() && collected_v2.exists(), "only the replaced graphs go");
         assert!(parted_v1.exists(), "a demand part takes images from it");
         assert!(removed.exists(), "a running pass uses it");
         assert!(shared_v1.exists(), "another program's set names it");
@@ -14480,7 +14615,7 @@ mod prune_tests {
         assert!(unnamed.exists(), "never named: age and room decide");
         assert!(!run_kept.exists() && !run_dead.exists(), "run stores: go once no store refers to them (front_v1 went)");
         let set = std::fs::read_to_string(sets.join(format!("{me:016x}-{prog:016x}"))).unwrap();
-        assert_eq!(set, "code s shared-0000000000000015.rcs\ncode w widgets-0000000000000011.rcs\nfront p parted-0000000000000017.rcs\nfront w widgets-0000000000000031.rcs\ngraph front_graph-0000000000000008.rcs\n");
+        assert_eq!(set, "code s shared-0000000000000015.rcs\ncode w widgets-0000000000000011.rcs\ncollected collected_graph-0000000000000009.rcs\nfront p parted-0000000000000017.rcs\nfront w widgets-0000000000000031.rcs\ngraph front_graph-0000000000000008.rcs\n");
         assert_eq!(std::fs::read_to_string(sets.join(format!("{me:016x}.retiring"))).unwrap(), "parted-0000000000000007.rcs\nremoved-0000000000000004.rcs\n");
         // later: the pass that used the retiring store ended, and it goes; the other program dropping `shared` too lets it go
         drop(pass);
@@ -14495,6 +14630,83 @@ mod prune_tests {
         prune(&root, &live, &HashSet::new(), &[(prog, roles2)], Some(0));
         assert!(!parted_v1.exists());
         assert_eq!(std::fs::read_to_string(sets.join(format!("{me:016x}.retiring"))).unwrap(), "");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn retired_runs_follow_cross_build_references_and_keep_only_committed_bytes() {
+        isolated_test!(retired_runs_follow_cross_build_references_and_keep_only_committed_bytes);
+        use crate::store::{Appended, RunStore};
+        let root = std::env::temp_dir().join(format!("relax-prune-runs-{}-{}", std::process::id(), pack::nonce()));
+        let (dir, seed) = (root.join("cache"), root.join("writer"));
+        for d in [&dir, &seed] { pack::ensure_private_dir(d).unwrap(); }
+        let source = RunStore::create(&seed, RUN_STORE_FAMILY, 2).unwrap();
+        let append = |key, bytes: &[u8]| match source.append(key, KIND_FRONT, bytes.len(), &|out| out.write_all(bytes)) {
+            Appended::Done(key, _) => key,
+            _ => panic!("write a run image"),
+        };
+        let me = crate::store::this_build();
+        let (idle, other) = (me ^ 1, me ^ 2);
+        let snapshot = |id, build| {
+            let p = dir.join(format!("front_run-{id:016x}.rcs"));
+            std::fs::copy(&source.path, &p).unwrap();
+            crate::store::set_build_for_test(&p, build);
+            p
+        };
+        let image = append(1, b"committed");
+        let empty = snapshot(1, idle);
+        source.commit().unwrap();
+        let end = source.path.metadata().unwrap().len();
+        append(2, b"uncommitted");
+        let len = source.path.metadata().unwrap().len();
+        assert!(end < len);
+        let (kept, orphan, mine, running, live, open, pass, locked) = (
+            snapshot(2, idle), snapshot(3, idle), snapshot(4, me), snapshot(5, other),
+            snapshot(6, idle), snapshot(7, idle), snapshot(8, idle), snapshot(9, idle),
+        );
+        let owner = dir.join("crate-0000000000000001.rcs");
+        let seed_owner = seed.join(owner.file_name().unwrap());
+        let loc = crate::parser::ImageLoc { store: kept.file_name().unwrap().to_str().unwrap().into(), key: image };
+        crate::store::append(&seed_owner, vec![NewEntry { key: 1, kind: KIND_FRONT_REF, payload: front_run::encode_ref(&loc) }], false).unwrap();
+        std::fs::copy(&seed_owner, &owner).unwrap();
+        crate::store::set_build_for_test(&owner, other);
+        crate::store::hold_build(&dir);
+        let other_lock = std::fs::File::create(dir.join("live").join(format!("{other:016x}"))).unwrap();
+        other_lock.lock_shared().unwrap();
+        let pass_lock = other_pass(&dir, "4245", &[pass.file_name().unwrap().to_str().unwrap()]);
+        let writer = |p: &PathBuf| {
+            let f = std::fs::File::options().read(true).write(true).open(p).unwrap();
+            f.lock().unwrap();
+            f
+        };
+        let (owner_lock, run_lock) = (writer(&owner), writer(&locked));
+        assert!(!crate::store::delete_checked(&owner), "eviction must leave a referrer with an active writer");
+        let live_set = [live.clone()].into_iter().collect();
+        let open_set = [open.clone()].into_iter().collect();
+        let prune_runs = || prune(&root, &live_set, &open_set, &[], Some(0));
+        let (before, after) = prune_runs();
+        assert!(orphan.exists(), "a writer may publish a reference to this run");
+        assert!(!empty.exists(), "a writer that crashed without a commit left no usable image");
+        assert_eq!(kept.metadata().unwrap().len(), end);
+        assert_eq!(orphan.metadata().unwrap().len(), end);
+        for p in [&mine, &running, &live, &open, &pass, &locked] {
+            assert_eq!(p.metadata().unwrap().len(), len, "protected run {}", p.display());
+        }
+        assert_eq!(before - after, end + 2 * (len - end), "the empty run and two tails");
+        drop(owner_lock);
+        assert_eq!(prune_runs(), (after, after - end));
+        assert!(!orphan.exists(), "retry the reference scan after the writer exits");
+        let mapped = Store::open_unmarked(&kept).unwrap();
+        assert_eq!(mapped.get_checked(image).unwrap().1, b"committed", "another build's reference resolves after trimming");
+        drop((mapped, run_lock, pass_lock, other_lock));
+        let old = std::time::SystemTime::now() - 2 * OTHER_UNUSED_FOR;
+        std::fs::File::options().write(true).open(&owner).unwrap().set_modified(old).unwrap();
+        let owner_len = owner.metadata().unwrap().len();
+        let (before, after) = prune_runs();
+        assert!(!locked.exists() && !pass.exists() && !running.exists(), "released guards permit reclamation");
+        assert!(!owner.exists() && !kept.exists(), "the final owner ages out and its image goes in the same prune");
+        assert_eq!(before - after, 3 * len + owner_len + end);
+        drop(source);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

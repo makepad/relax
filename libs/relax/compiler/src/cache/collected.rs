@@ -7,7 +7,7 @@ use crate::program::Program;
 use crate::tcx::Tcx;
 use std::sync::Arc;
 
-const KIND_COLLECTED: u32 = 9;
+const KIND_COLLECTED: u32 = 24;
 
 /// Proof passed from a boot certificate to Cache::open. Fingerprints cover the cache's crates.
 pub struct CollectedCache {
@@ -73,7 +73,7 @@ fn with_dependents(pre: &[crate::preload::PreCrate], dirty: &mut [bool]) {
 
 /// Why an image of `fps` (the crates of `recipe`) does not match the stored graph: the crates
 /// whose fingerprint differs (a file loaded after the graph was written, an input that moved).
-fn fingerprint_refusal(graph: &crate::crate_image::GraphImage, recipe: &[crate::preload::CrateKey], fps: &[u128]) -> String {
+fn fingerprint_refusal(graph: &crate::crate_image::GraphHead, recipe: &[crate::preload::CrateKey], fps: &[u128]) -> String {
     if graph.crates.len() != recipe.len() || graph.crates.len() != fps.len() || graph.crates.iter().map(|(key, _)| key).ne(recipe.iter()) {
         return format!("fingerprints: the stored graph holds {} crates, this program {} of another set", graph.crates.len(), fps.len());
     }
@@ -92,10 +92,6 @@ fn key(identity: u128) -> u128 {
 }
 pub(super) fn path(dir: &std::path::Path, identity: u128) -> PathBuf {
     dir.join(format!("collected_graph-{:016x}.rcs", key(identity) as u64))
-}
-fn certificate(graph: &crate::crate_image::GraphImage) -> u128 {
-    let mut h = Sip128::new();
-    h.write(&crate::crate_image::encode(graph)); h.finish128()
 }
 
 /// An immutable boot, captured before a run-time crate can add declarations or intern
@@ -131,7 +127,7 @@ impl FrontImages {
     /// store, record, inputs, probes or late inputs no longer hold; else the demand selection
     /// (identity, deferred files) it was recorded under, to compare with this load's.
     /// `opened`: the graph's crate stores, already open (in graph order).
-    fn prefix_records(&self, graph: &crate::crate_image::GraphImage, pre: &[crate::preload::PreCrate], opened: Option<&[Arc<Store>]>) -> Option<Vec<Result<(u128, Vec<String>), &'static str>>> {
+    fn prefix_records(&self, graph: &crate::crate_image::GraphHead, pre: &[crate::preload::PreCrate], opened: Option<&[Arc<Store>]>) -> Option<Vec<Result<(u128, Vec<String>), &'static str>>> {
         let recipe = GraphRecipe::new(pre);
         if graph.identity != recipe.identity || graph.crates.len() != pre.len()
             || graph.crates.iter().zip(&recipe.crates).any(|((key, _), want)| key != want) { return None; }
@@ -144,10 +140,9 @@ impl FrontImages {
                 None => { reopened = Store::open(&self.dir.join(front_store_name(&c.cfg.session.options, &c.name, *fp))).ok_or("store")?; &reopened }
             };
             if self.reloads(&c.name, &c.root) { return Err("reloaded (a checked crate)"); }
-            let (kind, bytes) = store.get(front_crate_key(&c.name, &c.root)).ok_or("record")?;
-            if kind != KIND_FRONT_CRATE { return Err("record"); }
+            let bytes = store.sized_header(front_crate_key(&c.name, &c.root), KIND_FRONT_CRATE).ok_or("record")?;
             // (its head: the inputs and the selection, not its tables and file images)
-            let rec = crate::crate_image::decode_record_head(bytes).ok_or("record")?;
+            let rec = crate::crate_image::decode_record_head(&bytes).ok_or("record")?;
             let inputs: Vec<_> = rec.inputs.iter().chain(&rec.files).map(|(p, h)| (p.as_str(), *h)).collect();
             if !(self.inputs_current(&inputs) && rec.probes.iter().all(|(p, e)| self.probe_current(p, *e))
                 && ledger_current(store, &present, &mut late)) { return Err("inputs"); }
@@ -163,10 +158,10 @@ impl FrontImages {
     /// (`base`: the stored graph's crates in its order, load_order) takes the plan with its crate
     /// positions moved to this load's: a plan names crates by position only (its files, its
     /// reached set, its parts; DemandPart::read takes a part at any position).
-    pub(super) fn carried_demand(&self, graph: &crate::crate_image::GraphImage, pre: &[crate::preload::PreCrate], base: Option<&[crate::preload::PreCrate]>) -> Option<Arc<crate::preload::DemandImage>> {
+    pub(super) fn carried_demand(&self, stored: Option<Arc<crate::preload::DemandImage>>, pre: &[crate::preload::PreCrate], base: Option<&[crate::preload::PreCrate]>) -> Option<Arc<crate::preload::DemandImage>> {
         let no = |why: &str| { if crate::preload::trace() { eprintln!("relax front: demand plan not carried: {why}"); } None };
         if pre.iter().any(|c| c.cfg.session.runtime.lazy_verify) { return no("verify"); }
-        let Some(stored) = graph.demand_image.clone() else { return no("no stored plan") };
+        let Some(stored) = stored else { return no("no stored plan") };
         let last = pre.len().checked_sub(1)?;
         if stored.graph != crate::preload::demand_recipe_identity(base.unwrap_or(pre)) || stored.parts.len() != pre.len() { return no("another graph"); }
         let image = match base {
@@ -196,7 +191,7 @@ impl FrontImages {
 
     /// prefix_records of `graph` for a load whose first `common` crates are `pre`'s (the
     /// others: "load order"), the ones load_order read when it read this graph.
-    fn records_for(&self, graph: &crate::crate_image::GraphImage, pre: &[crate::preload::PreCrate], common: usize, opened: Option<&[Arc<Store>]>) -> Option<PrefixRecords> {
+    fn records_for(&self, graph: &crate::crate_image::GraphHead, pre: &[crate::preload::PreCrate], common: usize, opened: Option<&[Arc<Store>]>) -> Option<PrefixRecords> {
         let stashed = self.records.lock().unwrap().take().filter(|(identity, _)| *identity == graph.identity);
         let mut records = match stashed { Some((_, r)) => r, None => self.prefix_records(graph, pre, opened)? };
         for r in records.iter_mut().skip(common) { *r = Err("load order"); }
@@ -311,7 +306,7 @@ impl FrontImages {
 
     /// The stored graph a load of `pre` restores from, the crates in its order and how many
     /// leading ones of `pre` it describes: `pre`'s own, else a reordered load's base (load_order).
-    fn graph_for(&self, pre: &[crate::preload::PreCrate]) -> Option<(Arc<crate::crate_image::GraphImage>, Option<(Vec<crate::preload::PreCrate>, usize)>)> {
+    fn graph_for(&self, pre: &[crate::preload::PreCrate]) -> Option<(Arc<StoredFrontGraph>, Option<(Vec<crate::preload::PreCrate>, usize)>)> {
         let recipe = GraphRecipe::new(pre);
         if let Some(g) = self.front_graph(recipe.identity) { return Some((g, None)); }
         let base = self.base.lock().unwrap();
@@ -358,7 +353,7 @@ impl FrontImages {
                 base = b;
                 if !session.options.source_eager && session.options.rs_lazy {
                     let contexts = crate::source_context::Context::for_crates(pre, Arc::default(), session);
-                    if let Some(image) = self.carried_demand(&stale, pre, base.as_ref().map(|(p, _)| p.as_slice())) {
+                    if let Some(image) = self.carried_demand(stale.demand_image(), pre, base.as_ref().map(|(p, _)| p.as_slice())) {
                         plan = Some(Arc::new(crate::preload::DemandPlan::carried(pre, contexts, image)));
                     } else {
                         // Restore the immutable Program/Tcx while the demand worker
@@ -399,7 +394,7 @@ impl FrontImages {
         why = "no collected entry in its store";
         let at = st.index.binary_search_by(|e| { let k = e.key; k.cmp(&key(graph.identity)) }).ok()?;
         why = "collected entry unreadable";
-        let (kind, bytes) = st.get_at(at, key(graph.identity))?;
+        let (kind, bytes) = st.get_mapped_at(at, key(graph.identity))?;
         why = "collected entry of another kind";
         if kind != KIND_COLLECTED { return None; }
         pin_front(&st);
@@ -422,11 +417,11 @@ impl FrontImages {
         // fingerprints) is still the graph's, up to the first one whose is not -- collected_prefix
         // keeps them downward closed, and their records hold their inputs to the files now. The
         // graph's identity, the image's key, covers every crate's cfg, edition and dependencies.
-        let whole = image.bytes(0, 0)? == certificate(graph).to_le_bytes();
+        let whole = image.bytes(0, 0)? == graph.fingerprint.to_le_bytes();
         // a load of crates again (reload_crates) whose graph is certified whole, all its inputs as
         // they were, and whose image was recorded of that graph: what it loads again is what the
         // image holds (the run records nothing again, run.rs COLLECTED_CURRENT)
-        if self.reloading() && cert.as_ref().is_some_and(|c| image.bytes(0, 0) == Some(&certificate(c).to_le_bytes()[..])) {
+        if self.reloading() && cert.as_ref().is_some_and(|c| image.bytes(0, 0) == Some(&c.fingerprint.to_le_bytes()[..])) {
             self.reload_current.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let moved: Vec<bool> = graph.crates.iter().zip(image_fps).map(|((_, fp), k)| *fp != k.get()).collect();
@@ -956,7 +951,7 @@ impl Encoder<'_> {
         check()?;
         crate::run::yield_section("collected image");
         let mut image = crate::image::Writer::default();
-        image.add_bytes(0, certificate(&graph).to_le_bytes().to_vec());
+        image.add_bytes(0, graph.fingerprint.to_le_bytes().to_vec());
         image.add_image(1, boot.program.clone()); image.add_image(2, boot.types.clone());
         image.add_image(3, boot.definitions.clone());
         why = "index snapshot";
@@ -1025,7 +1020,7 @@ impl Cache {
         let at = st.index.binary_search_by(|e| { let k = e.key; k.cmp(&written.key) }).ok()?;
         let ix = st.index[at];
         if { ix.len } != written.len || { ix.sum } != written.sum || { ix.kind } != KIND_COLLECTED { return None; }
-        let (_, bytes) = st.get_at(at, written.key)?;
+        let (_, bytes) = st.get_mapped_at(at, written.key)?;
         // the mapping is pinned for the rest of the process: the tables point into it
         pin_front(&st);
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
@@ -1172,7 +1167,7 @@ impl MappedIndexes {
             store.generation.put(&mut metadata);
             image.add_owned(si as u32, &store.index);
             for (ei, e) in store.index.iter().enumerate() {
-                if e.kind != KIND_LEDGER && e.kind != KIND_MANIFEST {
+                if !matches!(e.logical_kind(), KIND_LEDGER | KIND_MANIFEST) {
                     entries.insert(e.key, Location { store: si as u32, entry: ei as u32 });
                 }
             }
@@ -1275,11 +1270,11 @@ mod tests {
             image.reached = reached.iter().map(|(ci, p)| (*ci, p.to_string())).collect();
             image.eager_prefix = 2;
             image.parts = vec![part(10), part(11), part(12)];
-            crate::crate_image::GraphImage { identity: 1, crates: Vec::new(), inputs: Vec::new(), stamps: Vec::new(), probes: Vec::new(), demand_image: Some(Arc::new(image)) }
+            Some(Arc::new(image))
         };
         let images = FrontImages::default();
         let all = [(0, "/w/a/lib.rs"), (1, "/w/b/lib.rs"), (1, "/w/b/x.rs"), (2, "/w/c/lib.rs")];
-        let image = images.carried_demand(&stored(&all), &pre, Some(&base)).expect("a full selection is carried");
+        let image = images.carried_demand(stored(&all), &pre, Some(&base)).expect("a full selection is carried");
         assert_eq!(image.graph, crate::preload::demand_recipe_identity(&pre));
         let at: Vec<(usize, &str)> = image.files.iter().map(|f| (f.ci, f.path.as_str())).collect();
         assert_eq!(at, [(0, "/w/a/lib.rs"), (1, "/w/c/lib.rs"), (2, "/w/b/lib.rs"), (2, "/w/b/x.rs")]);
@@ -1287,8 +1282,8 @@ mod tests {
         assert_eq!(image.parts.iter().map(|p| p.key).collect::<Vec<_>>(), [10, 12, 11]);
         // `b` (last now) had a file the stored plan deferred: the load plans again
         let partial = [(0, "/w/a/lib.rs"), (1, "/w/b/lib.rs"), (2, "/w/c/lib.rs")];
-        assert!(images.carried_demand(&stored(&partial), &pre, Some(&base)).is_none());
+        assert!(images.carried_demand(stored(&partial), &pre, Some(&base)).is_none());
         // the stored order itself: carried as it is
-        assert!(images.carried_demand(&stored(&all), &base, None).is_some_and(|i| i.files.iter().map(|f| f.ci).eq([0, 1, 1, 2])));
+        assert!(images.carried_demand(stored(&all), &base, None).is_some_and(|i| i.files.iter().map(|f| f.ci).eq([0, 1, 1, 2])));
     }
 }
