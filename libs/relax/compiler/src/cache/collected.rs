@@ -108,6 +108,7 @@ pub(super) struct CollectedBoot<'p> {
     definitions: Arc<crate::image::Writer<'static>>,
     files: Vec<(u32, String, u128)>,
     interfaces: Vec<MappedKey>,
+    check_extras: Vec<u8>,
 }
 
 impl CollectedBoot<'_> {
@@ -116,7 +117,7 @@ impl CollectedBoot<'_> {
     fn into_owned(self, stop: &dyn Fn() -> bool) -> Option<CollectedBoot<'static>> {
         let own = |w: Arc<crate::image::Writer<'_>>| Some(Arc::new(Arc::unwrap_or_clone(w).into_owned(stop)?));
         Some(CollectedBoot { recipe: self.recipe, program: own(self.program)?, types: own(self.types)?,
-            definitions: self.definitions, files: self.files, interfaces: self.interfaces })
+            definitions: self.definitions, files: self.files, interfaces: self.interfaces, check_extras: self.check_extras })
     }
 }
 
@@ -403,7 +404,7 @@ impl FrontImages {
         why = "collected image header";
         let image = crate::image::Reader::new(bytes)?;
         why = "collected image sections (format)";
-        if image.len() != 7 { return None; }
+        if !matches!(image.len(), 7 | 8) { return None; }
         why = "interface count differs from the graph's crates";
         let ifaces: &[MappedKey] = image.slice(5, 5)?;
         if ifaces.len() != graph.crates.len() { return None; }
@@ -596,6 +597,12 @@ impl FrontImages {
             }
             prog.sources = plan.contexts().first()?.sources().clone();
             prog.demand_plan = Some(plan);
+        }
+        if kept.is_none() && image.len() == 8 {
+            let bytes = image.bytes(7, 7)?;
+            let extras: Vec<(u128, Option<u128>)> = crate::crate_image::decode(bytes)?;
+            if extras.len() != prog.crates.len() { return None; }
+            let _ = prog.boot_check_extras.set(extras);
         }
         let cache = Some(CollectedCache {
             indexes: indexes.filter(|_| kept.is_none()), definitions, fps: graph.crates.iter().map(|(_, fp)| *fp).collect(),
@@ -856,12 +863,16 @@ impl Encoder<'_> {
         *why = "Program";
         let mut parts = Parts::new();
         crate::run::yield_section("collected Program");
-        let program = Arc::new(prog.collected_writer_with(stop)?);
+        let mut program = prog.collected_writer_with(stop)?;
+        program.share_equal_sections(stop)?;
+        let program = Arc::new(program);
         parts.lap("Program", &program);
         if stop() { return None; }
         *why = "Tcx";
         crate::run::yield_section("collected Tcx");
-        let types = Arc::new(tcx.collected_writer_with(stop)?);
+        let mut types = tcx.collected_writer_with(stop)?;
+        types.share_equal_sections(stop)?;
+        let types = Arc::new(types);
         parts.lap("Tcx", &types);
         if stop() { return None; }
         *why = "definitions";
@@ -877,7 +888,9 @@ impl Encoder<'_> {
             let path = prog.file_paths.get(f)?;
             Some((*prog.file_crate.get(f)?, path.clone(), file.source_hash(path)))
         }).collect::<Option<Vec<_>>>()?;
-        Some(CollectedBoot { recipe: recipe.clone(), program, types, definitions, files, interfaces })
+        let check_extras = prog.boot_check_extras.get().filter(|v| v.len() == prog.crates.len())
+            .map(crate::crate_image::encode).unwrap_or_default();
+        Some(CollectedBoot { recipe: recipe.clone(), program, types, definitions, files, interfaces, check_extras })
     }
 
     fn definitions(&self, prog: &Program, tcx: &Tcx, stop: &dyn Fn() -> bool) -> Option<crate::image::Writer<'static>> {
@@ -961,6 +974,7 @@ impl Encoder<'_> {
         // as they are (restore_collected)
         let fps: Vec<MappedKey> = graph.crates.iter().map(|(_, fp)| MappedKey::new(*fp)).collect();
         image.add_owned(6, &fps);
+        if !boot.check_extras.is_empty() { image.add_owned(7, &boot.check_extras); }
         check()?;
         let payload = image;
         let dest = path(self.dir, recipe.identity);

@@ -230,6 +230,30 @@ pub fn framed_len(src: &[u8], max_len: usize) -> Option<usize> {
     (!block.is_empty() && n <= block.len().saturating_mul(255)).then_some(n)
 }
 
+/// Check the complete token stream without allocating its output. Lazy image readers
+/// can then publish a slice interface whose first data access cannot encounter bad input.
+pub fn validated_len(src: &[u8], max_len: usize) -> Option<usize> {
+    let (len, mut block) = frame(src, max_len)?;
+    let mut produced = 0usize;
+    loop {
+        let (&token, rest) = block.split_first()?;
+        block = rest;
+        let literals = read_length(token >> 4, &mut block)?;
+        block = block.get(literals..)?;
+        produced = produced.checked_add(literals)?;
+        let remaining = len.checked_sub(produced)?;
+        let code = token & 15;
+        if block.is_empty() { return (remaining == 0 && code == 0).then_some(len); }
+        let (offset, rest) = block.split_first_chunk::<2>()?;
+        let offset = u16::from_le_bytes(*offset) as usize;
+        if offset == 0 || offset > produced || remaining < MATCH_LIMIT { return None; }
+        block = rest;
+        let matched = read_length(code, &mut block)?.checked_add(MIN_MATCH)?;
+        if matched > remaining - LAST_LITERALS { return None; }
+        produced += matched;
+    }
+}
+
 /// Decode a cache frame into reusable storage. Even a bad header clears the previous result.
 pub fn decompress_framed_into(src: &[u8], max_len: usize, dst: &mut Vec<u8>) -> bool {
     dst.clear();
@@ -262,6 +286,7 @@ mod tests {
     fn roundtrip(b: &[u8]) {
         assert_eq!(decompress_block(&compress_block(b), b.len()).as_deref(), Some(b));
         let frame = compress_framed(b);
+        assert_eq!(validated_len(&frame, b.len()), Some(b.len()));
         assert_eq!(decompress_framed(&frame, b.len()).as_deref(), Some(b));
         let mut scratch = Vec::with_capacity(b.len());
         let ptr = scratch.as_ptr();
@@ -330,6 +355,9 @@ mod tests {
         ] {
             assert!(!decompress_block_into(src, &mut dst, n), "{src:?}, {n}");
             assert!(dst.is_empty());
+            let mut frame = (n as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(src);
+            assert_eq!(validated_len(&frame, n), None);
         }
         assert!(decompress_framed(&[255; 8], usize::MAX).is_none());
         let src = vec![9; 1000];

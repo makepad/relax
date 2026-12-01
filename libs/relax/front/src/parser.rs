@@ -6640,6 +6640,63 @@ pub struct LazyCtx {
     pub s2_fmt: bool,
 }
 
+/// Expansion text of a body part. Most restored parts only need their offsets.
+pub struct PartText(PartTextStorage);
+
+enum PartTextStorage {
+    Plain(crate::arena::Arena<u8>),
+    Framed(Box<FramedText>),
+}
+
+struct FramedText {
+    bytes: &'static [u8],
+    len: usize,
+    text: std::sync::OnceLock<crate::arena::Arena<u8>>,
+}
+
+impl From<Vec<u8>> for PartText {
+    fn from(text: Vec<u8>) -> Self { Self(PartTextStorage::Plain(text.into())) }
+}
+
+impl PartText {
+    pub fn mapped(text: &'static [u8]) -> Self {
+        Self(PartTextStorage::Plain(crate::arena::Arena::Mapped(text)))
+    }
+
+    pub fn framed(bytes: &'static [u8], max_len: usize) -> Option<Self> {
+        let len = crate::lz4::validated_len(bytes, max_len)?;
+        Some(Self(PartTextStorage::Framed(Box::new(FramedText { bytes, len, text: Default::default() }))))
+    }
+
+    pub fn frame(&self) -> Option<&'static [u8]> {
+        match &self.0 {
+            PartTextStorage::Plain(_) => None,
+            PartTextStorage::Framed(f) => Some(f.bytes),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            PartTextStorage::Plain(text) => text.len(),
+            PartTextStorage::Framed(f) => f.len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
+impl std::ops::Deref for PartText {
+    type Target = crate::arena::Arena<u8>;
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            PartTextStorage::Plain(text) => text,
+            PartTextStorage::Framed(f) => f.text.get_or_init(|| {
+                crate::lz4::decompress_framed(f.bytes, f.len).expect("validated body expansion text").into()
+            }),
+        }
+    }
+}
+
 /// A file's lazily parsed fn bodies: their nodes continue the file's arena ids (in
 /// `ast.part`), their macro expansions its positions (from `src.len()`) and token indices
 /// (from `toks.len()`). The default policy batches ordinary bodies in item order;
@@ -6653,7 +6710,7 @@ pub struct FilePart {
     pub body_origin: Table<Maps>,
     pub pm_editions: Table<Regions>,
     pub next: std::sync::OnceLock<Box<FilePart>>,
-    pub ext: crate::arena::Arena<u8>,
+    pub ext: PartText,
     pub toks: crate::packed::PackedToks,
     pub exp_map: Table<Regions>,
     pub tok_origin: Table<Maps>,

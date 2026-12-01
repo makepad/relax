@@ -201,6 +201,7 @@ const P_BODY_ORIGIN: u32 = 209;
 const P_PM_EDITIONS: u32 = 210;
 /// `Ast::gated_syntax` of the part's bodies (S_GATED's pairs), after the editions
 const P_GATED: u32 = 211;
+const P_EXT_LZ4: u32 = 212;
 const P_AST: u32 = 300;
 
 pub static PARTS_MAPPED: AtomicU64 = AtomicU64::new(0);
@@ -226,7 +227,16 @@ pub fn part_image<'a>(pf: &'a ParsedFile, fp: &'a crate::parser::FilePart, a: &'
         bodies.extend_from_slice(&[item, b.0, rg[0], rg[1], rg[2], rg[3]]);
     }
     let mut w = Writer::default();
-    w.add(P_EXT, &fp.ext);
+    if let Some(frame) = fp.ext.frame() {
+        w.add_mapped(P_EXT_LZ4, frame);
+    } else {
+        let frame = (fp.ext.len() > 8).then(|| crate::lz4::compress_framed(&fp.ext));
+        if let Some(frame) = frame.filter(|f| f.len().div_ceil(8) < fp.ext.len().div_ceil(8)) {
+            w.add_bytes(P_EXT_LZ4, frame);
+        } else {
+            w.add(P_EXT, &fp.ext);
+        }
+    }
     w.add(P_TOKS, fp.toks.words());
     w.add(P_EXP_MAP, fp.exp_map.bytes());
     w.add(P_TOK_ORIGIN, fp.tok_origin.bytes());
@@ -274,7 +284,8 @@ fn part_from_image(path: &str, ends: [u32; crate::ast::ARENAS], (src, toks, rule
     use crate::ast::*;
     let Some(r) = Reader::new(img) else { return None };
     let (Some(ext), Some(ptoks), Some(em), Some(to), Some(bodies), Some(base), Some(origins), Some(srcs)) = (
-        r.slice::<u8>(0, P_EXT),
+        r.bytes(0, P_EXT).map(crate::parser::PartText::mapped).or_else(||
+            crate::parser::PartText::framed(r.bytes(0, P_EXT_LZ4)?, (u32::MAX as usize).checked_sub(src)?)),
         r.slice::<u32>(1, P_TOKS).and_then(PackedToks::mapped),
         r.slice::<u8>(2, P_EXP_MAP).and_then(Table::<Regions>::mapped),
         r.slice::<u8>(3, P_TOK_ORIGIN).and_then(Table::<Maps>::mapped),
@@ -309,7 +320,7 @@ fn part_from_image(path: &str, ends: [u32; crate::ast::ARENAS], (src, toks, rule
     let fp = crate::parser::FilePart {
         src_base: src as u32, tok_base: toks as u32, rules_base: rules as u32,
         rules_exp, body_origin, pm_editions, next: Default::default(),
-        ext: Arena::Mapped(ext),
+        ext,
         toks: ptoks,
         exp_map: em,
         tok_origin: to,
@@ -344,7 +355,7 @@ fn same_part(a: &crate::parser::FilePart, aa: &crate::ast::Ast, b: &crate::parse
 /// of its image when the image holds the same parse.
 pub fn map_part(path: &str, pf: &ParsedFile, fp: &mut crate::parser::FilePart, a: &mut crate::ast::Ast, img: &'static [u8]) -> bool {
     let mut sources = pf.sources.clone();
-    let Some((mfp, ma)) = part_from_image(path, *a.base, (fp.src_base as usize, fp.tok_base as usize, fp.rules_base as usize), img, &mut sources, false) else { return false };
+    let Some((mut mfp, ma)) = part_from_image(path, *a.base, (fp.src_base as usize, fp.tok_base as usize, fp.rules_base as usize), img, &mut sources, false) else { return false };
     // the part's source registry is its file's: an image must not need another one
     let same_registry = match (&sources, &pf.sources) {
         (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
@@ -354,6 +365,8 @@ pub fn map_part(path: &str, pf: &ParsedFile, fp: &mut crate::parser::FilePart, a
     if !same_registry || !same_part(&mfp, &ma, fp, a) {
         return mismatch(path, "part.verify");
     }
+    // A cold parse already owns the expansion text. Keep it until this file retires.
+    if mfp.ext.frame().is_some() { std::mem::swap(&mut mfp.ext, &mut fp.ext); }
     *fp = mfp;
     *a = ma;
     PARTS_MAPPED.fetch_add(1, Ordering::Relaxed);
@@ -847,6 +860,21 @@ mod tests {
         assert!(!map_part("test.rs", &f, &mut fp, &mut a, image(bytes)));
         assert_eq!(before, format!("{:?}", a.exprs));
         assert!(!fp.toks.is_mapped());
+        let text = b"expanded fragment ".repeat(128);
+        fp.ext = text.clone().into();
+        let compressed = part_bytes(&f, &fp, &a);
+        let frame = Reader::new(compressed).unwrap().bytes(0, P_EXT_LZ4).unwrap();
+        let at = frame.as_ptr() as usize - compressed.as_ptr() as usize;
+        let mut bad = compressed.to_vec();
+        // The block produces bytes beyond this declared length.
+        bad[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!map_part("test.rs", &f, &mut fp, &mut a, image(bad)));
+        assert_eq!(&fp.ext[..], text);
+        let bases = (fp.src_base as usize, fp.tok_base as usize, fp.rules_base as usize);
+        let (restored, _) = part_from_image("test.rs", *a.base, bases, compressed, &mut f.sources.clone(), true).unwrap();
+        assert_eq!(restored.ext.frame(), Some(frame));
+        assert_eq!(restored.ext.len(), text.len());
+        assert_eq!(&restored.ext[..], text);
         // A structurally valid image with different body ids must also leave the parse intact.
         let mut bytes = part_image(&f, &fp, &a).unwrap().finish();
         let table = 16 + 4 * 24; // P_BODIES section descriptor
@@ -855,6 +883,9 @@ mod tests {
         assert!(!map_part("test.rs", &f, &mut fp, &mut a, image(bytes)));
         assert_eq!(before, format!("{:?}", a.exprs));
         assert!(!fp.toks.is_mapped());
+        assert_eq!(&fp.ext[..], text);
+        assert!(map_part("test.rs", &f, &mut fp, &mut a, compressed));
+        assert!(fp.ext.frame().is_none(), "cold parse retained its expansion buffer");
     }
 }
 

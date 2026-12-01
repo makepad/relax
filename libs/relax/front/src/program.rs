@@ -719,6 +719,9 @@ pub struct Program {
     /// lazy selection skipped). The crate interfaces of the code cache cover these, so a
     /// collected program restored with every file loaded keeps the boot's interfaces.
     pub boot_files: usize,
+    /// Dependency check summaries observed for an exact set of immutable front images.
+    /// Crates outside the original check selection have no recorded summary.
+    pub boot_check_extras: std::sync::OnceLock<Vec<(u128, Option<u128>)>>,
     exec_profile_files: std::sync::OnceLock<crate::conc::MemoMap<u32, std::sync::Arc<crate::exec_profile::File>>>,
     pub syms: Interner,
     /// shared with the proc-macro world for std files (SHARED_STD)
@@ -1014,6 +1017,7 @@ impl Program {
             front_sink: None,
             lines_loaded: 0,
             boot_files: usize::MAX,
+            boot_check_extras: Default::default(),
             exec_profile_files: Default::default(),
             imports_done: false,
             deferred_imports: Vec::new(),

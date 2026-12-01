@@ -47,7 +47,7 @@ use image::{ManifestImage, IMAGE_MAGIC};
 pub(crate) use image::{prelink_unit, PrelinkedSlot};
 mod items;
 pub(crate) mod seen_bodies;
-pub(crate) use items::{check_extra, crate_check_extras, file_digest, owner_body_hash, places_crates, FileDigest};
+pub(crate) use items::{check_extra, file_digest, owner_body_hash, places_crates, FileDigest};
 mod deps;
 pub(crate) use deps::{user_names, CheckNode, Name, UserNames};
 mod demand;
@@ -387,6 +387,90 @@ pub enum Mode {
     On,
     Verify,
     ReadOnly,
+}
+
+/// A check summary depends on the crate's boot files and on which dependencies
+/// define a track_caller const fn. Include immutable image identities for every file
+/// that the place scan sees, including files loaded after the boot.
+fn check_extras_inputs(prog: &crate::program::Program) -> Option<Vec<u128>> {
+    if prog.has_edit_versions() || prog.files.len() != prog.file_paths.len()
+        || prog.files.len() != prog.file_crate.len() { return None; }
+    let anchors = crate::dirs::anchors_key();
+    let mut hashes: Vec<_> = prog.crates.iter().map(|c| {
+        let mut h = Sip128::new();
+        h.str("dependency-check-extras-v1");
+        h.str(prog.syms.str(c.name));
+        h.u128(anchors);
+        h
+    }).collect();
+    for (f, pf) in prog.files.iter().enumerate() {
+        let h = hashes.get_mut(prog.file_crate[f] as usize)?;
+        let image = pf.image.as_ref()?;
+        h.str(&image.store);
+        h.u128(image.key);
+        match pf.part.get() {
+            Some(part) => {
+                if part.next.get().is_some() { return None; }
+                let image = part.image.as_ref()?;
+                h.u8(1);
+                h.str(&image.store);
+                h.u128(image.key);
+            }
+            None => h.u8(0),
+        }
+        h.str(&prog.file_paths[f]);
+        h.u8((f < prog.boot_files && !prog.front_macro_fragments.contains(&f)) as u8);
+        h.u32(pf.src_len);
+        h.u8(pf.token_input as u8);
+        h.u64(pf.line_origins.0.len() as u64);
+        for &(at, line, col) in &pf.line_origins.0 { h.u32(at); h.u32(line); h.u32(col); }
+    }
+    Some(hashes.into_iter().zip(&prog.crates).map(|(mut h, c)| {
+        h.u64(c.deps.len() as u64);
+        for &(_, dep) in &c.deps { h.u32(dep); }
+        h.finish128()
+    }).collect())
+}
+
+pub(crate) fn crate_check_extras(prog: &crate::program::Program, want: &[bool]) -> Vec<u128> {
+    let n = prog.crates.len();
+    if !want.iter().take(n).any(|&v| v) { return vec![0; n]; }
+    let Some(inputs) = check_extras_inputs(prog) else { return items::crate_check_extras(prog, want); };
+    let saved = prog.boot_check_extras.get();
+    let mut dirty: Vec<_> = inputs.iter().enumerate().map(|(c, key)|
+        saved.and_then(|rows| rows.get(c)).is_none_or(|(prior, _)| prior != key)).collect();
+    // A changed dependency can change the caller-location bit of every dependent.
+    // The crate list can include back edges, so propagate to a fixed point.
+    if saved.is_some() {
+        loop {
+            let mut changed = false;
+            for (i, c) in prog.crates.iter().enumerate() {
+                if !dirty[i] && c.deps.iter().any(|&(_, d)| dirty.get(d as usize).copied().unwrap_or(true)) {
+                    dirty[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+    }
+    let mut missing = vec![false; n];
+    let mut result = vec![0; n];
+    for c in 0..n {
+        if want.get(c) != Some(&true) { continue; }
+        match saved.and_then(|rows| rows.get(c)).and_then(|row| row.1) {
+            Some(value) if !dirty[c] => result[c] = value,
+            _ => missing[c] = true,
+        }
+    }
+    if missing.iter().any(|&v| v) {
+        let fresh = items::crate_check_extras(prog, &missing);
+        for (c, &needed) in missing.iter().enumerate() {
+            if needed { result[c] = fresh[c]; }
+        }
+        prog.boot_check_extras.get_or_init(|| inputs.into_iter().enumerate().map(|(c, key)|
+            (key, (want.get(c) == Some(&true)).then_some(result[c]))).collect());
+    }
+    result
 }
 
 /// The interface digest (items.rs: the file's items outside the fn bodies that are holes) and its
@@ -9734,7 +9818,7 @@ mod cold_tests {
         std::fs::create_dir_all(&package).unwrap();
         std::fs::write(package.join("Cargo.toml"), "[package]\nname = \"test_crate\"\nversion = \"0.1.0\"\n[lib]\npath = \"lib.rs\"\n").unwrap();
         let root = package.join("lib.rs").to_string_lossy().into_owned();
-        std::fs::write(&root, "mod late; pub struct FxIn { pub t: f32, pub kick: f32 } pub fn host_scale(t: f32) -> f32 { t * 2.0 } pub fn main() {}").unwrap();
+        std::fs::write(&root, "mod late; pub static INITIAL: u32 = 3; pub struct FxIn { pub t: f32, pub kick: f32 } pub fn host_scale(t: f32) -> f32 { t * 2.0 } pub fn main() {}").unwrap();
         std::fs::write(package.join("late.rs"), "pub struct Later { pub value: u64 } pub fn later() -> u64 { 3 }").unwrap();
         let cfg = crate::cfg::CfgSet::host(sess, &[]);
         let pre = vec![crate::preload::PreCrate { is_bin: false, harness: false, name: "test_crate".into(), root, edition: 2021, cfg: cfg.clone(),
@@ -9764,6 +9848,11 @@ mod cold_tests {
         let boot_defs = unit.prog.defs.len();
         let boot_types = unit.tcx.tys.len();
         let boot_files = unit.prog.file_paths.clone();
+        let extras = crate_check_extras(&unit.prog, &[true]);
+        assert_eq!(extras, items::crate_check_extras(&unit.prog, &[true]));
+        assert_ne!(extras[0], 0, "the static initializer contributes to the saved summary");
+        let boot_keys = check_extras_inputs(&unit.prog).expect("immutable boot files");
+        assert_eq!(unit.prog.boot_check_extras.get().unwrap()[0], (boot_keys[0], Some(extras[0])));
         cache.preserve_collected_boot(&unit.prog, &unit.tcx);
         assert!(cache.collected_boot.is_some());
         assert!(Store::open(&collected::path(&store, identity)).is_none(), "snapshot must not publish before the normal writer");
@@ -9805,6 +9894,10 @@ mod cold_tests {
 
         let images = FrontImages { dir: store.clone(), ..Default::default() };
         let (saved, saved_tcx, proof) = images.restore_collected(sess, &pre).expect("restore only the boot");
+        assert_eq!(saved.boot_check_extras.get(), unit.prog.boot_check_extras.get());
+        assert_eq!(check_extras_inputs(&saved), Some(boot_keys.clone()));
+        assert_eq!(crate_check_extras(&saved, &[false]), vec![0]);
+        assert_eq!(crate_check_extras(&saved, &[true]), extras);
         assert_eq!(saved.crates.len(), pre.len());
         assert_eq!(saved.defs.len(), boot_defs);
         assert_eq!(saved.file_paths, boot_files);
@@ -9832,6 +9925,11 @@ mod cold_tests {
         assert_eq!(append(&mut warm, "fx_a"), 1, "warm startup loads the module afresh");
         assert_eq!(append(&mut warm, "fx_b"), 2);
         assert_eq!(warm.prog.crates.len(), unit.prog.crates.len());
+        assert_eq!(crate_check_extras(&warm.prog, &[true; 3]), items::crate_check_extras(&warm.prog, &[true; 3]));
+        warm.prog.file_paths[0].push_str(".moved");
+        if let Some(keys) = check_extras_inputs(&warm.prog) {
+            assert_ne!(keys[0], boot_keys[0], "a relocated file invalidated the summary");
+        }
         let reread = read_front_graph(&store, identity).unwrap();
         assert_eq!(reread.fingerprint, graph.fingerprint, "the stored graph still proves the same boot");
         assert_eq!(crate::crate_image::encode(&reread.demand_image()), crate::crate_image::encode(&graph.demand_image()),
