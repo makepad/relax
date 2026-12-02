@@ -3516,8 +3516,8 @@ impl<'a> Gen<'a> {
         out
     }
 
-    /// A never-run block that sink_cold_blocks put behind the hot code: its jump back to a block
-    /// before it closes no loop.
+    /// A never-run block that sink_cold_blocks (or the profile layout before it) put behind the
+    /// hot code: its jump back to a block before it closes no loop.
     fn is_sunk(&self, b: usize) -> bool {
         self.sunk && self.f.blocks[b].count == 0.0
     }
@@ -7543,6 +7543,8 @@ pub fn compile_freq(options: &relax_session::Options, f: &Func, env: &Env, freq:
             cur = std::borrow::Cow::Owned(g);
             freq_owned = fr;
             was_sunk = true;
+        } else {
+            was_sunk = cold_already_sunk(options, &cur);
         }
     }
     let freq = freq_owned.as_deref().or(freq);
@@ -8183,9 +8185,58 @@ pub fn land() -> Vec<u8> {
     a.b
 }
 
+/// sink_cold_blocks moved nothing in a counted function with never-run blocks: the profile
+/// layout (profile::layout) put them behind the hot code
+/// already, so they are sunk as if it had moved them. RELAX_OPT=-coldout: off.
+fn cold_already_sunk(options: &relax_session::Options, f: &Func) -> bool {
+    !crate::stats::opt_off(options, "-coldout") && f.blocks.first().is_some_and(|b| b.count > 0.0) && f.blocks.iter().any(|b| b.count == 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A counted loop whose never-run block (a jump back to the loop head) is last already:
+    /// sink_cold_blocks has nothing to move, and the block still counts as sunk, so its jump
+    /// closes no loop for loop_heads / fit_lens. Uncounted code and RELAX_OPT=-coldout: not sunk.
+    #[test]
+    fn cold_blocks_already_at_the_tail_count_as_sunk() {
+        let build = |counted: bool| {
+            let mut f = Func::new("cold_tail".into(), 0);
+            let n = f.vreg(Cls::I);
+            f.params = vec![n];
+            f.rets = vec![Cls::I];
+            let (i, more, rare, j) = (f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I), f.vreg(Cls::I));
+            let cnt = |c: f32| if counted { c } else { -1.0 };
+            let mut block = |count: f32, insts: Vec<Inst>, term: Term| {
+                let b = f.block() as usize;
+                f.blocks[b].pos = vec![0; insts.len()];
+                f.blocks[b].insts = insts;
+                f.blocks[b].term = term;
+                f.blocks[b].count = cnt(count);
+            };
+            // 0 entry, 1 head, 2 body, 3 exit, 4 the never-run re-entry of the head
+            block(1.0, vec![Inst::Iconst(i, 0)], Term::Jump(1));
+            block(100.0, vec![Inst::ICmp(Cond::Lt, false, more, i, n)], Term::Branch(more, 2, 3));
+            block(100.0, vec![Inst::IBinI(IOp::Add, U64, j, i, 1), Inst::Mov(i, j), Inst::ICmpI(Cond::Eq, false, rare, i, -7)], Term::Branch(rare, 4, 1));
+            block(1.0, vec![], Term::Ret(vec![i]));
+            block(0.0, vec![], Term::Jump(1));
+            f.verify().unwrap();
+            f
+        };
+        let o = relax_session::Options::default();
+        let f = build(true);
+        assert!(crate::regalloc::sink_cold_blocks(&o, &f, None).is_none(), "the never-run block is last already");
+        assert!(cold_already_sunk(&o, &f), "a counted function's never-run blocks at the tail are sunk");
+        let mut off = relax_session::Options::default();
+        off.opt.push("-coldout".into());
+        assert!(!cold_already_sunk(&off, &f), "RELAX_OPT=-coldout: not sunk");
+        assert!(!cold_already_sunk(&o, &build(false)), "uncounted code: not sunk");
+        let mut options = relax_session::Options::default();
+        options.cpu = detect_cpu(&options);
+        options.opt.push("+checkra".into());
+        assert!(compile(&options, &f, &Env::standalone(true)).is_ok(), "the counted loop compiles");
+    }
 
     /// A domain-static leaf has no frame and keeps the base in a register: each address is one
     /// `lea` with the offset as its disp32 (an address before its symbol: the pool word), and
