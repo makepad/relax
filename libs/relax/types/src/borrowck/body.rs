@@ -106,7 +106,7 @@ pub(crate) fn in_body(prog: &Program, owner: DefId, file: u32, lo: u32) -> bool 
             Some(r) if r.hi > r.lo => { let src = prog.src(file); pf.expands_within(lo, src.tok(r.lo as usize).lo, src.tok(r.hi as usize - 1).hi) }
             _ => false,
         },
-        ItemKind::Const(_, init) | ItemKind::Static(_, _, init) if init.is_some() => { let x = ast.expr(init.get().unwrap()); pf.expands_within(lo, x.lo, x.hi) }
+        ItemKind::Const(_, init) | ItemKind::Static(_, _, init) if init.is_some() => { let (start, end) = ast.expr_span(init.get().unwrap()); pf.expands_within(lo, start, end) }
         _ => false,
     }
 }
@@ -119,7 +119,7 @@ pub fn inline_const_children(prog: &Program, tcx: &Tcx, body: &Body) -> Vec<u32>
     for i in 0..body.expr_ty.len() {
         if body.expr_ty[i] == tcx.tys.error { continue; }
         let e = ExprId(if i < body.expr_n1 as usize { body.expr_lo + i as u32 } else { body.expr_lo2 + i as u32 - body.expr_n1 });
-        if matches!(ast.expr(e).kind, ExprKind::ConstBlock(_)) && body.inline_const_types.get(&e.0).is_some() { out.push(e.0); }
+        if matches!(ast.expr(e).kind(), ExprKind::ConstBlock(_)) && body.inline_const_types.get(&e.0).is_some() { out.push(e.0); }
     }
     out
 }
@@ -138,8 +138,8 @@ pub fn const_children(prog: &Program, tcx: &Tcx, body: &Body) -> Vec<CheckedBody
         } else {
             body.expr_lo2 + i as u32 - body.expr_n1
         });
-        let kind = match ast.expr(e).kind {
-            ExprKind::Repeat(_, n) if !matches!(ast.expr(n).kind, ExprKind::ConstBlock(_))
+        let kind = match ast.expr(e).kind() {
+            ExprKind::Repeat(_, n) if !matches!(ast.expr(n).kind(), ExprKind::ConstBlock(_))
                 && !crate::tcx::is_infer_len(ast, n) => BodyKind::AnonConst(n),
             _ => continue,
         };

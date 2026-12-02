@@ -907,8 +907,8 @@ pub fn src_size(u: &Unit, id: u32) -> u32 {
         FnKey::Plain(b) => return src_size(u, *b),
         FnKey::Sandbox(_) | FnKey::Ctfe(_) => return u32::MAX,
         FnKey::Closure(file, ce, _) => {
-            let e = u.prog.files[*file as usize].ast.expr(crate::ast::ExprId(*ce));
-            (*file, e.lo, e.hi)
+            let (lo, hi) = u.prog.files[*file as usize].ast.expr_span(crate::ast::ExprId(*ce));
+            (*file, lo, hi)
         }
         FnKey::Shim(_) | FnKey::Glue(..) => return u32::MAX,
     };

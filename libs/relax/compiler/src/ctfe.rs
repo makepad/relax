@@ -446,8 +446,8 @@ impl<'a> Ctx<'a> {
         if result.is_none() && self.trace && self.reason.is_none() {
             let file = &self.u.prog.files[b.file as usize];
             let ex = file.ast.expr(e);
-            let source: String = String::from_utf8_lossy(file.bytes(ex.lo, ex.hi)).chars().take(200).collect();
-            let call = match ex.kind {
+            let source: String = String::from_utf8_lossy(file.bytes(ex.lo, file.ast.expr_hi(e))).chars().take(200).collect();
+            let call = match ex.kind() {
                 ExprKind::Call(f, _) => match self.kind(b.ty(f)) {
                     TyKind::FnDef(d, _, _) => Some(d),
                     _ => None,
@@ -455,7 +455,7 @@ impl<'a> Ctx<'a> {
                 ExprKind::MethodCall { .. } => b.methods.get(&e.0).map(|m| m.def),
                 _ => None,
             };
-            self.reason = Some(format!("{}: {:?}, call {:?}, coercion {:?}, source {:?}", self.u.prog.def_path(b.def), ex.kind, call.map(|d| self.u.prog.def_path(d)), b.coerce(e.0), source));
+            self.reason = Some(format!("{}: {:?}, call {:?}, coercion {:?}, source {:?}", self.u.prog.def_path(b.def), ex.kind(), call.map(|d| self.u.prog.def_path(d)), b.coerce(e.0), source));
         }
         result
     }
@@ -500,7 +500,7 @@ impl<'a> Ctx<'a> {
     fn eval_raw(&mut self, b: &Body, env: &mut Vec<Option<Vec<u8>>>, e: ExprId) -> Option<Vec<u8>> {
         let t = b.ty(e);
         let file = b.file as usize;
-        let kind = self.u.prog.files[file].ast.expr(e).kind.clone();
+        let kind = self.u.prog.files[file].ast.expr(e).kind();
         match kind {
             ExprKind::Closure(_) => match self.kind(t) {
                 TyKind::Closure(_, _, crate::types::ClosureArgs { tupled_upvars_ty: captures, .. }) if matches!(self.kind(captures), TyKind::Tuple(ref ts) if ts.is_empty()) => Some(Vec::new()),
@@ -517,9 +517,9 @@ impl<'a> Ctx<'a> {
                 if op == UnOp::Neg {
                     if let Some((n, true)) = self.int_of(t) {
                         let literal = crate::lit::strip_paren(&self.u.prog.files[file].ast, x);
-                        if matches!(self.u.prog.files[file].ast.expr(literal).kind, ExprKind::Lit(LitKind::Int)) {
-                            let ex = self.u.prog.files[file].ast.expr(literal);
-                            let text = std::str::from_utf8(self.u.prog.files[file].bytes(ex.lo, ex.hi)).ok()?;
+                        if matches!(self.u.prog.files[file].ast.expr(literal).kind(), ExprKind::Lit(LitKind::Int)) {
+                            let (lo, hi) = self.u.prog.files[file].ast.expr_span(literal);
+                            let text = std::str::from_utf8(self.u.prog.files[file].bytes(lo, hi)).ok()?;
                             let magnitude = crate::const_fold::parse_int_lit(text)?;
                             if magnitude > 1u128 << (n * 8 - 1) { return None; }
                             return Some(store_int(magnitude.wrapping_neg() as i128, n));
@@ -823,7 +823,7 @@ impl<'a> Ctx<'a> {
                 // `while cond { body }` (no label, no `while let`): body blocks without break or
                 // continue (those are outside the subset and end the evaluation)
                 let crate::ast::WhileRow { cond, body, label } = *self.u.prog.files[file].ast.row(row);
-                if label.is_some() || matches!(self.u.prog.files[file].ast.expr(cond).kind, ExprKind::Let(..)) {
+                if label.is_some() || matches!(self.u.prog.files[file].ast.expr(cond).kind(), ExprKind::Let(..)) {
                     return None;
                 }
                 loop {
@@ -947,7 +947,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn owned_local_place(&self, b: &Body, e: ExprId) -> bool {
-        match self.u.prog.files[b.file as usize].ast.expr(e).kind {
+        match self.u.prog.files[b.file as usize].ast.expr(e).kind() {
             ExprKind::Path(_) => matches!(b.res.get(&e.0), Some(Res::Local(_))),
             ExprKind::Paren(x) => self.owned_local_place(b, x),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => b.field_idx.get(&e.0).is_none_or(|f| f.0 == 0) && self.owned_local_place(b, x),
@@ -961,7 +961,7 @@ impl<'a> Ctx<'a> {
     /// derefs stay outside the subset.
     fn borrow(&mut self, b: &Body, env: &mut Vec<Option<Vec<u8>>>, e: ExprId) -> Option<Vec<u8>> {
         if self.owned_local_place(b, e) { return None; }
-        match self.u.prog.files[b.file as usize].ast.expr(e).kind {
+        match self.u.prog.files[b.file as usize].ast.expr(e).kind() {
             ExprKind::Paren(x) => return self.borrow(b, env, x),
             ExprKind::Unary(UnOp::Deref, x) if matches!(self.kind(b.ty(x)), TyKind::Ref(..)) => return self.eval(b, env, x),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
@@ -1027,7 +1027,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn local_place(&mut self, b: &Body, env: &mut Vec<Option<Vec<u8>>>, e: ExprId) -> Option<(usize, usize)> {
-        match self.u.prog.files[b.file as usize].ast.expr(e).kind {
+        match self.u.prog.files[b.file as usize].ast.expr(e).kind() {
             ExprKind::Paren(x) => self.local_place(b, env, x),
             ExprKind::Path(_) => match b.res.get(&e.0) {
                 Some(Res::Local(li)) => Some((*li as usize, 0)),
@@ -1077,30 +1077,30 @@ impl<'a> Ctx<'a> {
         let (ul, base, field) = (*b.pat_local.get(&up.0)?, *b.pat_local.get(&bp.0)?, *b.pat_local.get(&fp.0)?);
         let TyKind::Adt(mu, _, _) = self.kind(b.ty(*ui)) else { return None };
         if self.u.tcx.lang_items.get(crate::lang_items::LangItem::MaybeUninit) != Some(mu) { return None; }
-        let ExprKind::Call(f, args) = ast.expr(*ui).kind else { return None };
+        let ExprKind::Call(f, args) = ast.expr(*ui).kind() else { return None };
         let TyKind::FnDef(d, _, _) = self.kind(b.ty(f)) else { return None };
         if !args.is_empty() || self.u.prog.def(d).krate != self.u.core_crate || self.u.prog.name(d) != "uninit" { return None; }
-        let ExprKind::MethodCall(recv, mrow) = ast.expr(*bi).kind else { return None };
+        let ExprKind::MethodCall(recv, mrow) = ast.expr(*bi).kind() else { return None };
         let args = ast.row(mrow).args;
         let m = b.methods.get(&bi.0)?;
         if !args.is_empty() || b.res.get(&recv.0) != Some(&Res::Local(ul)) || m.derefs != 0 || m.autoref != 1
             || self.u.prog.def(m.def).krate != self.u.core_crate || self.u.prog.name(m.def) != "as_ptr" { return None; }
-        let ExprKind::Unsafe(fb) = ast.expr(*fi).kind else { return None };
+        let ExprKind::Unsafe(fb) = ast.expr(*fi).kind() else { return None };
         let [Stmt::Expr(false, addr)] = ast.stmts(fb) else { return None };
-        let ExprKind::AddrOf(true, false, place) = ast.expr(*addr).kind else { return None };
+        let ExprKind::AddrOf(true, false, place) = ast.expr(*addr).kind() else { return None };
         // The tail is exactly `unsafe { <*const _>::cast::<u8>(field).offset_from_unsigned(base as *const u8) }`.
-        let ExprKind::Unsafe(tb) = ast.expr(*tail).kind else { return None };
+        let ExprKind::Unsafe(tb) = ast.expr(*tail).kind() else { return None };
         let [Stmt::Expr(false, dist)] = ast.stmts(tb) else { return None };
-        let ExprKind::MethodCall(recv, mrow) = ast.expr(*dist).kind else { return None };
+        let ExprKind::MethodCall(recv, mrow) = ast.expr(*dist).kind() else { return None };
         let m = b.methods.get(&dist.0)?;
         if self.u.prog.def(m.def).krate != self.u.core_crate || self.u.prog.name(m.def) != "offset_from_unsigned" { return None; }
         let [origin] = ast.list(ast.row(mrow).args) else { return None };
-        let ExprKind::Call(cast, cargs) = ast.expr(recv).kind else { return None };
+        let ExprKind::Call(cast, cargs) = ast.expr(recv).kind() else { return None };
         let TyKind::FnDef(cd, _, _) = self.kind(b.ty(cast)) else { return None };
         if self.u.prog.def(cd).krate != self.u.core_crate || self.u.prog.name(cd) != "cast" { return None; }
         let [fv] = ast.list(cargs) else { return None };
         if b.res.get(&fv.0) != Some(&Res::Local(field)) { return None; }
-        let ExprKind::Cast(value, _) = ast.expr(*origin).kind else { return None };
+        let ExprKind::Cast(value, _) = ast.expr(*origin).kind() else { return None };
         if b.res.get(&value.0) != Some(&Res::Local(base)) { return None; }
         for e in [recv, *origin] {
             if !matches!(self.kind(b.ty(e)), TyKind::Ptr(false, p) if matches!(self.kind(p), TyKind::Int(crate::program::Prim::U8))) { return None; }
@@ -1110,7 +1110,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn place_offset(&mut self, b: &Body, e: ExprId, base: u32) -> Option<u32> {
-        let kind = self.u.prog.files[b.file as usize].ast.expr(e).kind;
+        let kind = self.u.prog.files[b.file as usize].ast.expr(e).kind();
         let (x, fi) = match kind {
             ExprKind::Paren(x) => return self.place_offset(b, x, base),
             ExprKind::Unary(UnOp::Deref, x) if b.res.get(&x.0) == Some(&Res::Local(base)) => return Some(0),
@@ -1150,8 +1150,8 @@ impl<'a> Ctx<'a> {
 
     fn lit(&mut self, b: &Body, e: ExprId, k: LitKind, t: TyId) -> Option<Vec<u8>> {
         let file = b.file as usize;
-        let ex = self.u.prog.files[file].ast.expr(e);
-        let text = std::str::from_utf8(self.u.prog.files[file].bytes(ex.lo, ex.hi)).ok()?.to_string();
+        let (lo, hi) = self.u.prog.files[file].ast.expr_span(e);
+        let text = std::str::from_utf8(self.u.prog.files[file].bytes(lo, hi)).ok()?.to_string();
         match k {
             LitKind::Int | LitKind::Float => match self.kind(t) {
                 TyKind::Float(p) => {
@@ -1316,7 +1316,7 @@ impl<'a> Ctx<'a> {
         }
         let ast = &self.u.prog.files[b.file as usize].ast;
         let x = crate::lit::strip_paren(ast, x);
-        if !matches!(ast.expr(x).kind, ExprKind::Path(_)) {
+        if !matches!(ast.expr(x).kind(), ExprKind::Path(_)) {
             return None;
         }
         let Some(&Res::Def(d)) = b.res.get(&x.0) else { return None };

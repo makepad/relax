@@ -35,8 +35,8 @@ impl<'a> Lcx<'a> {
                 if mexprs.len() > 1 {
                     self.lower_fmt(e, &mexprs[1..]);
                 } else {
-                    let ce = ast.expr(c);
-                    let msg = format!("assertion failed: {}", self.src_text(ce.lo, ce.hi));
+                    let (lo, hi) = ast.expr_span(c);
+                    let msg = format!("assertion failed: {}", self.src_text(lo, hi));
                     self.fmt_lit(&msg);
                 }
                 self.panic_here("");
@@ -284,8 +284,8 @@ impl<'a> Lcx<'a> {
         }
         let ast = self.ast();
         let fe = ast.expr(exprs[0]);
-        let text = self.src_text(fe.lo, fe.hi);
-        if !matches!(fe.kind, ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr)) {
+        let text = self.src_text(fe.lo, ast.expr_hi(exprs[0]));
+        if !matches!(fe.kind(), ExprKind::Lit(LitKind::Str) | ExprKind::Lit(LitKind::RawStr)) {
             // panic!(value) with a non-literal (2018 style): format it with Display
             let t = self.body_ty(exprs[0]);
             let v = self.lower_expr(exprs[0]);

@@ -2609,14 +2609,14 @@ impl Tcx {
         let expr = pf.ast.expr(e);
         // rustc_ast_lowering/src/lib.rs:3005-3013: one block unwrap,
         // not recursive evaluation of arbitrary generic const expressions.
-        let unwrapped = match expr.kind {
+        let unwrapped = match expr.kind() {
             ast::ExprKind::Block(block, l) if l.is_none() => match pf.ast.stmts(block) {
                 [ast::Stmt::Expr(false, inner)] => *inner,
                 _ => e,
             },
             _ => e,
         };
-        if let ast::ExprKind::Path(p) = pf.ast.expr(unwrapped).kind {
+        if let ast::ExprKind::Path(p) = pf.ast.expr(unwrapped).kind() {
             if p.no_qself() && !p.global() && p.segs.len() == 1 {
                 let name = prog.syms.get(pf.seg_text(pf.ast.segs(p.segs)[0]));
                 for &(index, _, _) in &env.consts {
@@ -2630,7 +2630,7 @@ impl Tcx {
         // before evaluating the anonymous body; query inputs cannot contain inference.
         let expected_ty = if self.tys.has_infer(expected_ty) || self.tys.flags(expected_ty).intersects(crate::types::TypeFlags::HAS_TY_PARAM) { self.tys.error } else { expected_ty };
         let def_id = *prog.node_id_to_def_id.get(&(file, relax_front::def_collector::NodeId::AnonConst(e)))
-            .unwrap_or_else(|| panic!("uncollected anonymous constant in {} at {}: {:?}", prog.file_paths[file as usize], expr.lo, expr.kind));
+            .unwrap_or_else(|| panic!("uncollected anonymous constant in {} at {}: {:?}", prog.file_paths[file as usize], expr.lo, expr.kind()));
         // feed_anon_const_type (front-bck H5): a re-lowering whose expected type holds
         // inference/params (replaced by the error type above) never replaces the fed type.
         // A real type still replaces it: a live edit can change the parameter's type.
@@ -2642,14 +2642,14 @@ impl Tcx {
         // deny-by-default overflowing_literals lint runs on the anon const's own typeck: check.rs
         // body_anon_consts, signature_anon_consts). Anything else is
         // the anon const, whose typeck reports the mismatch (`Foo<3u16>` for a u8 parameter).
-        let (literal, neg) = match pf.ast.expr(unwrapped).kind {
-            ast::ExprKind::Unary(ast::UnOp::Neg, inner) if matches!(pf.ast.expr(inner).kind, ast::ExprKind::Lit(ast::LitKind::Int)) => (Some(inner), true),
+        let (literal, neg) = match pf.ast.expr(unwrapped).kind() {
+            ast::ExprKind::Unary(ast::UnOp::Neg, inner) if matches!(pf.ast.expr(inner).kind(), ast::ExprKind::Lit(ast::LitKind::Int)) => (Some(inner), true),
             ast::ExprKind::Lit(ast::LitKind::Int) => (Some(unwrapped), false),
             _ => (None, false),
         };
         if let (Some(literal), TyKind::Int(prim)) = (literal, self.tys.kind(expected_ty)) {
-            let le = pf.ast.expr(literal);
-            let text = std::str::from_utf8(pf.bytes(le.lo, le.hi)).unwrap_or("");
+            let (lo, hi) = pf.ast.expr_span(literal);
+            let text = std::str::from_utf8(pf.bytes(lo, hi)).unwrap_or("");
             let (bytes, signed) = self.tys.int_info(*prim);
             let matches = match crate::const_fold::int_suffix(text) {
                 None => signed || !neg,
@@ -4634,7 +4634,7 @@ impl<'p> EvalCx<'p> {
 /// `_` (also parenthesized) as an array length / repeat count: inferred (rustc
 /// generic_arg_infer, stable since 1.89).
 pub fn is_infer_len(ast: &crate::ast::Ast, n: crate::ast::ExprId) -> bool {
-    match &ast.expr(n).kind {
+    match &ast.expr(n).kind() {
         crate::ast::ExprKind::Underscore => true,
         crate::ast::ExprKind::Paren(x) => is_infer_len(ast, *x),
         _ => false,

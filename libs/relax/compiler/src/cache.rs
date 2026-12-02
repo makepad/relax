@@ -7894,8 +7894,7 @@ fn closure_text_fp(u: &Unit, file: u32, expr: u32) -> Option<u64> {
         if !pf.ast.has_expr(x) {
             return None;
         }
-        let x = pf.ast.expr(x);
-        (x.lo, x.hi)
+        pf.ast.expr_span(x)
     };
     let at = pf.source_span(lo);
     let mut h = Sip128::new();
@@ -7925,10 +7924,10 @@ fn closure_text_only_fp(u: &Unit, file: u32, expr: u32) -> Option<u64> {
     if !pf.ast.has_expr(x) {
         return None;
     }
-    let x = pf.ast.expr(x);
+    let (lo, hi) = pf.ast.expr_span(x);
     let mut h = Sip128::new();
     h.str("closure-text");
-    h.write(pf.bytes(x.lo, x.hi));
+    h.write(pf.bytes(lo, hi));
     Some(h.finish128() as u64)
 }
 

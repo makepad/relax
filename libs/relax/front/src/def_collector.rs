@@ -689,11 +689,11 @@ impl DefCollector<'_> {
     }
     fn is_potential_trivial_const_arg(&self, e: ExprId) -> bool {
         // rustc_ast/src/ast.rs:1420-1442: exactly one brace layer.
-        let e = match self.ast.expr(e).kind {
+        let e = match self.ast.expr(e).kind() {
             ExprKind::Block(b, l) if l.is_none() => match self.ast.stmts(b) { [Stmt::Expr(false, e)] => *e, _ => e },
             _ => e,
         };
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Path(p) => p.no_qself() && !p.global() && p.segs.len() == 1 && self.ast.gargs(self.ast.seg_args(self.ast.segs(p.segs)[0])).is_none(),
             _ => false,
         }
@@ -771,7 +771,7 @@ impl DefCollector<'_> {
     }
     fn visit_expr(&mut self, e: ExprId) {
         if self.checking_defs && self.creates_defs { return; }
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Repeat(v, n) => {
                 self.visit_expr(v);
                 let reason = if self.is_potential_trivial_const_arg(n) { None } else { Some(ConstRestriction::NonTrivial) };
@@ -872,7 +872,7 @@ impl DefCollector<'_> {
 
     /// The name lower_legacy_call looks up for a call of `callee`, if it gets that far.
     fn note_call_name(&mut self, callee: ExprId) {
-        let ExprKind::Path(path) = self.ast.expr(callee).kind else { return; };
+        let ExprKind::Path(path) = self.ast.expr(callee).kind() else { return; };
         if !path.no_qself() { return; }
         let Some(last) = self.ast.segs(path.segs).last() else { return; };
         if self.ast.gargs(self.ast.seg_args(*last)).is_some() { return; }
@@ -884,7 +884,7 @@ impl DefCollector<'_> {
 
     fn lower_legacy_call(&mut self, call: ExprId, callee: ExprId, args: List<ExprId>) {
         if self.legacy_calls.contains_key(&call) { return; }
-        let ExprKind::Path(path) = self.ast.expr(callee).kind else { return; };
+        let ExprKind::Path(path) = self.ast.expr(callee).kind() else { return; };
         if !path.no_qself() { return; }
         let segments = self.ast.segs(path.segs);
         let Some(last) = segments.last() else { return; };
@@ -1246,7 +1246,7 @@ mod round45_tests {
         let (&call, split) = b_result.calls.iter().next().unwrap();
         assert!(prog.legacy_const_call(b, new, call).is_some());
         let e = prog.files[new as usize].ast.expr(split.const_args[0]);
-        assert_eq!(prog.files[new as usize].bytes(e.lo, e.hi), b"4");
+        assert_eq!(prog.files[new as usize].bytes(e.lo, prog.files[new as usize].ast.expr_hi(split.const_args[0])), b"4");
         assert_eq!(prog.node_id_to_def_id[&(new, NodeId::AnonConst(split.const_args[0]))], b_child);
         assert_eq!(crate::crate_image::encode(&prog.impl_trait_in_trait_data), rpitit);
         assert_eq!(crate::crate_image::encode(&prog.associated_types_for_impl_traits), associated);

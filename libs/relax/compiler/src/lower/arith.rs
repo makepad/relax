@@ -617,7 +617,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn lower_wide(&mut self, e: ExprId, t: TyId) -> Val {
         let ast = self.ast();
         let ex = ast.expr(e);
-        match &ex.kind {
+        match &ex.kind() {
             ExprKind::Binary(op, a, b) if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) => {
                 let at = self.body_ty(*a);
                 // `&a < &b`: the referenced integers' sign (the loads go through the references)
@@ -1013,7 +1013,7 @@ impl<'a> Lcx<'a> {
         let mut negated = false;
         loop {
             let ex = self.ast().expr(expr);
-            match ex.kind {
+            match ex.kind() {
                 ExprKind::Paren(inner) => expr = inner,
                 ExprKind::Unary(UnOp::Neg, inner) if signed && !negated => {
                     negated = true;
@@ -1028,7 +1028,7 @@ impl<'a> Lcx<'a> {
                     return if signed { it.signed || it.bits < 64 } else { !it.signed };
                 }
                 ExprKind::Lit(LitKind::Int) => {
-                    let Some(v) = crate::const_fold::parse_int_lit(&self.src_text(ex.lo, ex.hi)) else { return false };
+                    let Some(v) = crate::const_fold::parse_int_lit(&self.src_text(ex.lo, self.ast().expr_hi(expr))) else { return false };
                     return if negated { v <= 1u128 << 63 } else if signed { v <= i64::MAX as u128 } else { v <= u64::MAX as u128 };
                 }
                 _ => return false,
@@ -1070,7 +1070,7 @@ impl<'a> Lcx<'a> {
 
     pub(super) fn negated_literal(&self, mut expr: ExprId) -> bool {
         loop {
-            match self.ast().expr(expr).kind {
+            match self.ast().expr(expr).kind() {
                 ExprKind::Paren(inner) => expr = inner,
                 ExprKind::Lit(LitKind::Int) => return true,
                 _ => return false,
@@ -1168,7 +1168,7 @@ impl<'a> Lcx<'a> {
     /// `variant_cast_discr` of a cast's operand that is a path (in parentheses or not).
     pub(super) fn variant_path_discr(&self, x: ExprId) -> Option<(Option<DefId>, u32, TyId)> {
         let x = strip_paren(self.ast(), x);
-        if !matches!(self.ast().expr(x).kind, ExprKind::Path(..)) {
+        if !matches!(self.ast().expr(x).kind(), ExprKind::Path(..)) {
             return None;
         }
         let Some(&Res::Def(d)) = self.b.res.get(&x.0) else { return None };

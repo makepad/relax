@@ -230,12 +230,12 @@ impl<'a> Lcx<'a> {
     /// rustc_ty_utils/src/abi.rs:61-73: the closure receiver precedes its inputs.
     pub fn lower_closure_body(&mut self, ce: u32) {
         let ast = self.ast();
-        if ce & crate::tcx::ASYNC_FN_BODY != 0 || matches!(ast.expr(ExprId(ce)).kind, ExprKind::Async(..)) {
+        if ce & crate::tcx::ASYNC_FN_BODY != 0 || matches!(ast.expr(ExprId(ce)).kind(), ExprKind::Async(..)) {
             self.scan_addr_taken();
             return self.lower_coroutine_body(ce);
         }
         self.scan_addr_taken();
-        let (params, body) = match &ast.expr(ExprId(ce)).kind {
+        let (params, body) = match &ast.expr(ExprId(ce)).kind() {
             ExprKind::Closure(row) => {
                 let r = ast.row(*row);
                 // a closure checks as the crate it is written in unless it is marked itself
@@ -439,7 +439,7 @@ impl<'a> Lcx<'a> {
         let body = if ce & crate::tcx::ASYNC_FN_BODY != 0 {
             BlockId(ce & !crate::tcx::ASYNC_FN_BODY)
         } else {
-            match &ast.expr(ExprId(ce)).kind {
+            match &ast.expr(ExprId(ce)).kind() {
                 ExprKind::Async(_, b) => *b,
                 _ => return,
             }
@@ -1001,7 +1001,7 @@ impl<'a> Lcx<'a> {
                     if let Some(e) = &init.get() {
                         if !plain_move && self.is_place_expr(*e) {
                             let mut x = *e;
-                            while let ExprKind::Paren(y) = ast.expr(x).kind { x = y; }
+                            while let ExprKind::Paren(y) = ast.expr(x).kind() { x = y; }
                             scrut_read = Some(x);
                             if self.pat_moves_droppable(*pat) {
                                 if let Some(msg) = self.illegal_move(x) {

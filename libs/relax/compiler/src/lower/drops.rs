@@ -221,7 +221,7 @@ impl<'a> Lcx<'a> {
     /// `local.f.g` (struct / tuple fields, no dereference) as (local, [(0, field)..]).
     pub(super) fn field_move_path(&self, e: ExprId) -> Option<(u32, Vec<(u32, u32)>)> {
         let ast = self.ast();
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::Paren(x) => self.field_move_path(*x),
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
                 Some(Res::Local(li)) if !self.foreign[*li as usize] => Some((*li, Vec::new())),
@@ -271,7 +271,7 @@ impl<'a> Lcx<'a> {
         let ast = self.ast();
         // as rustc's diagnostics print a type (`Vec<String>` for `Vec<String, Global>`)
         let ts = |l: &Self, t: TyId| crate::typeck::ty_to_diag_string(&l.u.prog, &l.u.tcx, t);
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::Paren(x) => self.illegal_move(*x),
             ExprKind::Path(_) => match self.b.res.get(&e.0).copied() {
                 Some(Res::Local(li)) if self.foreign[li as usize] && !self.capture_flag.contains_key(&li) => Some(self.illegal_capture_move(li)),
@@ -934,7 +934,7 @@ impl<'a> Lcx<'a> {
     /// constructor calls, casts, parens, block tails, if branches and match arms.
     pub(super) fn collect_extending(&self, e: ExprId, out: &mut Vec<u32>, super_lets: &mut Vec<u32>) {
         let ast = self.ast();
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::AddrOf(_, _, x) => {
                 let x = strip_paren(ast, *x);
                 out.push(x.0);
@@ -996,7 +996,7 @@ impl<'a> Lcx<'a> {
     /// expression also has an extended temporary scope."): `let s = &vec![1, 2][..];`
     pub(super) fn extend_place_operands(&self, e: ExprId, out: &mut Vec<u32>) {
         let ast = self.ast();
-        let base = match &ast.expr(e).kind {
+        let base = match &ast.expr(e).kind() {
             ExprKind::Index(b, _) | ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Unary(UnOp::Deref, b) | ExprKind::AddrOf(_, _, b) => *b,
             _ => return,
         };
@@ -1038,7 +1038,7 @@ impl<'a> Lcx<'a> {
 
     /// Root local of a place expression (for partial moves).
     pub(super) fn place_root_local(&self, e: ExprId) -> Option<u32> {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
                 Some(Res::Local(li)) => Some(*li),
                 _ => None,
@@ -1185,7 +1185,7 @@ impl<'a> Lcx<'a> {
     pub(super) fn may_exit(&self, e: ExprId) -> bool {
         let ex = self.ast().expr(e);
         let src = &self.u.prog.files[self.b.file as usize].src;
-        let (lo, hi) = (ex.lo as usize, (ex.hi as usize).min(src.len()));
+        let (lo, hi) = (ex.lo as usize, (self.ast().expr_hi(e) as usize).min(src.len()));
         if lo >= hi {
             return false;
         }
@@ -1205,7 +1205,7 @@ impl<'a> Lcx<'a> {
         }
         let ex = self.ast().expr(e);
         let src = &self.u.prog.files[self.b.file as usize].src;
-        let (lo, hi) = (ex.lo as usize, (ex.hi as usize).min(src.len()));
+        let (lo, hi) = (ex.lo as usize, (self.ast().expr_hi(e) as usize).min(src.len()));
         lo < hi && src[lo..hi].iter().any(|c| matches!(c, b'(' | b'[' | b'!'))
     }
 

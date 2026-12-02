@@ -393,7 +393,7 @@ pub fn fn_spans_line(u: &crate::jit::Unit, id: u32, line: u32) -> bool {
             crate::jit::FnKey::Closure(file, e, _) => {
                 let Some(pf) = u.prog.files.get(*file as usize) else { return false };
                 let x = pf.ast.expr(crate::ast::ExprId(*e));
-                let (lo, hi) = (pf.line_col(x.lo).0 as u32, pf.line_col(x.hi).0 as u32);
+                let (lo, hi) = (pf.line_col(x.lo).0 as u32, pf.line_col(pf.ast.expr_hi(crate::ast::ExprId(*e))).0 as u32);
                 return lo <= line && line <= hi;
             }
             crate::jit::FnKey::Inst(..) => return matches!(super::codever::fn_lines(u, id), Some((_, lo, hi)) if lo <= line && line <= hi),

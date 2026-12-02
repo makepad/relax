@@ -454,7 +454,7 @@ impl<'a> Lcx<'a> {
             let b = body.ok_or("a naked fn needs a body")?;
             let stmts = ast.list(ast.block(b).stmts());
             let [Stmt::Expr(_, e)] = stmts else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
-            let ExprKind::Mac(m) = &ast.expr(*e).kind else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
+            let ExprKind::Mac(m) = &ast.expr(*e).kind() else { return Err("the body of a naked function must be a single `naked_asm!` invocation".to_string()) };
             let m = ast.row(*m);
             let name = ast.segs(m.path.segs).last().map(|s| self.ident_text(ast.seg_name(*s))).unwrap_or("");
             if name != "naked_asm" || m.args == NO_MAC_ARGS {
@@ -492,8 +492,8 @@ impl<'a> Lcx<'a> {
         let templates: Vec<String> = mexprs[..spec.templates as usize]
             .iter()
             .map(|&e| {
-                let ex = ast.expr(e);
-                crate::lit::unescape_str(&self.src_text(ex.lo, ex.hi))
+                let (lo, hi) = ast.expr_span(e);
+                crate::lit::unescape_str(&self.src_text(lo, hi))
             })
             .collect();
         if spec.options & ASM_CLOBBER_UNKNOWN != 0 {

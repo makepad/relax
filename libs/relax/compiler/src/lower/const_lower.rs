@@ -38,7 +38,7 @@ impl<'a> Lcx<'a> {
             return true;
         }
         let ast = self.ast();
-        match ast.expr(e).kind.clone() {
+        match ast.expr(e).kind() {
             ExprKind::Paren(x) => self.value_unqualified(x),
             ExprKind::Array(v) | ExprKind::Tuple(v) => ast.list(v).iter().all(|x| self.value_unqualified(*x)),
             // (qualifs.rs in_rvalue: a repeat is qualified by its operand)
@@ -78,7 +78,7 @@ impl<'a> Lcx<'a> {
             return self.const_promotable(e);
         }
         let ast = self.ast();
-        match ast.expr(e).kind.clone() {
+        match ast.expr(e).kind() {
             ExprKind::Lit(_) => true,
             ExprKind::Paren(x) => self.promotable(x),
             ExprKind::Unary(UnOp::Neg | UnOp::Not, x) => self.promotable(x) && !self.b.binops.contains_key(&e.0),
@@ -188,7 +188,7 @@ impl<'a> Lcx<'a> {
         // which is immutable (rustc interns it; const_val copies out of it for every by-value
         // use). Not a writable static refilled with a copy of it at every evaluation.
         let xs = strip_paren(self.ast(), x);
-        if shared && matches!(self.ast().expr(xs).kind, ExprKind::Path(_)) && self.layout(xt).size > 0
+        if shared && matches!(self.ast().expr(xs).kind(), ExprKind::Path(_)) && self.layout(xt).size > 0
             && (self.u.tcx.is_freeze(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), xt) || self.const_promotable(xs)) {
             if let Some(Res::Def(d)) = self.b.res.get(&xs.0).copied() {
                 if matches!(self.u.prog.def(d).kind, DefKind::Const | DefKind::AssocConst) {
@@ -396,8 +396,8 @@ impl<'a> Lcx<'a> {
     }
 
     pub(super) fn lower_lit(&mut self, e: ExprId, k: LitKind, t: TyId) -> Val {
-        let ex = self.ast().expr(e);
-        let text = self.src_text(ex.lo, ex.hi);
+        let (lo, hi) = self.ast().expr_span(e);
+        let text = self.src_text(lo, hi);
         match k {
             LitKind::Int | LitKind::Float => match self.kind(t) {
                 TyKind::Float(p) => {

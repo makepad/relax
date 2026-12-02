@@ -276,7 +276,7 @@ fn sandbox_syntax(prog: &crate::program::Program, krate: u32) -> Vec<String> {
             }
         }
         for e in trees.iter().flat_map(|t| &t.exprs) {
-            match &e.kind {
+            match &e.kind() {
                 ExprKind::Unsafe(_) => out.push(format!("{}: `unsafe` is not allowed in a sandboxed module -- use safe code and the host's API", at(f, e.lo))),
                 ExprKind::Mac(m) if ast.row(*m).args != crate::ast::NO_MAC_ARGS && ast.mac_arg(ast.row(*m).args).asm.is_some() => {
                     out.push(format!("{}: `asm!` is not allowed in a sandboxed module", at(f, e.lo)))

@@ -6096,7 +6096,7 @@ pub fn blocks_in_item_signature(ast: &Ast, kind: &ItemKind, out: &mut Vec<BlockI
 
 /// Blocks directly reachable from an expression (not through nested blocks' statements).
 pub fn blocks_in_expr(ast: &Ast, e: ExprId, out: &mut Vec<BlockId>) {
-    match &ast.expr(e).kind {
+    match &ast.expr(e).kind() {
         ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::TryBlock(b) | ExprKind::Async(_, b) | ExprKind::ConstBlock(b) | ExprKind::Loop(b, _) => {
             out.push(*b)
         }
@@ -6292,10 +6292,9 @@ pub fn strip_cfg_fields(pf: &mut ParsedFile, cfg: &CfgSet) {
 /// parsed bodies').
 pub fn strip_cfg_nodes(ast: &mut Ast, src: Src, cfg: &CfgSet) {
     for x in ast.exprs.iter_mut() {
-        // match arms and closure params (flat_map_arm / flat_map_param)
-        match &mut x.kind {
-            ExprKind::Match(_, arms) => strip_attrs_list(src, cfg, ast.arms.vec_mut(), ast.base[11], (&ast.attrs, ast.base[21]), arms, |a| a.attrs),
-            _ => {}
+        if let Some(mut arms) = x.match_arms() {
+            strip_attrs_list(src, cfg, ast.arms.vec_mut(), ast.base[11], (&ast.attrs, ast.base[21]), &mut arms, |a| a.attrs);
+            x.set_match_arms(arms);
         }
     }
     for row in ast.closure_exprs.iter_mut() {
@@ -7073,7 +7072,7 @@ pub fn closure_exprs(prog: &Program, owner: DefId) -> Vec<u32> {
 pub fn closure_exprs_at(prog: &Program, file: u32, item: ItemId) -> Vec<u32> {
     let f = &prog.files[file as usize];
     prog.item_expr_ranges(file, item).into_iter().flat_map(|(lo, hi)| lo..hi)
-        .filter(|&i| matches!(f.ast.expr(crate::ast::ExprId(i)).kind, crate::ast::ExprKind::Closure { .. } | crate::ast::ExprKind::Async(..))).collect()
+        .filter(|&i| matches!(f.ast.expr(crate::ast::ExprId(i)).kind(), crate::ast::ExprKind::Closure { .. } | crate::ast::ExprKind::Async(..))).collect()
 }
 
 /// Item def `item` in file version `file`: its item there, current or not. A commit moves the def
@@ -7109,7 +7108,7 @@ pub fn stable_closure_name(prog: &Program, file: u32, e: u32, owner: Option<DefI
             item
         })
         .and_then(|i| closure_exprs_at(prog, file, i).iter().position(|&x| x == e))
-        .unwrap_or_else(|| (0..e).filter(|&i| matches!(f.ast.exprs.get(i as usize).map(|x| &x.kind), Some(crate::ast::ExprKind::Closure { .. }))).count());
+        .unwrap_or_else(|| (0..e).filter(|&i| matches!(f.ast.exprs.get(i as usize).map(|x| x.kind()), Some(crate::ast::ExprKind::Closure { .. }))).count());
     if path.is_empty() {
         format!("{}::{{closure#{}}}", prog.file_paths.get(file as usize).map(|p| p.rsplit('/').next().unwrap_or(p)).unwrap_or("?"), n)
     } else {

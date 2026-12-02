@@ -592,7 +592,7 @@ pub(super) mod tests {
         for i in 0..pf.ast.exprs.len() {
             let id = AstExprId(i as u32);
             let e = pf.ast.expr(id);
-            if let AstKind::Lit(_) = e.kind { lits.push((String::from_utf8_lossy(pf.bytes(e.lo, e.hi)).into_owned(), id)); }
+            if let AstKind::Lit(_) = e.kind() { lits.push((String::from_utf8_lossy(pf.bytes(e.lo, pf.ast.expr_hi(id))).into_owned(), id)); }
         }
         Fx { thir: Thir::default(), lits, builder_parts: (prog, tcx, root, CheckedBody { owner: f, kind: OwnerKind::Function }) }
     }

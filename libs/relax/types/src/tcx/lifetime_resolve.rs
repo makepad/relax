@@ -702,7 +702,7 @@ impl LifetimeResolver<'_> {
         }
     }
     fn visit_expr(&mut self, e: ast::ExprId) {
-        match self.prog.files[self.file as usize].ast.expr(e).kind {
+        match self.prog.files[self.file as usize].ast.expr(e).kind() {
             ast::ExprKind::Repeat(v, n) => { self.visit_expr(v); self.visit_anon_const(n); }
             ast::ExprKind::ConstBlock(b) => {
                 self.visit_block(b);

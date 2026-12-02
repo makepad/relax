@@ -214,7 +214,7 @@ impl<'a> crate::ast_visit::Visitor<'a> for BodyVisitor<'a> {
 
     fn expr(&mut self, e: ExprId) {
         if self.expr_type(e) { return; }
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             // (no duplicate errors for `x = y` and `match x { .. }`)
             ExprKind::Assign(_, rhs) | ExprKind::Match(rhs, _) => if self.expr_type(rhs) { return },
             ExprKind::MethodCall(..) => {

@@ -617,8 +617,7 @@ impl<'a> Parser<'a> {
 
     fn mk_expr(&mut self, kind: ExprKind, lo: u32) -> ExprId {
         let hi = self.prev_hi();
-        self.ast.exprs.push(Expr { kind, lo, hi });
-        ExprId(self.ast.base[0] + self.ast.exprs.len() as u32 - 1)
+        self.ast.push_expr(kind, lo, hi)
     }
     fn mk_pat(&mut self, p: Pat) -> PatId {
         self.ast.pats.push(p);
@@ -2993,6 +2992,7 @@ impl<'a> Parser<'a> {
         self.lift_lit_errs(from);
         self.macros = macros;
         self.ast.exprs.truncate(lens.0);
+        self.ast.expr_hi_overflow.truncate((ends[56] - self.ast.base[56]) as usize);
         self.ast.pats.truncate(lens.1);
         self.ast.tuple_struct_pats.truncate((ends[53] - self.ast.base[53]) as usize);
         self.ast.struct_pats.truncate((ends[54] - self.ast.base[54]) as usize);
@@ -5169,7 +5169,7 @@ impl<'a> Parser<'a> {
                 }
                 // check_let_else_init_bool_expr: a lazy boolean operator is not the whole initializer
                 if self.kind() == T::KwElse {
-                    if let ExprKind::Binary(op @ (BinOp::And | BinOp::Or), ..) = self.ast.expr(e).kind {
+                    if let ExprKind::Binary(op @ (BinOp::And | BinOp::Or), ..) = self.ast.expr(e).kind() {
                         return self.err(if op == BinOp::And { "a `&&` expression cannot be directly assigned in `let...else`" } else { "a `||` expression cannot be directly assigned in `let...else`" });
                     }
                 }
@@ -5410,7 +5410,7 @@ impl<'a> Parser<'a> {
             } else if prec == P_RANGE {
                 let incl = k == T::DotDotEq;
                 // ranges do not chain (`1..2..3`)
-                if matches!(self.ast.expr(lhs).kind, ExprKind::Range(..)) {
+                if matches!(self.ast.expr(lhs).kind(), ExprKind::Range(..)) {
                     self.pos -= 1;
                     return self.err("expected one of `.`, `;`, `?`, `else`, or an operator, found `..`");
                 }
@@ -5435,7 +5435,7 @@ impl<'a> Parser<'a> {
     /// below any other operator is forbidden.
     fn cond_check(&self, e: ExprId, edition_dependent: bool) -> PResult<()> {
         // cheap exit: the condition holds no `let` operator position at all
-        if !matches!(self.ast.expr(e).kind, ExprKind::Let(..) | ExprKind::Binary(..) | ExprKind::Paren(..) | ExprKind::Unary(..) | ExprKind::AddrOf(..)
+        if !matches!(self.ast.expr(e).kind(), ExprKind::Let(..) | ExprKind::Binary(..) | ExprKind::Paren(..) | ExprKind::Unary(..) | ExprKind::AddrOf(..)
             | ExprKind::Range(..) | ExprKind::Cast(..) | ExprKind::Assign(..) | ExprKind::AssignOp(..) | ExprKind::Field(..) | ExprKind::TupleField(..)
             | ExprKind::Try(..) | ExprKind::Await(..) | ExprKind::Index(..) | ExprKind::Call(..) | ExprKind::MethodCall(..) | ExprKind::Tuple(..))
         {
@@ -5453,7 +5453,7 @@ impl<'a> Parser<'a> {
             }
             Ok(())
         };
-        match x.kind {
+        match x.kind() {
             ExprKind::Let(..) => {
                 if forbid == 1 {
                     return Err(PErr { pos: x.lo, msg: "`||` operators are not supported in let chain conditions".into() });

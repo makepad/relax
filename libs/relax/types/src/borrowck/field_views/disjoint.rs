@@ -126,11 +126,11 @@ impl<'a> MirBorrowckCtxt<'a> {
         let trees = std::iter::once(ast).chain(ast.part.get().map(|p| &**p));
         let mut best: Option<Span> = None;
         for t in trees {
-            for i in 0..t.exprs.len() {
-                let e = t.expr(crate::ast::ExprId(t.base[0] + i as u32));
-                if matches!(e.kind, crate::ast::ExprKind::Index(..)) && span.lo <= e.lo && e.hi <= span.hi
-                    && best.map_or(true, |b| e.hi - e.lo > b.hi - b.lo) {
-                    best = Some(Span { file: span.file, lo: e.lo, hi: e.hi });
+            for (i, e) in t.exprs.iter().enumerate() {
+                if !matches!(e.kind(), crate::ast::ExprKind::Index(..)) || e.lo < span.lo { continue; }
+                let hi = t.expr_hi(crate::ast::ExprId(t.base[0] + i as u32));
+                if hi <= span.hi && best.map_or(true, |b| hi.saturating_sub(e.lo) > b.hi.saturating_sub(b.lo)) {
+                    best = Some(Span { file: span.file, lo: e.lo, hi });
                 }
             }
         }

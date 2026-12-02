@@ -660,6 +660,10 @@ const LEN_MASK: u32 = !(GLOBAL_BIT | QSELF_BIT);
 
 impl SegList {
     #[inline]
+    pub(crate) fn raw_n(self) -> u32 { self.n }
+    #[inline]
+    pub(crate) fn from_raw(lo: u32, n: u32) -> Self { Self { lo, n } }
+    #[inline]
     pub fn new(lo: u32, len: u32, global: bool) -> SegList {
         SegList { lo, n: len | if global { GLOBAL_BIT } else { 0 } }
     }
@@ -756,6 +760,10 @@ opt_id!(
 pub struct OptIdent(Ident);
 
 impl OptIdent {
+    #[inline]
+    pub(crate) fn raw(self) -> Ident { self.0 }
+    #[inline]
+    pub(crate) fn from_raw(id: Ident) -> Self { Self(id) }
     pub const NONE: OptIdent = OptIdent(Ident { lo: u32::MAX, hi: u32::MAX });
     #[inline]
     pub fn get(self) -> Option<Ident> {
@@ -1468,11 +1476,48 @@ pub enum BinOp {
     Gt,
 }
 
+impl BinOp {
+    #[inline]
+    fn from_flag(flag: u8) -> Self {
+        match flag {
+            0 => Self::Add,
+            1 => Self::Sub,
+            2 => Self::Mul,
+            3 => Self::Div,
+            4 => Self::Rem,
+            5 => Self::And,
+            6 => Self::Or,
+            7 => Self::BitXor,
+            8 => Self::BitAnd,
+            9 => Self::BitOr,
+            10 => Self::Shl,
+            11 => Self::Shr,
+            12 => Self::Eq,
+            13 => Self::Lt,
+            14 => Self::Le,
+            15 => Self::Ne,
+            16 => Self::Ge,
+            _ => Self::Gt,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,
     Not,
     Deref,
+}
+
+impl UnOp {
+    #[inline]
+    fn from_flag(flag: u8) -> Self {
+        match flag {
+            0 => Self::Neg,
+            1 => Self::Not,
+            _ => Self::Deref,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1486,6 +1531,39 @@ pub enum LitKind {
     Char,
     Byte,
     Bool(bool),
+}
+
+impl LitKind {
+    #[inline]
+    fn flag(self) -> u8 {
+        match self {
+            Self::Int => 0,
+            Self::Float => 1,
+            Self::Str => 2,
+            Self::ByteStr => 3,
+            Self::CStr => 4,
+            Self::RawStr => 5,
+            Self::Char => 6,
+            Self::Byte => 7,
+            Self::Bool(false) => 8,
+            Self::Bool(true) => 9,
+        }
+    }
+    #[inline]
+    fn from_flag(flag: u8) -> Self {
+        match flag {
+            0 => Self::Int,
+            1 => Self::Float,
+            2 => Self::Str,
+            3 => Self::ByteStr,
+            4 => Self::CStr,
+            5 => Self::RawStr,
+            6 => Self::Char,
+            7 => Self::Byte,
+            8 => Self::Bool(false),
+            _ => Self::Bool(true),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1735,16 +1813,144 @@ pub enum ExprKind {
     Box(ExprId),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Expr {
-    pub kind: ExprKind,
-    pub lo: u32,
+/// Absolute end of an expression whose span length cannot be stored inline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct SpanOverflow {
+    pub id: u32,
     pub hi: u32,
 }
 
-// Expr used to be 44 bytes (ExprKind 36); the big, rare payloads live in rows, labels and optional ids are 8 / 4 bytes.
+/// Same-build image layout. Unused payload words and flags are always zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Expr {
+    pub lo: u32,
+    tag: u8,
+    flags: u8,
+    span_len: u16,
+    payload: [u32; 3],
+}
+
+impl Expr {
+    #[inline]
+    fn from_parts(lo: u32, span_len: u16, kind: ExprKind) -> Self {
+        use ExprKind::*;
+        let (tag, flags, payload) = match kind {
+            Lit(k) => (0, k.flag(), [0; 3]),
+            Path(p) => (1, 0, [p.segs.lo, p.segs.raw_n(), p.lo]),
+            Unary(op, e) => (2, op as u8, [e.0, 0, 0]),
+            Binary(op, a, b) => (3, op as u8, [a.0, b.0, 0]),
+            Assign(a, b) => (4, 0, [a.0, b.0, 0]),
+            AssignOp(op, a, b) => (5, op as u8, [a.0, b.0, 0]),
+            Call(f, args) => (6, 0, [f.0, args.lo, args.len]),
+            MethodCall(recv, row) => (7, 0, [recv.0, row.id, 0]),
+            Field(base, name) => (8, 0, [base.0, name.lo, name.hi]),
+            TupleField(base, idx) => (9, 0, [base.0, idx, 0]),
+            Index(a, i) => (10, 0, [a.0, i.0, 0]),
+            AddrOf(raw, mutable, e) => (11, raw as u8 | ((mutable as u8) << 1), [e.0, 0, 0]),
+            Cast(e, ty) => (12, 0, [e.0, ty.0, 0]),
+            Block(b, label) => (13, 0, [b.0, label.raw().lo, label.raw().hi]),
+            Unsafe(b) => (14, 0, [b.0, 0, 0]),
+            Async(mode, b) => (15, mode, [b.0, 0, 0]),
+            ConstBlock(b) => (16, 0, [b.0, 0, 0]),
+            TryBlock(b) => (17, 0, [b.0, 0, 0]),
+            If(c, t, e) => (18, 0, [c.0, t.0, e.0]),
+            Let(p, e) => (19, 0, [p.0, e.0, 0]),
+            Match(s, arms) => (20, 0, [s.0, arms.lo, arms.len]),
+            While(r) => (21, 0, [r.id, 0, 0]),
+            Loop(b, label) => (22, 0, [b.0, label.raw().lo, label.raw().hi]),
+            For(r) => (23, 0, [r.id, 0, 0]),
+            Break(label, v) => (24, 0, [label.raw().lo, label.raw().hi, v.0]),
+            Continue(label) => (25, 0, [label.raw().lo, label.raw().hi, 0]),
+            Return(v) => (26, 0, [v.0, 0, 0]),
+            Closure(r) => (27, 0, [r.id, 0, 0]),
+            Tuple(l) => (28, 0, [l.lo, l.len, 0]),
+            Array(l) => (29, 0, [l.lo, l.len, 0]),
+            Repeat(v, n) => (30, 0, [v.0, n.0, 0]),
+            Struct(r) => (31, 0, [r.id, 0, 0]),
+            Range(a, b, inclusive) => (32, inclusive as u8, [a.0, b.0, 0]),
+            Try(e) => (33, 0, [e.0, 0, 0]),
+            Await(e) => (34, 0, [e.0, 0, 0]),
+            Mac(r) => (35, 0, [r.id, 0, 0]),
+            Paren(e) => (36, 0, [e.0, 0, 0]),
+            Underscore => (37, 0, [0; 3]),
+            Yield(v) => (38, 0, [v.0, 0, 0]),
+            Box(e) => (39, 0, [e.0, 0, 0]),
+        };
+        Self { lo, tag, flags, span_len, payload }
+    }
+
+    #[inline(always)]
+    pub fn kind(&self) -> ExprKind {
+        let [a, b, c] = self.payload;
+        let label = |lo, hi| OptIdent::from_raw(Ident { lo, hi });
+        match self.tag {
+            0 => ExprKind::Lit(LitKind::from_flag(self.flags)),
+            1 => ExprKind::Path(Path { segs: SegList::from_raw(a, b), lo: c }),
+            2 => ExprKind::Unary(UnOp::from_flag(self.flags), ExprId(a)),
+            3 => ExprKind::Binary(BinOp::from_flag(self.flags), ExprId(a), ExprId(b)),
+            4 => ExprKind::Assign(ExprId(a), ExprId(b)),
+            5 => ExprKind::AssignOp(BinOp::from_flag(self.flags), ExprId(a), ExprId(b)),
+            6 => ExprKind::Call(ExprId(a), List::new(b, c)),
+            7 => ExprKind::MethodCall(ExprId(a), Row::new(b)),
+            8 => ExprKind::Field(ExprId(a), Ident { lo: b, hi: c }),
+            9 => ExprKind::TupleField(ExprId(a), b),
+            10 => ExprKind::Index(ExprId(a), ExprId(b)),
+            11 => ExprKind::AddrOf(self.flags & 1 != 0, self.flags & 2 != 0, ExprId(a)),
+            12 => ExprKind::Cast(ExprId(a), TyId(b)),
+            13 => ExprKind::Block(BlockId(a), label(b, c)),
+            14 => ExprKind::Unsafe(BlockId(a)),
+            15 => ExprKind::Async(self.flags, BlockId(a)),
+            16 => ExprKind::ConstBlock(BlockId(a)),
+            17 => ExprKind::TryBlock(BlockId(a)),
+            18 => ExprKind::If(ExprId(a), BlockId(b), OptExprId(c)),
+            19 => ExprKind::Let(PatId(a), ExprId(b)),
+            20 => ExprKind::Match(ExprId(a), List::new(b, c)),
+            21 => ExprKind::While(Row::new(a)),
+            22 => ExprKind::Loop(BlockId(a), label(b, c)),
+            23 => ExprKind::For(Row::new(a)),
+            24 => ExprKind::Break(label(a, b), OptExprId(c)),
+            25 => ExprKind::Continue(label(a, b)),
+            26 => ExprKind::Return(OptExprId(a)),
+            27 => ExprKind::Closure(Row::new(a)),
+            28 => ExprKind::Tuple(List::new(a, b)),
+            29 => ExprKind::Array(List::new(a, b)),
+            30 => ExprKind::Repeat(ExprId(a), ExprId(b)),
+            31 => ExprKind::Struct(Row::new(a)),
+            32 => ExprKind::Range(OptExprId(a), OptExprId(b), self.flags != 0),
+            33 => ExprKind::Try(ExprId(a)),
+            34 => ExprKind::Await(ExprId(a)),
+            35 => ExprKind::Mac(Row::new(a)),
+            36 => ExprKind::Paren(ExprId(a)),
+            37 => ExprKind::Underscore,
+            38 => ExprKind::Yield(OptExprId(a)),
+            39 => ExprKind::Box(ExprId(a)),
+            _ => ExprKind::Underscore,
+        }
+    }
+
+    #[inline]
+    pub fn set_match_arms(&mut self, arms: List<Arm>) {
+        debug_assert_eq!(self.tag, 20);
+        self.payload[1] = arms.lo;
+        self.payload[2] = arms.len;
+    }
+
+    #[inline]
+    pub fn match_arms(&self) -> Option<List<Arm>> {
+        (self.tag == 20).then(|| List::new(self.payload[1], self.payload[2]))
+    }
+
+    #[inline]
+    pub fn inline_hi(&self) -> Option<u32> {
+        (self.span_len != u16::MAX).then(|| self.lo + u32::from(self.span_len))
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<ExprKind>() == 16);
-const _: () = assert!(std::mem::size_of::<Expr>() == 24);
+const _: () = assert!(std::mem::size_of::<Expr>() == 20);
+const _: () = assert!(std::mem::size_of::<SpanOverflow>() == 8);
 
 /// `let pat: ty = init else { else_ };`
 #[derive(Clone, Copy)]
@@ -2098,7 +2304,7 @@ const _: () = assert!(std::mem::size_of::<StructRow>() == 24);
 const _: () = assert!(std::mem::size_of::<ImplItem>() == 44);
 
 /// Number of id ranges a tree has (Ast::base / Ast::ends).
-pub const ARENAS: usize = 56;
+pub const ARENAS: usize = 57;
 
 /// The features whose syntax the parser records in `Ast::gated_syntax`.
 pub const GATED_SYNTAX: &[&str] = &["default_field_values", "async_trait_bounds", "stmt_expr_attributes", "closure_track_caller", "coroutines"];
@@ -2215,6 +2421,8 @@ pub struct Ast {
     pub tuple_struct_pats: crate::arena::Arena<TupleStructPatRow>,
     pub struct_pats: crate::arena::Arena<StructPatRow>,
     pub path_seg_overflow: crate::arena::Arena<PathSegOverflow>,
+    /// Sorted by the global expression id, including in deferred bodies.
+    pub expr_hi_overflow: crate::arena::Arena<SpanOverflow>,
     /// lint-level attributes (`#[allow(..)]` ..) of expression statements: cfg stripping drops the
     /// statement wrapper, this keeps the attributes for the lint passes (expression -> attributes)
     pub stmt_attrs: crate::arena::Arena<AttrsStmt>,
@@ -2231,6 +2439,49 @@ pub struct Ast {
 }
 
 impl Ast {
+    #[inline]
+    pub fn push_expr(&mut self, kind: ExprKind, lo: u32, hi: u32) -> ExprId {
+        let id = ExprId(self.base[0] + self.exprs.len() as u32);
+        let span_len = match hi.checked_sub(lo) {
+            Some(d) if d < u32::from(u16::MAX) => d as u16,
+            _ => {
+                self.push_expr_hi_overflow(id.0, hi);
+                u16::MAX
+            }
+        };
+        self.exprs.push(Expr::from_parts(lo, span_len, kind));
+        id
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_expr_hi_overflow(&mut self, id: u32, hi: u32) {
+        self.expr_hi_overflow.push(SpanOverflow { id, hi });
+    }
+
+    #[inline]
+    pub fn expr_hi(&self, id: ExprId) -> u32 {
+        self.expr(id).inline_hi().unwrap_or_else(|| self.expr_hi_overflow_lookup(id))
+    }
+
+    #[inline]
+    pub fn expr_span(&self, id: ExprId) -> (u32, u32) {
+        let e = self.expr(id);
+        (e.lo, e.inline_hi().unwrap_or_else(|| self.expr_hi_overflow_lookup(id)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expr_hi_overflow_lookup(&self, id: ExprId) -> u32 {
+        if (id.0.wrapping_sub(self.base[0]) as usize) < self.exprs.len() {
+            let i = self.expr_hi_overflow.binary_search_by_key(&id.0, |row| row.id)
+                .expect("expression with overflow length missing its span");
+            self.expr_hi_overflow[i].hi
+        } else {
+            self.part_or_panic("expr_hi_overflow", id.0).expr_hi_overflow_lookup(id)
+        }
+    }
+
     #[inline]
     pub fn expr(&self, id: ExprId) -> &Expr {
         match self.exprs.get(id.0.wrapping_sub(self.base[0]) as usize) {
@@ -2697,6 +2948,7 @@ impl Ast {
             self.base[53] + self.tuple_struct_pats.len() as u32,
             self.base[54] + self.struct_pats.len() as u32,
             self.base[55] + self.path_seg_overflow.len() as u32,
+            self.base[56] + self.expr_hi_overflow.len() as u32,
         ]
     }
     /// Where this tree stands while it is built: a look-ahead parse is undone to it (undo_to).
@@ -2717,7 +2969,7 @@ impl Ast {
             field_defs, variants, use_trees, item_lists, where_preds, method_calls, for_exprs, closure_exprs,
             struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items,
             union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods,
-            vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, path_seg_overflow, stmt_attrs, gated_syntax, base: _, part: _,
+            vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, path_seg_overflow, expr_hi_overflow, stmt_attrs, gated_syntax, base: _, part: _,
         } = self;
         // (the bases name where this tree's ids start; the lazily parsed part is made after the tree)
         exprs.truncate(n[0]);
@@ -2776,6 +3028,7 @@ impl Ast {
         tuple_struct_pats.truncate(n[53]);
         struct_pats.truncate(n[54]);
         path_seg_overflow.truncate(n[55]);
+        expr_hi_overflow.truncate(n[56]);
         root_attrs.truncate(m.root_attrs);
         root_items.truncate(m.root_items);
         stmt_attrs.truncate(m.stmt_attrs);
@@ -2851,6 +3104,7 @@ impl Ast {
         self.tuple_struct_pats.shrink_to_fit();
         self.struct_pats.shrink_to_fit();
         self.path_seg_overflow.shrink_to_fit();
+        self.expr_hi_overflow.shrink_to_fit();
     }
     /// Mutable block (cfg stripping of a tree being built).
     pub fn block_mut(&mut self, id: BlockId) -> &mut Block {
@@ -2878,6 +3132,93 @@ mod tests {
         ($ty:ty, $n:expr, $value:expr) => {
             const _: [u8; $n] = unsafe { std::mem::transmute::<$ty, [u8; $n]>($value) };
         };
+    }
+
+    #[test]
+    fn expr_all_40_variants_round_trip_and_span_overflow() {
+        use ExprKind as K;
+        assert_eq!(std::mem::size_of::<Expr>(), 20);
+        assert_eq!(std::mem::size_of::<SpanOverflow>(), 8);
+        let (a, b) = (ExprId(21), ExprId(32));
+        let block = BlockId(43);
+        let id = Ident { lo: 54, hi: 65 };
+        let label = OptIdent::from(Some(id));
+        let some = OptExprId::from(Some(b));
+        let none = OptExprId::NONE;
+        let list = List::new(76, 87);
+        let path = Path { segs: SegList::new(12, 3, true).with_qself(), lo: 98 };
+        let cases = [
+            K::Lit(LitKind::Int), K::Path(path), K::Unary(UnOp::Neg, a),
+            K::Binary(BinOp::Add, a, b), K::Assign(a, b), K::AssignOp(BinOp::Add, a, b),
+            K::Call(a, list), K::MethodCall(a, Row::new(9)), K::Field(a, id),
+            K::TupleField(b, 5), K::Index(a, b), K::AddrOf(false, false, a),
+            K::Cast(b, TyId(7)), K::Block(block, label), K::Unsafe(block),
+            K::Async(ASYNC_PLAIN, block), K::ConstBlock(block), K::TryBlock(block),
+            K::If(a, block, some), K::Let(PatId(10), b), K::Match(a, List::new(7, 9)),
+            K::While(Row::new(11)), K::Loop(block, OptIdent::NONE), K::For(Row::new(13)),
+            K::Break(label, none), K::Continue(label), K::Return(some),
+            K::Closure(Row::new(15)), K::Tuple(list), K::Array(list), K::Repeat(a, b),
+            K::Struct(Row::new(17)), K::Range(none, some, false), K::Try(a), K::Await(b),
+            K::Mac(Row::new(19)), K::Paren(b), K::Underscore, K::Yield(none), K::Box(a),
+        ];
+        let round_trip = |tag, flags, kind| {
+            let e = Expr::from_parts(300, 11, kind);
+            assert_eq!((e.tag, e.flags), (tag, flags), "{kind:?}");
+            assert_eq!(format!("{:?}", e.kind()), format!("{kind:?}"));
+            assert_eq!(e.inline_hi(), Some(311));
+        };
+        assert_eq!(cases.len(), 40);
+        for (tag, kind) in cases.into_iter().enumerate() { round_trip(tag as u8, 0, kind); }
+        for (i, k) in [LitKind::Int, LitKind::Float, LitKind::Str, LitKind::ByteStr,
+            LitKind::CStr, LitKind::RawStr, LitKind::Char, LitKind::Byte, LitKind::Bool(false),
+            LitKind::Bool(true)].into_iter().enumerate() {
+            round_trip(0, i as u8, K::Lit(k));
+        }
+        for (i, op) in [UnOp::Neg, UnOp::Not, UnOp::Deref].into_iter().enumerate() {
+            round_trip(2, i as u8, K::Unary(op, a));
+        }
+        use BinOp::*;
+        for (i, op) in [Add, Sub, Mul, Div, Rem, And, Or, BitXor, BitAnd, BitOr, Shl, Shr,
+            Eq, Lt, Le, Ne, Ge, Gt].into_iter().enumerate() {
+            round_trip(3, i as u8, K::Binary(op, a, b));
+            round_trip(5, i as u8, K::AssignOp(op, a, b));
+        }
+        for flags in 0..4 { round_trip(11, flags, K::AddrOf(flags & 1 != 0, flags & 2 != 0, a)); }
+        for mode in [ASYNC_PLAIN, ASYNC_MOVE, ASYNC_CLOSURE_BODY] { round_trip(15, mode, K::Async(mode, block)); }
+        round_trip(32, 1, K::Range(some, none, true));
+
+        let mut ast = Ast::default();
+        for len in [0, 65534] {
+            let id = ast.push_expr(K::Underscore, 17, 17 + len);
+            assert_eq!(ast.expr(id).inline_hi(), Some(17 + len));
+            assert_eq!(ast.expr_span(id), (17, 17 + len));
+            assert!(ast.expr(id).match_arms().is_none());
+        }
+        assert!(ast.expr_hi_overflow.is_empty());
+        for (lo, hi) in [(17, 17 + 65535), (17, 1_000_017), (500, 400)] {
+            let id = ast.push_expr(K::Underscore, lo, hi);
+            assert_eq!(ast.expr(id).inline_hi(), None);
+            assert_eq!(ast.expr_span(id), (lo, hi));
+            assert_eq!(ast.expr_hi_overflow.last(), Some(&SpanOverflow { id: id.0, hi }));
+        }
+        let mut part = Ast { base: ast.ends().into(), ..Ast::default() };
+        assert_eq!((part.base[0], part.base[56]), (5, 3));
+        let mark = part.mark();
+        let discarded = part.push_expr(K::Underscore, 0, 70_000);
+        part.undo_to(&mark);
+        assert!(part.expr_hi_overflow.is_empty());
+        let arms = List::new(3, 5);
+        let m = part.push_expr(K::Match(a, arms), 23, 80_123);
+        assert_eq!(discarded, m);
+        let e = &mut part.exprs.vec_mut()[0];
+        assert_eq!(e.match_arms(), Some(arms));
+        let new_arms = List::new(8, 2);
+        e.set_match_arms(new_arms);
+        assert!(matches!(e.kind(), K::Match(scrut, l) if scrut == a && l == new_arms));
+        assert_eq!(e.match_arms(), Some(new_arms));
+        ast.part.set(Box::new(part)).unwrap();
+        assert_eq!(ast.expr_hi(ExprId(4)), 400);
+        assert_eq!(ast.expr_span(m), (23, 80_123));
     }
 
     #[test]

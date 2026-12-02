@@ -3497,14 +3497,14 @@ fn static_self_access(up: *mut Unit, own: &[bool]) -> Vec<String> {
         if !body.errors.is_empty() { continue; }
         let ast = &u.prog.files[body.file as usize].ast;
         let ids: Vec<crate::ast::ExprId> = (0..body.expr_ty.len()).map(|k| crate::ast::ExprId(if k < body.expr_n1 as usize { body.expr_lo + k as u32 } else { body.expr_lo2 + k as u32 - body.expr_n1 })).collect();
-        if ids.iter().any(|e| matches!(ast.expr(*e).kind, ExprKind::Closure(..) | ExprKind::Async(..))) { continue; }
+        if ids.iter().any(|e| matches!(ast.expr(*e).kind(), ExprKind::Closure(..) | ExprKind::Async(..))) { continue; }
         let mut addr_only = std::collections::HashSet::new();
         for e in &ids {
-            if let ExprKind::AddrOf(_, _, x) = ast.expr(*e).kind {
+            if let ExprKind::AddrOf(_, _, x) = ast.expr(*e).kind() {
                 let mut x = x;
                 loop {
                     addr_only.insert(x.0);
-                    match ast.expr(x).kind {
+                    match ast.expr(x).kind() {
                         ExprKind::Paren(y) | ExprKind::Field(y, _) | ExprKind::TupleField(y, _) | ExprKind::Index(y, _) => x = y,
                         _ => break,
                     }
@@ -3513,15 +3513,15 @@ fn static_self_access(up: *mut Unit, own: &[bool]) -> Vec<String> {
         }
         // a write through a place rooted in another static
         for e in &ids {
-            let (ExprKind::Assign(lhs, _) | ExprKind::AssignOp(_, lhs, _)) = ast.expr(*e).kind else { continue };
+            let (ExprKind::Assign(lhs, _) | ExprKind::AssignOp(_, lhs, _)) = ast.expr(*e).kind() else { continue };
             let mut x = lhs;
             loop {
-                match ast.expr(x).kind {
+                match ast.expr(x).kind() {
                     ExprKind::Paren(y) | ExprKind::Field(y, _) | ExprKind::TupleField(y, _) | ExprKind::Index(y, _) | ExprKind::AddrOf(_, _, y) | ExprKind::Unary(crate::ast::UnOp::Deref, y) => x = y,
                     _ => break,
                 }
             }
-            if matches!(ast.expr(x).kind, ExprKind::Path(_)) {
+            if matches!(ast.expr(x).kind(), ExprKind::Path(_)) {
                 if let Some(Res::Def(t)) = body.res.get(&x.0) {
                     if *t != d && u.prog.def(*t).kind == DefKind::Static {
                         out.push(u.prog.record_error(body.file, ast.expr(*e).lo, "typeck", "E0080: modifying a static's initial value from another static's initializer".to_string()));
@@ -3530,7 +3530,7 @@ fn static_self_access(up: *mut Unit, own: &[bool]) -> Vec<String> {
             }
         }
         for e in &ids {
-            if matches!(ast.expr(*e).kind, ExprKind::Path(_)) && !addr_only.contains(&e.0) && matches!(body.res.get(&e.0), Some(Res::Def(t)) if *t == d) {
+            if matches!(ast.expr(*e).kind(), ExprKind::Path(_)) && !addr_only.contains(&e.0) && matches!(body.res.get(&e.0), Some(Res::Def(t)) if *t == d) {
                 out.push(u.prog.record_error(body.file, ast.expr(*e).lo, "typeck", "E0080: encountered static that tried to access itself during initialization".to_string()));
                 break;
             }

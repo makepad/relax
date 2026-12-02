@@ -437,7 +437,7 @@ impl<'a> Lcx<'a> {
         let b = self.b;
         for (k, m) in &b.methods {
             if m.autoref != 0 {
-                match &ast.expr(ExprId(*k)).kind {
+                match &ast.expr(ExprId(*k)).kind() {
                     ExprKind::MethodCall(recv, _) => self.mark_root(*recv),
                     ExprKind::Mac(row) => {
                         let mac = ast.row(*row);
@@ -455,7 +455,7 @@ impl<'a> Lcx<'a> {
         let mut blocks: std::collections::HashSet<u32> = b.body.into_iter().map(|bl| bl.0).collect();
         for i in 0..b.expr_ty.len() {
             let e = b.expr_at(i);
-            let kind = &ast.expr(e).kind;
+            let kind = &ast.expr(e).kind();
             match kind {
                 ExprKind::AddrOf(_, _, x) => self.mark_root(*x),
                 // `a op= b` through an op-assign trait takes `&mut a`
@@ -540,7 +540,7 @@ impl<'a> Lcx<'a> {
 
     pub(super) fn mark_root(&mut self, e: ExprId) {
         let ast = self.ast();
-        match &ast.expr(e).kind {
+        match &ast.expr(e).kind() {
             ExprKind::Path(_) => {
                 if let Some(Res::Local(li)) = self.b.res.get(&e.0) {
                     self.addr_taken[*li as usize] = true;
@@ -811,7 +811,7 @@ impl<'a> Lcx<'a> {
         let ast = self.ast();
         let ex = ast.expr(e);
         let t = self.body_ty(e);
-        match &ex.kind {
+        match &ex.kind() {
             ExprKind::Paren(x) => self.lower_place_scoped(*x, static_temps),
             ExprKind::Path(_) => match self.b.res.get(&e.0).copied() {
                 Some(Res::Local(li)) => {
@@ -930,12 +930,12 @@ impl<'a> Lcx<'a> {
                     let args = self.mono_list(args);
                     // the call's location is the brackets (rustc, issue 114388: `x\n[0]` is at
                     // `[0]`): the `[` between the base and the index operand
-                    let (alo, ilo) = (self.ast().expr(*a).hi, self.ast().expr(*i).lo);
+                    let (alo, ilo) = (self.ast().expr_hi(*a), self.ast().expr(*i).lo);
                     let src = &self.u.prog.files[self.b.file as usize].src;
                     if let Some(k) = (alo..ilo).find(|&k| src.get(k as usize) == Some(&b'[')) {
                         self.pos = k;
                     }
-                    return self.overloaded_index(m, args, pl, pt, *i, t, (ex.lo, ex.hi));
+                    return self.overloaded_index(m, args, pl, pt, *i, t, (ex.lo, ast.expr_hi(e)));
                 }
                 let it = self.body_ty(*i);
                 let iv = self.lower_expr(*i);
@@ -960,7 +960,7 @@ impl<'a> Lcx<'a> {
                     }
                 };
                 self.bounds_check(iv[0], len);
-                self.disjoint_index(ex.lo, ex.hi, iv[0]);
+                self.disjoint_index(ex.lo, ast.expr_hi(e), iv[0]);
                 let el = self.layout(elem);
                 let stride = crate::layout::round_up(el.size, el.align);
                 let s = self.iconst(stride as i64);
@@ -1124,9 +1124,9 @@ impl<'a> Lcx<'a> {
         if via_std {
             if let Some((m, args)) = self.b.std_index.get(&e.0).cloned() {
                 let args = self.mono_list(args);
-                let (lo, hi) = (self.ast().expr(e).lo, self.ast().expr(e).hi);
+                let (lo, hi) = self.ast().expr_span(e);
                 // the call's location is the brackets, as an overloaded index's
-                let (alo, ilo) = (self.ast().expr(a).hi, self.ast().expr(i).lo);
+                let (alo, ilo) = (self.ast().expr_hi(a), self.ast().expr(i).lo);
                 let src = &self.u.prog.files[self.b.file as usize].src;
                 if let Some(k) = (alo..ilo).find(|&k| src.get(k as usize) == Some(&b'[')) {
                     self.pos = k;

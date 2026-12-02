@@ -541,7 +541,7 @@ impl<'a> W<'a> {
     /// `Span::from_expansion` of the node starting at `pos`.
     fn from_exp(&self, pos: u32) -> bool { self.pf.expansion_kind(pos) != ExpnKind::Root }
 
-    fn kind(&self, e: ExprId) -> ExprKind { self.ast.expr(e).kind }
+    fn kind(&self, e: ExprId) -> ExprKind { self.ast.expr(e).kind() }
 
     fn peel_parens(&self, mut e: ExprId) -> ExprId {
         while let ExprKind::Paren(x) = self.kind(e) { e = x; }
@@ -798,7 +798,7 @@ impl<'a> W<'a> {
         }
         let v = *self.ast.expr(value);
         if parens {
-            match v.kind {
+            match v.kind() {
                 ExprKind::Paren(inner) => {
                     if !self.necessary(inner, ctx, followed_by_block)
                         && !self.from_exp(v.lo)
@@ -812,7 +812,7 @@ impl<'a> W<'a> {
                 _ => {}
             }
         } else {
-            match v.kind {
+            match v.kind() {
                 ExprKind::Block(b, label) if label.is_none() => {
                     let blk = *self.ast.block(b);
                     let stmts = self.ast.stmts(b);
@@ -828,9 +828,9 @@ impl<'a> W<'a> {
                     };
                     let ex = self.ast.expr(expr);
                     if !self.necessary(expr, ctx, followed_by_block)
-                        && (ctx != Ctx::AnonConst || (matches!(ex.kind, ExprKind::Lit(_)) && !self.from_exp(ex.lo)))
+                        && (ctx != Ctx::AnonConst || (matches!(ex.kind(), ExprKind::Lit(_)) && !self.from_exp(ex.lo)))
                         && ctx != Ctx::ClosureBody
-                        && !self.pf.bytes(v.lo, v.hi).contains(&b'\n')
+                        && !self.pf.bytes(v.lo, self.ast.expr_hi(value)).contains(&b'\n')
                         && !self.from_exp(v.lo)
                         && !self.from_exp(blk.lo)
                         // braces substituted into a macro_rules body (`Ok($b)` with `$b:block`) are the
@@ -919,7 +919,7 @@ impl<'a> W<'a> {
         let ast = self.ast;
         let ex = *ast.expr(e);
         self.cur = ex.lo;
-        if let ExprKind::Unary(UnOp::Neg, operand) = ex.kind { self.ambiguous_negative_literal(e, ex, operand); }
+        if let ExprKind::Unary(UnOp::Neg, operand) = ex.kind() { self.ambiguous_negative_literal(e, ex, operand); }
         let cast_lt = self.cast_followed_by_lt(e);
         if let Some(t) = cast_lt { self.cast_lt.push(t); }
         self.expr_pre(e, ex);
@@ -932,7 +932,7 @@ impl<'a> W<'a> {
     fn expr_pre(&mut self, e: ExprId, ex: Expr) {
         let ast = self.ast;
         // while_true
-        if let ExprKind::While(r) = ex.kind {
+        if let ExprKind::While(r) = ex.kind() {
             let w = *ast.row(r);
             let c = self.peel_parens(w.cond);
             if matches!(self.kind(c), ExprKind::Lit(LitKind::Bool(true))) && !self.from_exp(ast.expr(w.cond).lo) {
@@ -941,7 +941,7 @@ impl<'a> W<'a> {
         }
         // UnusedParens::check_expr (own part)
         let mut skip_generic_parens = false;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Let(pat, _) => self.pat_parens_in(pat, ex.lo),
             ExprKind::For(r) => self.pat_parens_in(ast.row(r).pat, ex.lo),
             ExprKind::If(cond, _, _) if matches!(self.kind(self.peel_parens(cond)), ExprKind::Let(..)) => {
@@ -957,7 +957,7 @@ impl<'a> W<'a> {
         for parens in [true, false] {
             if parens && skip_generic_parens { continue; }
             let pat_ctx = parens;
-            let (value, ctx, fbb) = match ex.kind {
+            let (value, ctx, fbb) = match ex.kind() {
                 ExprKind::If(cond, _, _) if !matches!(self.kind(cond), ExprKind::Let(..)) || pat_ctx => (cond, Ctx::IfCond, true),
                 ExprKind::While(r) if !matches!(self.kind(ast.row(r).cond), ExprKind::Let(..)) || pat_ctx => (ast.row(r).cond, Ctx::WhileCond, true),
                 ExprKind::For(r) => (ast.row(r).iter, Ctx::ForIterExpr, true),
@@ -991,7 +991,7 @@ impl<'a> W<'a> {
             self.delims(parens, value, ctx, fbb);
         }
         // UnusedBraces: `[x; { 3 }]`
-        if let ExprKind::Repeat(_, len) = ex.kind { self.delims(false, len, Ctx::AnonConst, false); }
+        if let ExprKind::Repeat(_, len) = ex.kind() { self.delims(false, len, Ctx::AnonConst, false); }
         let _ = e;
     }
 
@@ -1005,7 +1005,7 @@ impl<'a> W<'a> {
 
     fn expr_children(&mut self, _e: ExprId, ex: Expr) {
         let ast = self.ast;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(_) | ExprKind::Underscore => {}
             ExprKind::Path(p) => self.path(&p),
             ExprKind::Continue(l) => self.use_label(l),
@@ -1288,13 +1288,13 @@ impl<'a> W<'a> {
     fn stmt_end(&self, s: &Stmt) -> Option<u32> {
         let ast = self.ast;
         match *s {
-            Stmt::Expr(_, e) => Some(ast.expr(e).hi),
-            Stmt::Attrs(r) => Some(ast.expr(ast.row(r).expr).hi),
+            Stmt::Expr(_, e) => Some(ast.expr_hi(e)),
+            Stmt::Attrs(r) => Some(ast.expr_hi(ast.row(r).expr)),
             Stmt::Item(i) => Some(ast.item(i).hi),
             Stmt::Let(r) => {
                 let l = *ast.row(r);
                 if let Some(e) = l.else_.get() { return Some(ast.block(e).hi); }
-                if let Some(x) = l.init.get() { return Some(ast.expr(x).hi); }
+                if let Some(x) = l.init.get() { return Some(ast.expr_hi(x)); }
                 self.pat_start(l.pat)
             }
             Stmt::Empty => None,
@@ -1315,7 +1315,7 @@ impl<'a> W<'a> {
         let Pat::Range(a, b, true) = range else { return false };
         let Some(b) = b.get() else { return false };
         // the tree keeps no mark of the spelling: the text between the endpoints
-        let from = match a.get() { Some(a) => ast.expr(a).hi, None => self.pat_start(p).unwrap_or(fallback) };
+        let from = match a.get() { Some(a) => ast.expr_hi(a), None => self.pat_start(p).unwrap_or(fallback) };
         let to = ast.expr(b).lo;
         if to <= from { return false; }
         let text = self.pf.bytes(from, to);
@@ -2243,7 +2243,7 @@ fn impl_trait_redundant_captures(prog: &Program, tcx: &Tcx, d: DefId) {
                 GenericArgKind::Type(ty) => if let Ty::Path(p) = *ast.ty(ty) {
                     if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
-                GenericArgKind::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind {
+                GenericArgKind::Const(e) => if let ExprKind::Path(p) = ast.expr(e).kind() {
                     if let Some(sg) = ast.segs(p.segs).last() { named.push(pf.seg_text(*sg).to_string()); }
                 },
                 _ => {}

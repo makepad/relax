@@ -364,7 +364,7 @@ impl<'a> TypeWalker<'a> {
             fn ast(&self) -> &'a Ast { self.t.ast }
             fn expr(&mut self, e: ExprId) {
                 let ast = self.t.ast;
-                if let ExprKind::Path(p) = ast.expr(e).kind {
+                if let ExprKind::Path(p) = ast.expr(e).kind() {
                     self.t.path_args(&p);
                     let segs = crate::program::path_segs(self.t.prog, self.t.file, &p);
                     if let Some(&first) = segs.first() {
@@ -556,7 +556,7 @@ impl<'a> BodyRefs<'a> {
     fn self_assign(&mut self, e: ExprId, l: ExprId, r: ExprId) {
         fn same(b: &BodyRefs, l: ExprId, r: ExprId) -> bool {
             let ast = b.ast;
-            match (ast.expr(l).kind, ast.expr(r).kind) {
+            match (ast.expr(l).kind(), ast.expr(r).kind()) {
                 (ExprKind::Path(_), ExprKind::Path(_)) => matches!((b.body.res.get(&l.0), b.body.res.get(&r.0)), (Some(Res::Local(x)), Some(Res::Local(y))) if x == y),
                 (ExprKind::Field(ll, nl), ExprKind::Field(rr, nr)) => {
                     let f = &b.prog.files[b.body.file as usize];
@@ -568,7 +568,7 @@ impl<'a> BodyRefs<'a> {
         }
         let ex = self.ast.expr(e);
         if !same(self, l, r) || self.prog.files[self.body.file as usize].expansion_kind(ex.lo) != crate::parser::ExpnKind::Root { return; }
-        let field = matches!(self.ast.expr(l).kind, ExprKind::Field(..) | ExprKind::TupleField(..));
+        let field = matches!(self.ast.expr(l).kind(), ExprKind::Field(..) | ExprKind::TupleField(..));
         let li = self.body.expr_ix(l);
         let ty = if li < self.body.expr_ty.len() { crate::typeck::ty_to_string(false, self.prog, self.tcx, self.body.expr_ty[li]) } else { "?".to_string() };
         self.notes.push((ex.lo, format!("useless assignment of {} of type `{}` to itself", if field { "field" } else { "variable" }, ty), self.stack.clone()));
@@ -634,7 +634,7 @@ impl<'a> BodyRefs<'a> {
         }
         // through an overloaded dereference (`Pin<&mut S>`, a guard): the struct the body names
         // a field of with this index and name
-        let name = match self.ast.expr(e).kind {
+        let name = match self.ast.expr(e).kind() {
             ExprKind::Field(_, n) => Some(self.prog.files[self.body.file as usize].text(n).to_string()),
             // a tuple field: the body's uses of that index (typeck records them as check_field does)
             _ => None,
@@ -689,8 +689,8 @@ impl<'a> BodyRefs<'a> {
     /// the pattern rustc lowers the assignee to): the ones it names, not `_` or `..`.
     fn assignee_fields(&mut self, a: ExprId) {
         let ast = self.ast;
-        let skip = |x: ExprId| matches!(ast.expr(x).kind, ExprKind::Underscore | ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false));
-        match ast.expr(a).kind {
+        let skip = |x: ExprId| matches!(ast.expr(x).kind(), ExprKind::Underscore | ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false));
+        match ast.expr(a).kind() {
             ExprKind::Paren(x) => self.assignee_fields(x),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
                 for &x in ast.list(xs) { self.assignee_fields(x); }
@@ -700,7 +700,7 @@ impl<'a> BodyRefs<'a> {
                 let (adt, vi) = self.variant_of(d);
                 let Some(nf) = self.tcx.adts.get(&adt).and_then(|ad| ad.variants.get(vi as usize)).map(|v| v.fields.len()) else { return };
                 let list = ast.list(args);
-                let rest = list.iter().position(|x| matches!(ast.expr(*x).kind, ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
+                let rest = list.iter().position(|x| matches!(ast.expr(*x).kind(), ExprKind::Range(OptExprId::NONE, OptExprId::NONE, false)));
                 for (k, &x) in list.iter().enumerate() {
                     if skip(x) { continue; }
                     let idx = match rest { Some(r) if k > r => nf.wrapping_sub(list.len() - k), _ => k };
@@ -853,7 +853,7 @@ impl<'a> Visitor<'a> for BodyRefs<'a> {
     fn expr(&mut self, e: ExprId) {
         let ast = self.ast;
         let ex = *ast.expr(e);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Path(p) => self.path_expr(e, &p),
             ExprKind::MethodCall(_, row) => {
                 let r = *ast.row(row);

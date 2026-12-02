@@ -141,7 +141,7 @@ fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck:
     // Nested bodies before their parents: inner closures (smaller spans) first, the owner last.
     let ast = &prog.files[tb.file as usize].ast;
     let mut nested = closure_children(prog, tcx, tb);
-    let span_of = |b: &CheckedBody| if let BodyKind::Closure(e) = b.kind { let x = ast.expr(e); (x.lo, x.hi) } else { (0, 0) };
+    let span_of = |b: &CheckedBody| if let BodyKind::Closure(e) = b.kind { ast.expr_span(e) } else { (0, 0) };
     nested.sort_by_key(|b| { let (lo, hi) = span_of(b); (hi - lo, lo) });
     let owner_sig = match SignatureRegions::function(tcx, prog, tb.def) {
         Some(sig) => sig,
@@ -237,7 +237,7 @@ fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck:
             None => ClauseOwner::Def(tb.def),
             Some(e) => {
                 let id = ClosureId { file: tb.file, expr: e.0 };
-                if matches!(ast.expr(e).kind, ExprKind::Async(..)) { ClauseOwner::Coroutine(id) } else { ClauseOwner::Closure(id) }
+                if matches!(ast.expr(e).kind(), ExprKind::Async(..)) { ClauseOwner::Coroutine(id) } else { ClauseOwner::Closure(id) }
             }
         };
         prepared.push(Prepared { key, mir, moves, infcx, typeck: Some(typeck), nested: nested_flag, at });

@@ -613,15 +613,15 @@ pub fn check_literals(prog: &Program, tcx: &crate::tcx::Tcx, body: &crate::typec
     for i in 0..n {
         let e = body.expr_at(i);
         if !body.expr_typed.get(i) { continue; }
-        if let ExprKind::Unary(UnOp::Neg, x) = ast.expr(e).kind { negated.insert(x.0, ast.expr(e).lo); }
+        if let ExprKind::Unary(UnOp::Neg, x) = ast.expr(e).kind() { negated.insert(x.0, ast.expr(e).lo); }
     }
     for i in 0..n {
         let e = body.expr_at(i);
         if !body.expr_typed.get(i) { continue; }
         let ex = ast.expr(e);
-        let kind = match ex.kind { ExprKind::Lit(k @ (LitKind::Int | LitKind::Float)) => k, _ => continue };
+        let kind = match ex.kind() { ExprKind::Lit(k @ (LitKind::Int | LitKind::Float)) => k, _ => continue };
         let t = body.expr_ty[i];
-        let text = std::str::from_utf8(pf.bytes(ex.lo, ex.hi)).unwrap_or("");
+        let text = std::str::from_utf8(pf.bytes(ex.lo, ast.expr_hi(e))).unwrap_or("");
         let neg_at = negated.get(&e.0).copied();
         let neg = neg_at.is_some();
         match (kind, tcx.tys.kind(t)) {
@@ -887,7 +887,7 @@ pub fn attrs_at(prog: &Program, def: DefId, file: u32, lo: u32, hi: u32) -> Vec<
             if self.binding.is_some() { return; }
             let x = self.ast.expr(e);
             // (pre-order: a node inside one that holds the span comes later and is deeper)
-            if x.lo <= self.lo && if self.hi > self.lo { self.hi <= x.hi } else { self.lo < x.hi } {
+            if x.lo <= self.lo && if self.hi > self.lo { self.hi <= self.ast.expr_hi(e) } else { self.lo < self.ast.expr_hi(e) } {
                 self.expr = Some(self.stack.clone());
             }
             ast_visit::walk_expr(self, e);

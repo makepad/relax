@@ -180,7 +180,7 @@ fn read_toks_section(
 /// The tree's arrays (every Ast arena), in section order.
 macro_rules! ast_arrays {
     ($m:ident) => {
-        $m!(exprs: Expr, pats: Pat, tys: Ty, blocks: Block, root_attrs: Attr, root_items: ItemId, mac_args: MacArgs, path_segs: PathSeg, stmts: Stmt, expr_lists: ExprId, pat_lists: PatId, ty_lists: TyId, field_exprs: FieldExpr, arms: Arm, closure_params: ClosureParam, field_pats: FieldPat, qselfs: QSelf, generic_args: GenericArgs, fn_ptrs: FnPtr, generic_arg_lists: GenericArg, bounds: Bound, generic_params: GenericParam, ident_lists: Ident, attrs: Attr, asm_ops: AsmOp, items: Item, fn_sigs: FnSig, params: Param, field_defs: FieldDef, variants: Variant, use_trees: UseTree, item_lists: ItemId, where_preds: WherePred, method_calls: MethodCallRow, for_exprs: ForRow, closure_exprs: ClosureRow, struct_exprs: StructRow, mac_calls: MacCall, while_exprs: WhileRow, let_stmts: LetStmt, attrs_stmts: AttrsStmt, use_items: UseItem, struct_items: StructItem, union_items: UnionItem, enum_items: EnumItem, stmt_attrs: AttrsStmt, alias_items: TypeAliasItem, trait_items: TraitItem, trait_alias_items: TraitAliasItem, impl_items: ImplItem, foreign_mods: ForeignModItem, vis_paths: Path, generic_bindings: GenericBindingRow, generic_constraints: GenericConstraintRow, paren_args: ParenArgsRow, block_attrs: BlockAttrsRow, tuple_struct_pats: TupleStructPatRow, struct_pats: StructPatRow, path_seg_overflow: PathSegOverflow)
+        $m!(exprs: Expr, pats: Pat, tys: Ty, blocks: Block, root_attrs: Attr, root_items: ItemId, mac_args: MacArgs, path_segs: PathSeg, stmts: Stmt, expr_lists: ExprId, pat_lists: PatId, ty_lists: TyId, field_exprs: FieldExpr, arms: Arm, closure_params: ClosureParam, field_pats: FieldPat, qselfs: QSelf, generic_args: GenericArgs, fn_ptrs: FnPtr, generic_arg_lists: GenericArg, bounds: Bound, generic_params: GenericParam, ident_lists: Ident, attrs: Attr, asm_ops: AsmOp, items: Item, fn_sigs: FnSig, params: Param, field_defs: FieldDef, variants: Variant, use_trees: UseTree, item_lists: ItemId, where_preds: WherePred, method_calls: MethodCallRow, for_exprs: ForRow, closure_exprs: ClosureRow, struct_exprs: StructRow, mac_calls: MacCall, while_exprs: WhileRow, let_stmts: LetStmt, attrs_stmts: AttrsStmt, use_items: UseItem, struct_items: StructItem, union_items: UnionItem, enum_items: EnumItem, stmt_attrs: AttrsStmt, alias_items: TypeAliasItem, trait_items: TraitItem, trait_alias_items: TraitAliasItem, impl_items: ImplItem, foreign_mods: ForeignModItem, vis_paths: Path, generic_bindings: GenericBindingRow, generic_constraints: GenericConstraintRow, paren_args: ParenArgsRow, block_attrs: BlockAttrsRow, tuple_struct_pats: TupleStructPatRow, struct_pats: StructPatRow, path_seg_overflow: PathSegOverflow, expr_hi_overflow: SpanOverflow)
     };
 }
 
@@ -1124,6 +1124,46 @@ mod tests {
     }
 
     #[test]
+    fn huge_expr_span_survives_main_and_part_image_round_trip() {
+        use crate::ast::{ExprId, ExprKind, SpanOverflow};
+        let session = std::sync::Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&session, &[]);
+        let path = "large_span.rs";
+        // Whitespace makes the span overflow without allocating thousands of AST nodes.
+        let pad = " ".repeat(72_000);
+        let source = format!("#[cfg(false)] const SKIP: [u8; 1] = [{pad}0];\n\
+            const KEEP: [u8; 1] = [{pad}1];\nfn body() {{ let _ = [{pad}2]; }}");
+        let starts: Vec<_> = source.match_indices("[ ").map(|(i, _)| i as u32).collect();
+        assert_eq!(starts.len(), 3);
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", path, "test", &cfg));
+        let macros = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+        let (mut fresh, used) = crate::parser::parse_owned_ctx(&session, source.into_bytes(), None,
+            2021, Some(macros), "test", Some(ctx), true).unwrap();
+        let prep = crate::program::prepare_file(&mut fresh, &cfg);
+        let metadata = crate::crate_image::file_meta(path, "test", &fresh, &used.unwrap(), &prep, false);
+        let main = image(encode(&fresh));
+        let part = fresh.part(&cfg).expect("deferred test body");
+        assert!(part.bodies.iter().all(|(_, b)| b.is_ok()));
+        let bytes = part_bytes(&fresh, part, fresh.ast.part.get().unwrap());
+        let mut meta = crate::crate_image::decode(&metadata).unwrap();
+        let mut restored = restore(&mut meta, main).unwrap();
+        assert!(apply_part(path, &mut restored, bytes, &cfg, false));
+        verify_file(&restored, &fresh);
+
+        let ast = &restored.ast;
+        for (tree, &lo) in [ast, ast.part.get().unwrap().as_ref()].into_iter().zip(&starts[1..]) {
+            assert!(tree.expr_hi_overflow.is_mapped());
+            let i = tree.exprs.iter().position(|e| e.lo == lo && matches!(e.kind(), ExprKind::Array(_))).unwrap();
+            let id = ExprId(tree.base[0] + i as u32);
+            let hi = lo + pad.len() as u32 + 3; // '[', digit, ']'
+            assert_eq!(ast.expr_hi(id), hi);
+            assert_eq!(ast.expr_span(id), (lo, hi));
+            // parse_stripped reused the disabled item's ids. Only the retained array has a row.
+            assert_eq!(&tree.expr_hi_overflow[..], &[SpanOverflow { id: id.0, hi }]);
+        }
+    }
+
+    #[test]
     fn long_ident_path_seg_survives_front_image_round_trip() {
         use crate::ast::*;
         let session = std::sync::Arc::new(crate::Session::default());
@@ -1147,11 +1187,11 @@ mod tests {
         let UseTree::Path(import, child) = ast.use_items[0].tree else { panic!("expected use prefix") };
         let UseTree::Name(leaf, _) = *ast.use_tree(child) else { panic!("expected use name") };
         assert_eq!(restored.seg_text(leaf), "Thing");
-        let (recv, call) = ast.exprs.iter().find_map(|e| match e.kind {
+        let (recv, call) = ast.exprs.iter().find_map(|e| match e.kind() {
             ExprKind::MethodCall(recv, row) => Some((recv, ast.row(row))),
             _ => None,
         }).expect("expected method call");
-        let ExprKind::Path(recv) = ast.expr(recv).kind else { panic!("expected receiver path") };
+        let ExprKind::Path(recv) = ast.expr(recv).kind() else { panic!("expected receiver path") };
         let [module, last] = ast.segs(recv.segs) else { panic!("expected module and name") };
         assert_eq!(restored.seg_text(*module), "module");
         for seg in [import, *last, call.seg] {

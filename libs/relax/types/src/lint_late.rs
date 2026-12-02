@@ -193,7 +193,7 @@ impl<'a> Late<'a> {
             },
             TyKind::Tuple(l) => {
                 let tys = self.tcx.tys.list(l);
-                let elems: Vec<ExprId> = match self.ast.expr(unparen(self.ast, expr)).kind {
+                let elems: Vec<ExprId> = match self.ast.expr(unparen(self.ast, expr)).kind() {
                     ExprKind::Tuple(xs) => self.ast.list(xs).to_vec(),
                     _ => Vec::new(),
                 };
@@ -280,9 +280,9 @@ impl<'a> Late<'a> {
 
     /// check_fn_must_use: a call of a `#[must_use]` fn or method.
     fn check_fn_must_use(&self, e: ExprId, pos: u32) -> bool {
-        let def = match self.ast.expr(e).kind {
+        let def = match self.ast.expr(e).kind() {
             ExprKind::Call(callee, _) => {
-                if let ExprKind::Path(_) = self.ast.expr(unparen(self.ast, callee)).kind {
+                if let ExprKind::Path(_) = self.ast.expr(unparen(self.ast, callee)).kind() {
                     match self.body.res.get(&unparen(self.ast, callee).0) {
                         Some(Res::Def(d)) if matches!(self.prog.def(*d).kind, DefKind::Fn | DefKind::AssocFn | DefKind::ForeignFn) => Some(*d),
                         _ => None,
@@ -301,18 +301,18 @@ impl<'a> Late<'a> {
 
     fn check_unused_results(&self, s_lo: u32, mut expr: ExprId) {
         // blocks with a tail expression
-        while let ExprKind::Block(b, _) = self.ast.expr(expr).kind {
+        while let ExprKind::Block(b, _) = self.ast.expr(expr).kind() {
             let stmts = self.ast.stmts(b);
             match stmts.last() {
                 Some(Stmt::Expr(false, e)) => expr = *e,
                 _ => break,
             }
         }
-        if let ExprKind::Return(_) = self.ast.expr(expr).kind { return; }
+        if let ExprKind::Return(_) = self.ast.expr(expr).kind() { return; }
         let pos = self.ast.expr(expr).lo;
         // `foo().await;` on the future of an `async fn` marked `#[must_use]`
-        if let ExprKind::Await(f) = self.ast.expr(expr).kind {
-            let callee = match self.ast.expr(unparen(self.ast, f)).kind {
+        if let ExprKind::Await(f) = self.ast.expr(expr).kind() {
+            let callee = match self.ast.expr(unparen(self.ast, f)).kind() {
                 ExprKind::Call(c, _) => match self.body.res.get(&unparen(self.ast, c).0) { Some(Res::Def(d)) => Some(*d), _ => None },
                 ExprKind::MethodCall(..) => self.body.methods.get(&unparen(self.ast, f).0).map(|m| m.def),
                 _ => None,
@@ -340,7 +340,7 @@ impl<'a> Late<'a> {
         let fn_warned = self.check_fn_must_use(expr, pos);
         if !fn_warned && type_lint_emitted_or_trivial { return; }
         let inner = unparen(self.ast, expr);
-        let op = match self.ast.expr(inner).kind {
+        let op = match self.ast.expr(inner).kind() {
             ExprKind::Binary(op, ..) => Some(match op {
                 BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Ne | BinOp::Ge | BinOp::Gt => "comparison",
                 BinOp::Add | BinOp::Sub | BinOp::Div | BinOp::Mul | BinOp::Rem => "arithmetic operation",
@@ -366,7 +366,7 @@ impl<'a> Late<'a> {
 
     fn check_path_statement(&self, e: ExprId) {
         let inner = unparen(self.ast, e);
-        if !matches!(self.ast.expr(inner).kind, ExprKind::Path(_)) { return; }
+        if !matches!(self.ast.expr(inner).kind(), ExprKind::Path(_)) { return; }
         let Some(ty) = self.expr_ty(inner).or_else(|| self.expr_ty(e)) else { return };
         let lo = self.ast.expr(e).lo;
         if self.tcx.needs_drop(self.prog, self.pcx.typing_env(), ty) {
@@ -385,14 +385,14 @@ impl<'a> Late<'a> {
     /// The definition a path expression resolves to.
     fn path_def(&self, e: ExprId) -> Option<DefId> {
         let e = unparen(self.ast, e);
-        if !matches!(self.ast.expr(e).kind, ExprKind::Path(_)) { return None; }
+        if !matches!(self.ast.expr(e).kind(), ExprKind::Path(_)) { return None; }
         match self.body.res.get(&e.0) { Some(Res::Def(d)) => Some(*d), _ => None }
     }
 
     /// `Expr::can_have_side_effects`.
     fn can_have_side_effects(&self, e: ExprId) -> bool {
         let ast = self.ast;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Paren(x) => self.can_have_side_effects(x),
             ExprKind::Path(_) | ExprKind::Lit(_) | ExprKind::Underscore => false,
             ExprKind::Unary(_, b) | ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Index(b, _) | ExprKind::AddrOf(_, _, b) | ExprKind::Cast(b, _) => self.can_have_side_effects(b),
@@ -420,10 +420,10 @@ impl<'a> Late<'a> {
     fn check_implicit_autorefs(&mut self, e: ExprId) {
         let ex = *self.ast.expr(e);
         // the node whose operand adjustments hold the autoderef, and the adjusted operand
-        let (node, inner) = match ex.kind {
+        let (node, inner) = match ex.kind() {
             ExprKind::AddrOf(true, _, x) => {
                 let u = unparen(self.ast, x);
-                match self.ast.expr(u).kind { ExprKind::Unary(UnOp::Deref, y) => (u, y), _ => return }
+                match self.ast.expr(u).kind() { ExprKind::Unary(UnOp::Deref, y) => (u, y), _ => return }
             }
             ExprKind::Index(base, _) => (e, base),
             ExprKind::MethodCall(recv, _) => (e, recv),
@@ -435,8 +435,8 @@ impl<'a> Late<'a> {
         let adjusted = steps.last().map(|a| a.target).or_else(|| self.expr_ty(inner));
         let is_array = adjusted.is_some_and(|t| matches!(self.tcx.tys.kind(t), TyKind::Array(..)));
         // (rustc's trailing Unsize after the borrow: more than one adjustment is left, no lint)
-        let method = self.body.methods.get(&e.0).copied().filter(|_| matches!(ex.kind, ExprKind::MethodCall(..)));
-        let borrow = match ex.kind {
+        let method = self.body.methods.get(&e.0).copied().filter(|_| matches!(ex.kind(), ExprKind::MethodCall(..)));
+        let borrow = match ex.kind() {
             ExprKind::Index(..) => (self.body.ov_index.get(&e.0).is_some() || self.body.std_index.get(&e.0).is_some()) && !is_array,
             ExprKind::MethodCall(..) => method.is_some_and(|m| m.autoref != 0 && !(is_array && self.prog.def(self.prog.def(m.def).parent).kind != DefKind::Trait)),
             _ => false,
@@ -444,13 +444,13 @@ impl<'a> Late<'a> {
         if !borrow && !last_overloaded { return; }
         let mut place = unparen(self.ast, inner);
         loop {
-            match self.ast.expr(place).kind {
+            match self.ast.expr(place).kind() {
                 ExprKind::Index(base, _) => place = unparen(self.ast, base),
                 ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => place = unparen(self.ast, x),
                 _ => break,
             }
         }
-        let ExprKind::Unary(UnOp::Deref, dereferenced) = self.ast.expr(place).kind else { return };
+        let ExprKind::Unary(UnOp::Deref, dereferenced) = self.ast.expr(place).kind() else { return };
         if !self.expr_ty(dereferenced).is_some_and(|t| matches!(self.tcx.tys.kind(t), TyKind::Ptr(..))) { return; }
         if let Some(m) = method {
             let d = self.prog.def(m.def);
@@ -463,7 +463,7 @@ impl<'a> Late<'a> {
     fn check_expr(&mut self, e: ExprId) {
         self.check_implicit_autorefs(e);
         let ex = *self.ast.expr(e);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Call(f, args) => {
                 self.check_drop_forget(e, f, args);
                 self.check_memory_fence(f, args);
@@ -521,7 +521,7 @@ impl<'a> Late<'a> {
     // ---- types.rs InvalidAtomicOrdering
     /// An inherent method of the standard `Atomic` types: its name and arguments.
     fn inherent_atomic_method_call(&self, e: ExprId, names: &[&str]) -> Option<(String, Vec<ExprId>)> {
-        let ExprKind::MethodCall(_, row) = self.ast.expr(e).kind else { return None };
+        let ExprKind::MethodCall(_, row) = self.ast.expr(e).kind() else { return None };
         let m = *self.ast.row(row);
         let name = self.prog.files[self.body.file as usize].seg_text(m.seg).to_string();
         if !names.contains(&name.as_str()) { return None; }
@@ -658,7 +658,7 @@ impl<'a> Late<'a> {
 
     fn assign_wilds(&self, e: ExprId, out: &mut Vec<ExprId>) {
         let ast = self.ast;
-        match ast.expr(e).kind {
+        match ast.expr(e).kind() {
             ExprKind::Underscore => out.push(e),
             ExprKind::Paren(x) => self.assign_wilds(x, out),
             ExprKind::Tuple(xs) | ExprKind::Array(xs) => { for &x in ast.list(xs) { self.assign_wilds(x, out); } }
@@ -672,9 +672,9 @@ impl<'a> Late<'a> {
 
     // ---- unused.rs UnusedAllocation
     fn check_unused_allocation(&self, e: ExprId) {
-        let ExprKind::MethodCall(recv, _) = self.ast.expr(e).kind else { return };
+        let ExprKind::MethodCall(recv, _) = self.ast.expr(e).kind() else { return };
         let recv = unparen(self.ast, recv);
-        let ExprKind::Call(f, args) = self.ast.expr(recv).kind else { return };
+        let ExprKind::Call(f, args) = self.ast.expr(recv).kind() else { return };
         if self.ast.list(args).len() != 1 { return; }
         let Some(d) = self.path_def(f) else { return };
         if self.diag_item(d).as_deref() != Some("box_new") { return; }
@@ -695,7 +695,7 @@ impl<'a> Late<'a> {
 
     // ---- noop_method_call.rs
     fn check_noop_method_call(&self, e: ExprId) {
-        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
+        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind() else { return };
         let m = *self.ast.row(row);
         if lint::external(self.prog, self.body.file, self.ast.seg_name(m.seg).lo) { return; }
         let Some(mr) = self.body.methods.get(&e.0) else { return };
@@ -728,7 +728,7 @@ impl<'a> Late<'a> {
         let (Some(rt), Some(et)) = (self.expr_ty(recv), self.expr_ty(e)) else { return };
         // an overloaded deref among the receiver's adjustments: not linted
         if (0..mr.derefs as usize).any(|i| [e.0, recv.0, unparen(self.ast, recv).0].iter().any(|k| self.body.ov_deref(*k, i).is_some())) { return; }
-        let pos = self.ast.expr(recv).hi;
+        let pos = self.ast.expr_hi(recv);
         let (rt, et) = (self.tcx.tys.erase_all_regions(rt), self.tcx.tys.erase_all_regions(et));
         let method = self.prog.files[self.body.file as usize].seg_text(m.seg).to_string();
         if rt == et {
@@ -767,7 +767,7 @@ impl<'a> Late<'a> {
     // ---- map_unit_fn.rs
     fn check_map_unit_fn(&self, stmt_expr: ExprId) {
         let e = unparen(self.ast, stmt_expr);
-        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind else { return };
+        let ExprKind::MethodCall(recv, row) = self.ast.expr(e).kind() else { return };
         let m = *self.ast.row(row);
         let args = self.ast.list(m.args);
         if args.len() != 1 { return; }
@@ -809,12 +809,12 @@ impl<'a> Late<'a> {
             let lay = crate::layout::Layouts::new();
             if !lay.is_unsized(&lcx, self.tcx, pointee) && lay.of(&lcx, self.tcx, pointee).size == 0 { return false; }
         }
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::Cast(x, ty) => {
                 if matches!(self.ast.ty(ty), Ty::Ptr(..)) {
                     let x = unparen(self.ast, x);
-                    let zero = matches!(self.ast.expr(x).kind, ExprKind::Lit(LitKind::Int))
-                        && crate::const_fold::parse_int_lit(std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(self.ast.expr(x).lo, self.ast.expr(x).hi)).unwrap_or("")) == Some(0);
+                    let zero = matches!(self.ast.expr(x).kind(), ExprKind::Lit(LitKind::Int))
+                        && crate::const_fold::parse_int_lit(std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(self.ast.expr(x).lo, self.ast.expr_hi(x))).unwrap_or("")) == Some(0);
                     return zero || self.is_null_ptr(x);
                 }
                 false
@@ -841,7 +841,7 @@ impl<'a> Late<'a> {
         let (Some(to), Some(from)) = (self.expr_ty(e), self.expr_ty(x)) else { return };
         if matches!(self.kind(to), TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Ptr(..)) { return; }
         if matches!(self.kind(from), TyKind::FnDef(..)) {
-            self.emit(&FUNCTION_CASTS_AS_INTEGER, self.ast.expr(x).hi + 1, "direct cast of function item into an integer");
+            self.emit(&FUNCTION_CASTS_AS_INTEGER, self.ast.expr_hi(x) + 1, "direct cast of function item into an integer");
         }
     }
 
@@ -857,7 +857,7 @@ impl<'a> Late<'a> {
 }
 
 fn unparen(ast: &Ast, mut e: ExprId) -> ExprId {
-    while let ExprKind::Paren(x) = ast.expr(e).kind { e = x; }
+    while let ExprKind::Paren(x) = ast.expr(e).kind() { e = x; }
     e
 }
 
@@ -995,7 +995,7 @@ impl<'a> Scan<'a> {
     fn root_local(&self, e: ExprId) -> Option<u32> {
         let mut e = e;
         loop {
-            match self.ast.expr(e).kind {
+            match self.ast.expr(e).kind() {
                 ExprKind::Paren(x) | ExprKind::Field(x, _) | ExprKind::TupleField(x, _) | ExprKind::Index(x, _) => e = x,
                 ExprKind::Path(_) => return match self.body.res.get(&e.0) { Some(Res::Local(l)) => Some(*l), _ => None },
                 _ => return None,
@@ -1044,7 +1044,7 @@ impl<'a> Visitor<'a> for Scan<'a> {
         ast_visit::walk_stmt(self, s);
     }
     fn expr(&mut self, e: ExprId) {
-        match self.ast.expr(e).kind {
+        match self.ast.expr(e).kind() {
             ExprKind::AddrOf(_, _, x) => self.borrow(x),
             ExprKind::Assign(l, _) | ExprKind::AssignOp(_, l, _) => self.assign(l),
             ExprKind::MethodCall(recv, _) => {
@@ -1189,19 +1189,19 @@ impl<'a> Kp<'a> {
 
     fn eval_kind(&mut self, e: ExprId, ex: Expr) -> V {
         let ast = self.ast;
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(LitKind::Bool(b)) => V::Bool(b),
             ExprKind::Lit(LitKind::Int) => {
                 let Some(TyKind::Int(p)) = self.ty_of(e) else { return V::Unknown };
                 let (bytes, signed) = self.tcx.tys.int_info(p);
-                let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, ex.hi)).unwrap_or("");
+                let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, self.ast.expr_hi(e))).unwrap_or("");
                 match crate::const_fold::parse_int_lit(text) {
                     Some(v) => { let v = v & mask(bytes); V::Int(if signed { signed_of(v, bytes) as u128 } else { v }) }
                     None => V::Unknown,
                 }
             }
             ExprKind::Lit(LitKind::Float) => {
-                let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, ex.hi)).unwrap_or("");
+                let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, self.ast.expr_hi(e))).unwrap_or("");
                 let digits: String = text.chars().filter(|c| *c != '_').collect();
                 let digits = digits.trim_end_matches("f32").trim_end_matches("f64");
                 digits.parse::<f64>().map_or(V::Unknown, V::Float)
@@ -1209,7 +1209,7 @@ impl<'a> Kp<'a> {
             ExprKind::Lit(_) | ExprKind::Underscore | ExprKind::Continue(_) => V::Unknown,
             ExprKind::Paren(x) => self.eval(x),
             ExprKind::Path(_) => self.eval_path(e),
-            ExprKind::Unary(UnOp::Neg, x) if matches!(self.ast.expr(unparen(self.ast, x)).kind, ExprKind::Lit(LitKind::Int)) && self.int_of(x).is_some() => {
+            ExprKind::Unary(UnOp::Neg, x) if matches!(self.ast.expr(unparen(self.ast, x)).kind(), ExprKind::Lit(LitKind::Int)) && self.int_of(x).is_some() => {
                 // a negated literal is one constant (THIR: the literal is negated, `-128i8` is fine)
                 let (bytes, signed) = self.int_of(x).unwrap();
                 if !signed { return V::Unknown; }
@@ -1413,8 +1413,8 @@ impl<'a> Kp<'a> {
 
     /// The unsigned value of an integer literal (before the type's range is applied).
     fn eval_lit_wide(&self, e: ExprId) -> Option<u128> {
-        let ex = self.ast.expr(e);
-        let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(ex.lo, ex.hi)).unwrap_or("");
+        let (lo, hi) = self.ast.expr_span(e);
+        let text = std::str::from_utf8(self.prog.files[self.body.file as usize].bytes(lo, hi)).unwrap_or("");
         crate::const_fold::parse_int_lit(text)
     }
 
@@ -1456,7 +1456,7 @@ impl<'a> Kp<'a> {
         let body = self.tcx.typeck(self.prog, d);
         if !body.errors.is_empty() { return false; }
         fn simple(k: &Kp, ast: &Ast, body: &Body, e: ExprId, visited: &mut Vec<DefId>) -> bool {
-            match ast.expr(e).kind {
+            match ast.expr(e).kind() {
                 ExprKind::Lit(_) => true,
                 ExprKind::Paren(x) | ExprKind::Unary(_, x) | ExprKind::Cast(x, _) => simple(k, ast, body, x, visited),
                 ExprKind::Binary(_, a, b) => simple(k, ast, body, a, visited) && simple(k, ast, body, b, visited),

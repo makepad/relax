@@ -1269,8 +1269,8 @@ pub(crate) fn body_callees(prog: &Program, tcx: &Tcx, b: &Body, inst: &[TyId], w
         (0..b.expr_ty.len())
             .filter(|&i| b.expr_ty[i] == tcx.tys.never)
             .filter_map(|i| {
-                let e = ast.expr(b.expr_at(i));
-                matches!(e.kind, ExprKind::Call(..) | ExprKind::MethodCall { .. } | ExprKind::Mac(..)).then_some((e.lo, e.hi))
+                let id = b.expr_at(i);
+                matches!(ast.expr(id).kind(), ExprKind::Call(..) | ExprKind::MethodCall { .. } | ExprKind::Mac(..)).then(|| ast.expr_span(id))
             })
             .collect()
     } else {
@@ -1278,8 +1278,8 @@ pub(crate) fn body_callees(prog: &Program, tcx: &Tcx, b: &Body, inst: &[TyId], w
     };
     let in_cold = |k: u32| {
         !cold.is_empty() && b.has_expr(crate::ast::ExprId(k)) && {
-            let e = ast.expr(crate::ast::ExprId(k));
-            cold.iter().any(|&(lo, hi)| lo <= e.lo && e.hi <= hi)
+            let (e_lo, e_hi) = ast.expr_span(crate::ast::ExprId(k));
+            cold.iter().any(|&(lo, hi)| lo <= e_lo && e_hi <= hi)
         }
     };
     // the instance's full args (its lifetimes erased), when they are exactly its generics

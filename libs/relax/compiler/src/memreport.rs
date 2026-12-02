@@ -286,7 +286,7 @@ fn file_arrays(p: &crate::program::Program) -> Vec<(String, u64)> {
                 arms, closure_params, field_pats, qselfs, generic_args, fn_ptrs,
                 generic_arg_lists, bounds, generic_params, ident_lists, attrs,
                 asm_ops, items, fn_sigs, params, field_defs, variants, use_trees,
-                item_lists, where_preds, method_calls, for_exprs, closure_exprs, struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items, union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods, vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, path_seg_overflow);
+                item_lists, where_preds, method_calls, for_exprs, closure_exprs, struct_exprs, mac_calls, while_exprs, let_stmts, attrs_stmts, use_items, struct_items, union_items, enum_items, alias_items, trait_items, trait_alias_items, impl_items, foreign_mods, vis_paths, generic_bindings, generic_constraints, paren_args, block_attrs, tuple_struct_pats, struct_pats, path_seg_overflow, expr_hi_overflow);
             a = ast.part.get().map(|a| &**a);
             prefix = "part.ast.";
         }
@@ -378,7 +378,7 @@ pub fn ast_nested(p: &crate::program::Program) -> Vec<(String, u64)> {
     };
     let visit = |a: &Ast, add: &mut dyn FnMut(&'static str, u64)| {
         for e in &a.exprs {
-            match &e.kind {
+            match &e.kind() {
                 ExprKind::Path(p) => add("expr Path/Struct qself", path(p)),
                 ExprKind::Struct(r) => add("expr Path/Struct qself", path(&a.row(*r).path)),
                 ExprKind::Mac(m) => add("expr Mac qself", path(&a.row(*m).path)),

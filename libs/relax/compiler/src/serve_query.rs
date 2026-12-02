@@ -245,7 +245,7 @@ pub fn position(s: &mut Session,path: &str,params: &Json,only: bool) -> Result<S
         }
         for i in 0..body.expr_ty.len() {
             let id = body.expr_at(i); let e = pf.ast.expr(id);
-            match e.kind {
+            match e.kind() {
                 ExprKind::MethodCall(_, row) if hit(p,body.file,pf.ast.seg_name(pf.ast.row(row).seg).lo,query_path,at) => {
                     if let Some(m) = body.methods.get(&id.0) { return Ok(answer(hover_args(s,m.def,s.unit.tcx.tys.list(m.args)),definition(p,m.def),only)); }
                 }

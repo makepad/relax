@@ -21,7 +21,7 @@ pub(super) fn const_code_using(u: &Unit, d: DefId, gone: &[u32], names: &[&[u8]]
                 Some(&(file, NodeId::AnonConst(e) | NodeId::InlineConst(e))) => {
                     let pf = &prog.files[file as usize];
                     let x = pf.ast.expr(e);
-                    toks(pf, x.lo, x.hi, &[]).iter().any(|t| names.contains(t))
+                    toks(pf, x.lo, pf.ast.expr_hi(e), &[]).iter().any(|t| names.contains(t))
                 }
                 _ => true,
             },
@@ -637,9 +637,9 @@ pub(super) fn moved_coroutine(u: &Unit, def: DefId, file: u32, expr: u32) -> Opt
     }
     // (the same bytes: the expression at the same offset from the item's start)
     let x = was.ast.expr(e);
-    let (lo, hi) = (x.lo - ia.lo + ib.lo, x.hi - ia.lo + ib.lo);
+    let (lo, hi) = (x.lo - ia.lo + ib.lo, was.ast.expr_hi(e) - ia.lo + ib.lo);
     (0..body.expr_ty.len()).map(|i| body.expr_at(i)).find(|&n| {
-        is.ast.has_expr(n) && { let y = is.ast.expr(n); y.lo == lo && y.hi == hi && std::mem::discriminant(&y.kind) == std::mem::discriminant(&x.kind) }
+        is.ast.has_expr(n) && { let y = is.ast.expr(n); y.lo == lo && is.ast.expr_hi(n) == hi && std::mem::discriminant(&y.kind()) == std::mem::discriminant(&x.kind()) }
     }).map(|n| (now, n.0))
 }
 
@@ -909,7 +909,7 @@ pub(super) fn enum_numbers_read(u: &Unit, d: DefId, versions: &[(crate::program:
         let bpf = &prog.files[body.file as usize];
         (0..body.expr_ty.len()).any(|i| {
             let e = body.expr_at(i);
-            match bpf.ast.expr(e).kind {
+            match bpf.ast.expr(e).kind() {
                 crate::ast::ExprKind::Cast(x, _) => cast && body.has_expr(x) && is_it(body.ty(x)),
                 crate::ast::ExprKind::Call(callee, xs) if call => {
                     let named = matches!(body.res.get(&callee.0), Some(relax_types::typeck::Res::Def(c)) if matches!(prog.syms.str(prog.def(*c).name), "discriminant_value" | "discriminant"));

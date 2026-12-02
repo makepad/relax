@@ -11,7 +11,7 @@ impl<'a> Lcx<'a> {
                 // rejects capturing an unassigned local): it takes the place path below, its old
                 // value dropped before the write (it leaked: app_main!'s `app_value = ..` kept
                 // every design re-run's app tree)
-                if let ExprKind::Path(_) = &self.ast().expr(strip_paren(self.ast(), a)).kind {
+                if let ExprKind::Path(_) = &self.ast().expr(strip_paren(self.ast(), a)).kind() {
                     if let Some(Res::Local(li)) = self.b.res.get(&strip_paren(self.ast(), a).0).copied().filter(|r| !matches!(r, Res::Local(li) if self.foreign[*li as usize] && !self.capture_flag.contains_key(li))) {
                         let lt = self.monomorphize(self.b.locals[li as usize].ty);
                         if self.foreign[li as usize] {
@@ -126,7 +126,7 @@ impl<'a> Lcx<'a> {
             return;
         }
         let ae = strip_paren(self.ast(), a);
-        let ExprKind::Field(x, _) = &self.ast().expr(ae).kind else { return };
+        let ExprKind::Field(x, _) = &self.ast().expr(ae).kind() else { return };
         let x = *x;
         let Some(&(derefs, fi)) = self.b.field_idx.get(&ae.0) else { return };
         let mut t = self.body_ty(x);
@@ -172,9 +172,9 @@ impl<'a> Lcx<'a> {
         let ast = self.ast();
         let temp = src.is_none();
         let sub = |src: &Option<Option<(u32, Vec<(u32, u32)>)>>, vi: u32, fi: u32| src.as_ref().map(|r| r.as_ref().map(|(li, p)| { let mut p = p.clone(); p.push((vi, fi)); (*li, p) }));
-        let is_rest = |x: ExprId| matches!(ast.expr(x).kind, ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false));
-        match &ast.expr(a).kind {
-            ExprKind::Paren(x) if matches!(ast.expr(*x).kind, ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false)) => {
+        let is_rest = |x: ExprId| matches!(ast.expr(x).kind(), ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false));
+        match &ast.expr(a).kind() {
+            ExprKind::Paren(x) if matches!(ast.expr(*x).kind(), ExprKind::Range(crate::ast::OptExprId::NONE, crate::ast::OptExprId::NONE, false)) => {
                 if temp && self.needs_drop_glue(t) {
                     let ad = self.place_addr(pl, t);
                     self.drop_at(ad, t);
@@ -625,7 +625,7 @@ impl<'a> Lcx<'a> {
         // the closure expression may be wrapped in parens
         let mut ce = e;
         loop {
-            match &self.ast().expr(ce).kind {
+            match &self.ast().expr(ce).kind() {
                 ExprKind::Paren(x) => ce = *x,
                 _ => break,
             }
@@ -675,7 +675,7 @@ impl<'a> Lcx<'a> {
         // reference to one too (`&a + &b` on i128: built in, with both operands loaded). An
         // overloaded operator is the trait call whatever its operands' width (`w += 5u128` on a
         // Wrapping<u128>, `x * 3i128` with `impl Mul<i128> for X`).
-        let wide = !self.b.binops.contains_key(&e.0) && match &ex.kind {
+        let wide = !self.b.binops.contains_key(&e.0) && match &ex.kind() {
             ExprKind::Binary(_, a, b) | ExprKind::AssignOp(_, a, b) => self.is_wide(self.prim_peeled(self.body_ty(*a))) || self.is_wide(self.prim_peeled(self.body_ty(*b))),
             ExprKind::Unary(UnOp::Neg | UnOp::Not, x) | ExprKind::Cast(x, _) => self.is_wide(self.body_ty(*x)) || self.is_wide(t),
             _ => false,
@@ -687,7 +687,7 @@ impl<'a> Lcx<'a> {
         // halves.
         let wide = wide
             && !(self.b.binops.contains_key(&e.0)
-                && match &ex.kind {
+                && match &ex.kind() {
                     ExprKind::Binary(_, a, b) | ExprKind::AssignOp(_, a, b) => {
                         !(self.is_prim_int(self.prim_peeled(self.body_ty(*a))) && self.is_prim_int(self.prim_peeled(self.body_ty(*b))))
                     }
@@ -697,7 +697,7 @@ impl<'a> Lcx<'a> {
         if wide {
             return self.lower_wide(e, t);
         }
-        match &ex.kind {
+        match &ex.kind() {
             ExprKind::Lit(k) => self.lower_lit(e, *k, t),
             ExprKind::Paren(x) => self.lower_expr(*x),
             ExprKind::Path(_) => match self.b.res.get(&e.0).copied() {
@@ -1194,7 +1194,7 @@ impl<'a> Lcx<'a> {
                 Val::M(a, 0)
             }
             ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) => {
-                if let ExprKind::Index(a, i) = &ex.kind {
+                if let ExprKind::Index(a, i) = &ex.kind() {
                     if self.is_range_index(e, *i) {
                         return self.lower_slice_range(e, *a, *i, t);
                     }

@@ -486,7 +486,7 @@ pub(super) fn closure_name(u: &Unit, file: u32, e: u32, owner: Option<(DefId, &[
         return format!("the body{} at {}", in_fn, at);
     }
     let x = u.prog.files.get(file as usize).filter(|f| f.ast.has_expr(crate::ast::ExprId(e))).map(|f| f.ast.expr(crate::ast::ExprId(e)));
-    let what = if x.is_some_and(|x| matches!(x.kind, crate::ast::ExprKind::Async(..))) { "the async block" } else { "the closure" };
+    let what = if x.is_some_and(|x| matches!(x.kind(), crate::ast::ExprKind::Async(..))) { "the async block" } else { "the closure" };
     let at = x.map_or_else(|| "source position unknown".to_string(), |x| u.pos_str(file, x.lo));
     format!("{}{} at {}", what, in_fn, at)
 }

@@ -907,7 +907,7 @@ impl<'a> Lcx<'a> {
                     None => Vec::new(),
                 };
                 // (the callee value is zero-sized; an expression producing it still runs)
-                if !matches!(self.ast().expr(strip_paren(self.ast(), f)).kind, ExprKind::Path(_)) {
+                if !matches!(self.ast().expr(strip_paren(self.ast(), f)).kind(), ExprKind::Path(_)) {
                     let _ = self.lower_expr(f);
                 }
                 let mut vals = Vec::new();
@@ -971,7 +971,7 @@ impl<'a> Lcx<'a> {
 
     /// The position of a method call's name (`f` in `a.f(x)`).
     pub(super) fn method_name_pos(&self, e: ExprId) -> u32 {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             ExprKind::MethodCall(_, row) => self.ast().seg_name(self.ast().row(*row).seg).lo,
             _ => self.pos,
         }

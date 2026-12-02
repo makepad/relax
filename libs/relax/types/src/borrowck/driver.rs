@@ -61,9 +61,9 @@ fn closure_extent(ast: &crate::ast::Ast, c: u32) -> (u32, u32) {
         let b = ast.block(crate::ast::BlockId(c & !crate::tcx::ASYNC_FN_BODY));
         (b.lo, b.hi)
     } else {
-        let e = ast.expr(crate::ast::ExprId(c));
+        let (lo, hi) = ast.expr_span(crate::ast::ExprId(c));
         // (a macro-expanded body can carry a span that ends before it starts: it ends where it ends)
-        if e.lo > e.hi { (e.hi, e.hi) } else { (e.lo, e.hi) }
+        (lo.min(hi), hi)
     }
 }
 

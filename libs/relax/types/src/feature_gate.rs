@@ -1135,10 +1135,10 @@ impl<'a> Gates<'a> {
         if !ast.has_expr(e) { return; }
         let ex = *ast.expr(e);
         let outer = std::mem::replace(&mut self.cur_pos, ex.lo);
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Lit(k) => {
                 if matches!(k, LitKind::Int | LitKind::Float) {
-                    let text = self.pf.bytes(ex.lo, ex.hi);
+                    let text = self.pf.bytes(ex.lo, ast.expr_hi(e));
                     // (`0x1f16` is hex digits: a hex literal has no float suffix)
                     if !(text.starts_with(b"0x") || text.starts_with(b"0X")) {
                         if text.ends_with(b"f16") { self.gate("f16", ex.lo, "the type `f16` is unstable"); }
@@ -1149,7 +1149,7 @@ impl<'a> Gates<'a> {
             ExprKind::Path(p) => self.path(&p),
             ExprKind::Unary(_, a) | ExprKind::Field(a, _) | ExprKind::TupleField(a, _) | ExprKind::AddrOf(_, _, a)
             | ExprKind::Try(a) | ExprKind::Await(a) | ExprKind::Paren(a) | ExprKind::Box(a) | ExprKind::Let(_, a) => {
-                if let ExprKind::Let(p, _) = ex.kind { self.pat(p); }
+                if let ExprKind::Let(p, _) = ex.kind() { self.pat(p); }
                 self.expr(a);
             }
             ExprKind::Cast(a, t) => {

@@ -135,14 +135,14 @@ impl V<'_> {
         let mut cur = place;
         loop {
             cur = self.peel(cur);
-            let base = match self.ast.expr(cur).kind {
+            let base = match self.ast.expr(cur).kind() {
                 ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Index(b, _) => b,
                 _ => break,
             };
             let bt = self.body.ty(base);
             // an implicit or explicit dereference ends the place
             if matches!(self.tcx.tys.kind(bt), TyKind::Ref(..) | TyKind::Ptr(..)) { break; }
-            if matches!(self.ast.expr(cur).kind, ExprKind::Index(..)) && !matches!(self.tcx.tys.kind(bt), TyKind::Array(..)) { break; }
+            if matches!(self.ast.expr(cur).kind(), ExprKind::Index(..)) && !matches!(self.tcx.tys.kind(bt), TyKind::Array(..)) { break; }
             if let TyKind::Adt(d, _, _) = self.tcx.tys.kind(bt) {
                 if let Some(a) = self.tcx.adts.get(d) {
                     if a.repr_packed > 0 && pack.map_or(true, |(p, _)| a.repr_packed < p) { pack = Some((a.repr_packed, a.is_union)); }
@@ -237,13 +237,13 @@ impl V<'_> {
     }
 
     fn peel(&self, mut e: ExprId) -> ExprId {
-        while let ExprKind::Paren(x) = self.ast.expr(e).kind { e = x; }
+        while let ExprKind::Paren(x) = self.ast.expr(e).kind() { e = x; }
         e
     }
 
     /// The static a path expression names, if it is one: (def, mutable, safe foreign static).
     fn static_of(&self, e: ExprId) -> Option<(DefId, bool, bool)> {
-        let ExprKind::Path(_) = self.ast.expr(e).kind else { return None };
+        let ExprKind::Path(_) = self.ast.expr(e).kind() else { return None };
         let Some(Res::Def(d)) = self.body.res.get(&e.0) else { return None };
         let def = self.prog.def(*d);
         if !matches!(def.kind, DefKind::Static | DefKind::ForeignStatic) { return None; }
@@ -366,15 +366,15 @@ impl V<'_> {
         let ex = *self.ast.expr(e);
         let lo = ex.lo;
         // could this be the left side of an assignment to a union field?
-        if !matches!(ex.kind, ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Paren(_) | ExprKind::Cast(..)) {
+        if !matches!(ex.kind(), ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Paren(_) | ExprKind::Cast(..)) {
             self.assignment = false;
         }
-        match ex.kind {
+        match ex.kind() {
             ExprKind::Call(f, args) => {
                 if !self.body.call_traits.contains_key(&e.0) {
                     let mut t = self.body.ty(f);
                     while let TyKind::Ref(_, p, _) = self.tcx.tys.kind(t) { t = *p; }
-                    self.call_hi = self.ast.expr(e).hi;
+                    self.call_hi = self.ast.expr_hi(e);
                     match *self.tcx.tys.kind(t) {
                         TyKind::FnDef(d, args, _) => {
                             self.call_def(lo, d);
@@ -407,12 +407,12 @@ impl V<'_> {
                 if raw {
                     // a raw borrow of a dereference (or of a static) is safe: only the
                     // dereferenced pointer is checked
-                    if let ExprKind::Unary(UnOp::Deref, y) = self.ast.expr(x).kind { return self.expr(y); }
+                    if let ExprKind::Unary(UnOp::Deref, y) = self.ast.expr(x).kind() { return self.expr(y); }
                     if self.static_of(x).is_some() { return; }
                     // and of union fields
                     let mut peeled = x;
                     loop {
-                        match self.ast.expr(peeled).kind {
+                        match self.ast.expr(peeled).kind() {
                             ExprKind::Field(b, n) if self.union_field(peeled, b, Some(n)) => peeled = self.peel(b),
                             ExprKind::TupleField(b, _) if self.union_field(peeled, b, None) => peeled = self.peel(b),
                             _ => break,
@@ -564,7 +564,7 @@ impl V<'_> {
     fn path_is_static_mut(&self, mut x: ExprId) -> bool {
         loop {
             x = self.peel(x);
-            match self.ast.expr(x).kind {
+            match self.ast.expr(x).kind() {
                 ExprKind::Field(b, _) | ExprKind::TupleField(b, _) => x = b,
                 _ => break,
             }

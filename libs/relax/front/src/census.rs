@@ -733,7 +733,7 @@ impl<'p, 'a> Walker<'p, 'a> {
     fn expr(&mut self, id: ExprId) {
         let p = self.p;
         let e = p.ast.expr(id);
-        match &e.kind {
+        match &e.kind() {
             ExprKind::Lit(_) | ExprKind::Underscore | ExprKind::Continue(_) => {}
             ExprKind::Path(path) => {
                 // Default::default() handled at call site
@@ -751,7 +751,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 self.expr(*b);
             }
             ExprKind::Call(f, args) => {
-                if let ExprKind::Path(path) = &p.ast.expr(*f).kind {
+                if let ExprKind::Path(path) = &p.ast.expr(*f).kind() {
                     let n = path.segs.len();
                     if n >= 2 {
                         let a = self.text(p.ast.seg_name(p.ast.segs(path.segs)[n - 2]));
@@ -804,7 +804,7 @@ impl<'p, 'a> Walker<'p, 'a> {
                 self.ty(*t, false);
             }
             ExprKind::Block(b, _) | ExprKind::Unsafe(b) | ExprKind::TryBlock(b) | ExprKind::ConstBlock(b) => {
-                if let ExprKind::Unsafe(_) = &e.kind {
+                if let ExprKind::Unsafe(_) = &e.kind() {
                     self.cen.c[C_UNSAFE] += 1;
                 }
                 let save = self.in_annotated_let;

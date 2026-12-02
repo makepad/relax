@@ -177,8 +177,8 @@ pub(super) fn const_contexts_reading(prog: &Program, items: &[DefId]) -> Option<
         if def.kind == DefKind::AnonConst {
             match prog.def_id_to_node_id.get(&d) {
                 Some(&(file, NodeId::AnonConst(e) | NodeId::InlineConst(e))) => {
-                    let x = prog.files[file as usize].ast.expr(e);
-                    contexts.entry(file).or_default().push((x.lo, x.hi, true, d));
+                    let (lo, hi) = prog.files[file as usize].ast.expr_span(e);
+                    contexts.entry(file).or_default().push((lo, hi, true, d));
                 }
                 _ => return None,
             }
@@ -261,11 +261,11 @@ pub(super) fn const_contexts_reading(prog: &Program, items: &[DefId]) -> Option<
 pub(super) fn literal_initializer(pf: &crate::parser::ParsedFile, e: crate::ast::ExprId, depth: u32) -> bool {
     use crate::ast::{ExprKind, UnOp};
     if depth > 64 { return false; }
-    match pf.ast.expr(e).kind {
+    match pf.ast.expr(e).kind() {
         ExprKind::Lit(_) => true,
         ExprKind::Paren(x) | ExprKind::Unary(UnOp::Neg, x) | ExprKind::AddrOf(false, false, x) => literal_initializer(pf, x, depth + 1),
         ExprKind::Tuple(xs) | ExprKind::Array(xs) => pf.ast.list(xs).iter().all(|&x| literal_initializer(pf, x, depth + 1)),
-        ExprKind::Repeat(x, n) => matches!(pf.ast.expr(n).kind, ExprKind::Lit(_)) && literal_initializer(pf, x, depth + 1),
+        ExprKind::Repeat(x, n) => matches!(pf.ast.expr(n).kind(), ExprKind::Lit(_)) && literal_initializer(pf, x, depth + 1),
         ExprKind::Struct(row) => {
             let row = pf.ast.row(row);
             row.base.is_none() && !row.rest() && pf.ast.list(row.fields()).iter().all(|f| literal_initializer(pf, f.expr, depth + 1))

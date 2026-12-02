@@ -657,7 +657,7 @@ fn n01b_await_output_keeps_late_param_region() {
     let ast = &prog.files[b.file as usize].ast;
     let mut awaits = 0;
     for i in 0..b.expr_ty.len() {
-        if !matches!(ast.expr(b.expr_at(i)).kind, crate::ast::ExprKind::Await(_)) { continue; }
+        if !matches!(ast.expr(b.expr_at(i)).kind(), crate::ast::ExprKind::Await(_)) { continue; }
         awaits += 1;
         let TyKind::Ref(false, inner, r) = t.tys.kind(b.expr_ty[i]).clone() else { panic!("await output is not a shared reference") };
         assert_eq!(inner, t.tys.u32_);

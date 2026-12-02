@@ -358,7 +358,7 @@ impl<'a> Lcx<'a> {
     /// Branches on a boolean condition expression (handles `let` chains with `&&`).
     pub(super) fn lower_cond(&mut self, c: ExprId, t: u32, f: u32) {
         let ast = self.ast();
-        match &ast.expr(c).kind {
+        match &ast.expr(c).kind() {
             ExprKind::Let(p, x) => {
                 self.want_mut = self.pat_binds_mut_ref(*p);
                 let m0 = self.stmt_temps.len();
@@ -419,9 +419,9 @@ impl<'a> Lcx<'a> {
                 self.switch(mid);
                 self.lower_cond(*b, t, f);
             }
-            ExprKind::Paren(x) if !matches!(ast.expr(*x).kind, ExprKind::Let(..)) => self.lower_cond(*x, t, f),
+            ExprKind::Paren(x) if !matches!(ast.expr(*x).kind(), ExprKind::Let(..)) => self.lower_cond(*x, t, f),
             // `!c` of a bool (not an overloaded `Not`): the branch of `c`, its targets swapped
-            ExprKind::Unary(UnOp::Not, x) if !self.b.binops.contains_key(&c.0) && matches!(self.kind(self.body_ty(*x)), TyKind::Bool) && !matches!(ast.expr(*x).kind, ExprKind::Let(..)) => self.lower_cond(*x, f, t),
+            ExprKind::Unary(UnOp::Not, x) if !self.b.binops.contains_key(&c.0) && matches!(self.kind(self.body_ty(*x)), TyKind::Bool) && !matches!(ast.expr(*x).kind(), ExprKind::Let(..)) => self.lower_cond(*x, f, t),
             _ => {
                 // a condition is a terminating scope: its temporaries (`c.borrow().len() == 0`)
                 // are dropped before either branch runs
@@ -459,7 +459,7 @@ impl<'a> Lcx<'a> {
                 self.pats.push(p);
             }
             fn expr(&mut self, e: ExprId) {
-                if !matches!(self.ast.expr(e).kind, ExprKind::Closure(_) | ExprKind::Async(..) | ExprKind::ConstBlock(_)) {
+                if !matches!(self.ast.expr(e).kind(), ExprKind::Closure(_) | ExprKind::Async(..) | ExprKind::ConstBlock(_)) {
                     walk_expr(self, e);
                 }
             }
@@ -473,7 +473,7 @@ impl<'a> Lcx<'a> {
 
     /// Does an `if` condition bind (`let` alone or in a `&&` chain)?
     pub(super) fn cond_has_let(&self, c: ExprId) -> bool {
-        match &self.ast().expr(c).kind {
+        match &self.ast().expr(c).kind() {
             ExprKind::Let(..) => true,
             ExprKind::Binary(BinOp::And | BinOp::Or, a, b) => self.cond_has_let(*a) || self.cond_has_let(*b),
             ExprKind::Paren(x) => self.cond_has_let(*x),
@@ -484,7 +484,7 @@ impl<'a> Lcx<'a> {
     /// The value of `e` is owned by the expression (an rvalue, or a field of one: `make().1`
     /// moves the field out of the temporary), not by a local / static / pointee place.
     pub(super) fn rvalue_rooted(&mut self, e: ExprId) -> bool {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
                 // a field reached through an autoderef of a reference, raw pointer or overloaded
                 // Deref (`get().desc`, `src(0)?.desc`) lies in the pointee: a place the
@@ -515,7 +515,7 @@ impl<'a> Lcx<'a> {
     /// it becomes one temporary (as_temp, with its temporary scope) and the projection is a
     /// place inside it -- moves out of it are move paths of that temporary.
     pub(super) fn rvalue_proj(&mut self, e: ExprId) -> Option<(ExprId, Vec<(u32, u32)>)> {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             ExprKind::Paren(x) => self.rvalue_proj(*x),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
                 let x = *x;
@@ -579,7 +579,7 @@ impl<'a> Lcx<'a> {
     /// fields are copied out (typeck requires them Copy: moving out of a borrow is E0507) and nothing
     /// of it is dropped; only a value expression's temporary owns what the update leaves behind.
     pub(super) fn base_is_borrowed_place(&self, e: ExprId) -> bool {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             ExprKind::Paren(x) => self.base_is_borrowed_place(*x),
             ExprKind::Path(_) => self.is_place_expr(e),
             ExprKind::Field(x, _) | ExprKind::TupleField(x, _) => {
@@ -596,7 +596,7 @@ impl<'a> Lcx<'a> {
     }
 
     pub(super) fn is_place_expr(&self, e: ExprId) -> bool {
-        match &self.ast().expr(e).kind {
+        match &self.ast().expr(e).kind() {
             // statics are places: borrowed in place (`STATIC.method()`), never copied or dropped
             ExprKind::Path(_) => match self.b.res.get(&e.0) {
                 Some(Res::Local(_)) => true,
@@ -779,7 +779,7 @@ impl<'a> Lcx<'a> {
         let xt = self.body_ty(x);
         // `*tmp_box` of a temporary Box is the owned contents (temp_box_deref), not a place:
         // what the arms move out of it is tracked like any rvalue scrutinee
-        let owned_deref = matches!(self.ast().expr(x).kind, ExprKind::Unary(UnOp::Deref, b) if self.temp_box_deref(b));
+        let owned_deref = matches!(self.ast().expr(x).kind(), ExprKind::Unary(UnOp::Deref, b) if self.temp_box_deref(b));
         if self.is_place_expr(x) && !owned_deref {
             // a field of a value expression (`mk().0`, `three().1.0`): the place lies in one
             // temporary of the scrutinee's temporary scope (rustc expr_as_place: as_temp of the
@@ -1108,7 +1108,7 @@ impl<'a> Lcx<'a> {
     /// call's block is no dead code: what this decides is only whose steps the call's are.)
     pub(super) fn promoted_call(&mut self, x: ExprId) -> bool {
         let ast = self.ast();
-        let ExprKind::Call(f, args) = ast.expr(strip_paren(ast, x)).kind.clone() else { return false };
+        let ExprKind::Call(f, args) = ast.expr(strip_paren(ast, x)).kind() else { return false };
         let TyKind::FnDef(d, ..) = self.kind(self.body_ty(f)) else { return false };
         self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.is_const) && ast.list(args).iter().all(|a| self.promotable(*a))
     }

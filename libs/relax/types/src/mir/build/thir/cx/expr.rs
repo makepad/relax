@@ -56,7 +56,7 @@ impl Cx<'_> {
         // their adjustments, so apply those from the inside out under the inner node's scope.
         let mut parens = Vec::new();
         let mut inner = e;
-        while let A::Paren(x) = self.ast().expr(inner).kind {
+        while let A::Paren(x) = self.ast().expr(inner).kind() {
             parens.push(inner);
             inner = x;
         }
@@ -272,7 +272,7 @@ impl Cx<'_> {
         let tcx = self.tcx();
         let span = self.espan(e);
         let expr_ty = self.ety(e)?;
-        let kind = match ast.expr(e).kind {
+        let kind = match ast.expr(e).kind() {
             A::MethodCall(recv, row) => return self.method_call(e, recv, *ast.row(row), expr_ty),
             A::Call(fun, args) => return self.call(e, fun, ast.list(args), expr_ty),
             A::Paren(_) => unreachable!("parentheses were removed before mirroring"),
@@ -400,7 +400,7 @@ impl Cx<'_> {
                     return self.overloaded_operator(e, m, Box::new([arg]), expr_ty);
                 }
                 let xe = super::strip_paren(ast, x);
-                match (op, ast.expr(xe).kind) {
+                match (op, ast.expr(xe).kind()) {
                     (ast::UnOp::Neg, A::Lit(_)) => ExprKind::Literal { expr: xe, neg: true },
                     (ast::UnOp::Not, _) => ExprKind::Unary { op: MUnOp::Not, arg: self.mirror_expr(x)? },
                     _ => ExprKind::Unary { op: MUnOp::Neg, arg: self.mirror_expr(x)? },
@@ -539,7 +539,7 @@ impl Cx<'_> {
     fn convert_arm(&mut self, node: u32, arm: &ast::Arm) -> BuildResult<ArmId> {
         let ast = self.ast();
         let pat_span = self.pat_span(arm.pat);
-        let body_hi = ast.expr(arm.body).hi;
+        let body_hi = ast.expr_hi(arm.body);
         let span = self.span(pat_span.lo, body_hi.max(pat_span.hi));
         let scope = self.node_scope(Node::Arm(node), span)?;
         self.pat_hint = pat_span.lo;
@@ -700,7 +700,7 @@ impl Cx<'_> {
         };
         // Tuple-like ADTs are represented as `ExprKind::Call`; we convert them here.
         let callee_expr = super::strip_paren(ast, fun);
-        if let (A::Path(_), Some(Res::Def(d))) = (ast.expr(callee_expr).kind, tb.res.get(&callee_expr.0).copied()) {
+        if let (A::Path(_), Some(Res::Def(d))) = (ast.expr(callee_expr).kind(), tb.res.get(&callee_expr.0).copied()) {
             if matches!(prog.def(d).kind, DefKind::Variant | DefKind::Struct) && matches!(tcx.tys.kind(expr_ty), TyKind::Adt(..)) {
                 let (adt, adt_args) = self.adt_args(expr_ty, span)?;
                 let variant_index = if prog.def(d).kind == DefKind::Variant { VariantIdx(prog.def(d).sub) } else { VariantIdx(0) };
@@ -975,7 +975,7 @@ impl Cx<'_> {
         } else {
             // casting an enum variant's discriminant
             let src = super::strip_paren(ast, source);
-            let discr = match (ast.expr(src).kind, tb.res.get(&src.0).copied(), tcx.tys.kind(source_ty)) {
+            let discr = match (ast.expr(src).kind(), tb.res.get(&src.0).copied(), tcx.tys.kind(source_ty)) {
                 (A::Path(_), Some(Res::Def(d)), TyKind::Adt(adt, _, _)) if prog.def(d).kind == DefKind::Variant => {
                     let idx = prog.def(d).sub;
                     tcx.adts.get(adt).and_then(|a| a.discriminant_for_variant(tcx, prog, idx))
