@@ -1107,6 +1107,60 @@ impl Drop for AppAndDep {
     }
 }
 
+#[test]
+fn restricted_single_reexport_does_not_leak_across_crates_via_glob() {
+    let dep = "mod inner { pub(crate) fn f() -> u32 { 1 } }
+        pub mod m { pub(crate) use super::inner::f; }
+        pub mod host { pub fn f() -> u32 { 2 } }";
+    let app = "mod combined { pub use dep::m::*; pub use dep::host::*; }
+        pub fn call() -> u32 {
+            let mut selected = combined::f;
+            let _ = selected();
+            selected = dep::host::f;
+            selected()
+        }";
+    let ws = AppAndDep::new("restricted-reexport", app, dep);
+    // The local's inferred fn-item type admits only host::f, even though both f's return u32.
+    let (code, stderr) = ws.check();
+    assert_eq!(code, 0, "the public glob must supply host::f unambiguously: {stderr}");
+}
+
+#[test]
+fn restricted_item_does_not_shadow_pub_glob_across_crates() {
+    let dep = "pub mod m { pub(crate) fn g(_a: u32, _b: u32) {} }
+        pub mod host { pub fn g() -> u32 { 7 } }";
+    let app = "mod combined { pub use dep::m::*; pub use dep::host::*; }
+        pub fn call() -> u32 { combined::g() }";
+    let ws = AppAndDep::new("restricted-item", app, dep);
+    let (code, stderr) = ws.check();
+    assert_eq!(code, 0, "the zero-argument public g must be selected: {stderr}");
+}
+
+#[test]
+fn restricted_single_reexport_remains_visible_within_same_crate() {
+    let dep = "mod inner { pub(crate) fn h() -> u32 { 3 } }
+        pub mod a { pub(crate) use super::inner::h; }
+        mod b { use crate::a::*; pub fn call() -> u32 { h() } }
+        pub fn call() -> u32 { b::call() }";
+    let app = "pub mod outer {
+            pub mod child { pub(super) use dep::call as parent_only; }
+            mod sibling { use super::child::*; pub fn call() -> u32 { parent_only() } }
+            pub fn call() -> u32 { child::parent_only() + sibling::call() }
+        }";
+    let ws = AppAndDep::new("restricted-scope", app, dep);
+    let (code, stderr) = ws.check();
+    assert_eq!(code, 0, "the crate sibling, parent and its other child can use their imports: {stderr}");
+
+    ws.write("ws/app/lib.rs", &format!("{app}
+        mod uncle {{ pub fn from_uncle() -> u32 {{ crate::outer::child::parent_only() }} }}
+        pub fn from_another_crate() -> u32 {{ dep::a::h() }}"));
+    let (code, stderr) = ws.check();
+    assert_ne!(code, 0, "uses outside the restricting scopes must fail: {stderr}");
+    for name in ["parent_only", "h"] {
+        assert!(stderr.contains(&format!("E0603: function import `{name}` is private")), "{name} must be diagnosed as private: {stderr}");
+    }
+}
+
 /// The checked crates whose verdicts a check reused.
 fn unchanged_crates(stderr: &str) -> usize {
     stderr.lines().find_map(|l| l.strip_prefix("relax check: ")?.split_once(" crates unchanged since a passing check"))

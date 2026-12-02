@@ -1,7 +1,6 @@
 //! Privacy of paths (rustc_resolve `PrivacyError`, reported as E0603): a path segment looked
-//! up in a module must name a binding the path's module can see. Item bindings carry their
-//! written visibility (`pub(crate)`, `pub(super)`, `pub(in path)`); an import binding is `pub`
-//! or private to its module.
+//! up in a module must name a binding the path's module can see. Items and single imports
+//! carry their written visibility.
 use super::*;
 
 pub struct PrivacyError {
@@ -17,18 +16,8 @@ pub struct PrivacyError {
 }
 
 impl Program {
-    /// Visibility of module `m`'s binding `name` -> `d`, the item's written visibility when the
-    /// item is a plain item of `m` in the same crate.
+    /// Visibility of module `m`'s binding `name` -> `d` for privacy checks.
     pub(super) fn precise_vis(&self, m: u32, name: Sym, ns_type: bool, d: DefId) -> BindVis {
-        let md = &self.mods[m as usize];
-        if !md.import_pub.contains_key(&(name, ns_type)) {
-            let def = self.def(d);
-            if def.krate == md.krate && def.scope == m && def.item.0 != u32::MAX {
-                if let Some(it) = self.files.get(def.file as usize).and_then(|f| f.ast.items.get(def.item.0 as usize)) {
-                    return self.vis_module(def.file, def.scope, &it.vis());
-                }
-            }
-        }
         self.binding_vis(m, name, ns_type, d)
     }
 

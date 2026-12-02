@@ -316,6 +316,9 @@ pub struct Def {
 
 pub const IMPORT_PUB: u8 = 1;
 pub const IMPORT_EXTERN: u8 = 2;
+/// Single import with restricted visibility (`pub(crate)`, `pub(super)`, `pub(in path)`).
+/// Its restricting module id lives in `Module::import_vis`.
+pub const IMPORT_RESTRICTED: u8 = 4;
 /// `Import::bound`: the namespaces this import bound, the injected prelude crate, an empty `{}` group
 pub const BOUND_TYPES: u8 = 1;
 pub const BOUND_VALUES: u8 = 2;
@@ -347,9 +350,10 @@ pub struct Module {
     pub globs: Vec<(DefId, BindVis)>,
     /// traits imported `as _` (in scope for method calls, no name)
     pub anon_traits: Vec<(DefId, bool)>,
-    /// import bindings (name, type ns) -> IMPORT_PUB (`pub use`) | IMPORT_EXTERN (`extern crate`);
-    /// an item's own binding has its item's visibility
+    /// single import flags keyed by (name, type ns); an item's own binding has its item's visibility
     pub import_pub: HashMap<(Sym, bool), u8>,
+    /// restricting module id for single imports whose `import_pub` entry has `IMPORT_RESTRICTED`
+    pub import_vis: HashMap<(Sym, bool), u32>,
 }
 
 /// How good an import path is to suggest: this crate's, then std's facade, then other crates',
@@ -435,7 +439,7 @@ pub struct UseUndo {
     done: bool,
     glob: bool,
     bound: u8,
-    gone: Vec<(bool, Sym, DefId, u8)>,
+    gone: Vec<(bool, Sym, DefId, u8, Option<u32>)>,
 }
 
 pub struct Import {
@@ -1758,7 +1762,13 @@ impl Program {
             }
             for (def, vis) in &m.globs { if !skip_globs || self.def(*def).kind != DefKind::Mod || files.contains(self.file_paths.get(self.mods[self.def(*def).sub as usize].file as usize).map_or("", String::as_str)) { bindings.push(format!("glob {} {}", vis.map_or_else(|| "pub".to_owned(), |v| key(self.mods[v as usize].def)), key(*def))); } }
             for (def, public) in &m.anon_traits { bindings.push(format!("trait {public} {}", key(*def))); }
-            for ((name, types), public) in &m.import_pub { if kept(*name, None) { bindings.push(format!("visibility {} {types} {}", self.syms.str(*name), public & IMPORT_PUB != 0)); } }
+            for (&(name, types), &flags) in &m.import_pub {
+                if kept(name, None) {
+                    let vis = flags & (IMPORT_PUB | IMPORT_RESTRICTED);
+                    let target = m.import_vis.get(&(name, types)).map(|&v| key(self.mods[v as usize].def));
+                    bindings.push(format!("visibility {} {types} {vis} {target:?}", self.syms.str(name)));
+                }
+            }
             bindings.sort();
             out.entry(module).or_default().push(format!("{bindings:?}"));
         }
@@ -1778,7 +1788,8 @@ impl Program {
                 let _ = writeln!(out, "{:?}", entries);
             }
             let mut vis: Vec<_> = m.import_pub.iter().collect(); vis.sort_by_key(|(s, _)| **s);
-            let _ = writeln!(out, "{:?}", vis);
+            let mut restricted: Vec<_> = m.import_vis.iter().collect(); restricted.sort_by_key(|(s, _)| **s);
+            let _ = writeln!(out, "{:?} {:?}", vis, restricted);
         }
         for i in &self.imports {
             let _ = writeln!(out, "{} {} {:?} {:?} {} {} {} {} {}", i.module, i.global, i.segs, i.bind, i.glob, i.is_pub, i.done, i.file, i.pos);
@@ -2795,7 +2806,7 @@ impl Program {
                 if m.values.get(&name).is_some_and(|d| self.defs[d.0 as usize].scope != im.module) { m.values.remove(&name); }
             }
         }
-        for m in &mut self.mods { m.globs.clear(); m.anon_traits.clear(); m.import_pub.clear(); }
+        for m in &mut self.mods { m.globs.clear(); m.anon_traits.clear(); m.import_pub.clear(); m.import_vis.clear(); }
         self.imports.retain(|i| self.mods[i.module as usize].krate != krate);
         for i in &mut self.imports { i.done = false; i.bound &= BOUND_INJECTED | BOUND_PREFIX_ONLY | BOUND_SELF_ONLY; }
         let old: Vec<_> = self.defs.iter().enumerate().filter(|(_, d)| d.krate == krate).map(|(i, _)| DefId(i as u32)).collect();
@@ -2804,7 +2815,7 @@ impl Program {
         for (i, imp) in self.impls.iter().enumerate() { self.defs[imp.def.0 as usize].sub = i as u32; }
         for m in &mut self.mods {
             if m.krate == krate {
-                m.types.clear(); m.values.clear(); m.macros.clear(); m.globs.clear(); m.anon_traits.clear(); m.import_pub.clear();
+                m.types.clear(); m.values.clear(); m.macros.clear(); m.globs.clear(); m.anon_traits.clear(); m.import_pub.clear(); m.import_vis.clear();
             }
         }
         self.item_defs.retain(|_, d| self.defs[d.0 as usize].krate != krate);
@@ -2925,8 +2936,9 @@ impl Program {
                     let md = &mut self.mods[m as usize];
                     let d = if is_type { md.types.remove(&name) } else { md.values.remove(&name) };
                     let flags = md.import_pub.remove(&(name, is_type)).unwrap_or(0);
+                    let rvis = md.import_vis.remove(&(name, is_type));
                     if let Some(d) = d {
-                        gone.push((is_type, name, d, flags));
+                        gone.push((is_type, name, d, flags, rvis));
                     }
                 }
             }
@@ -2968,8 +2980,9 @@ impl Program {
                 let md = &mut self.mods[m as usize];
                 let d = if is_type { md.types.remove(&name) } else { md.values.remove(&name) };
                 let flags = md.import_pub.remove(&(name, is_type)).unwrap_or(0);
+                let rvis = md.import_vis.remove(&(name, is_type));
                 if let Some(d) = d {
-                    gone.push((is_type, name, d, flags));
+                    gone.push((is_type, name, d, flags, rvis));
                 }
             }
             undo.push(UseUndo { index: i, module: m, bind: Some(name), done: true, glob: false, bound, gone });
@@ -3022,18 +3035,27 @@ impl Program {
             let im = &self.imports[u.index];
             if let (true, Some(name)) = (im.done, im.bind) {
                 let md = &mut self.mods[u.module as usize];
-                if im.bound & BOUND_TYPES != 0 { md.types.remove(&name); md.import_pub.remove(&(name, true)); }
-                if im.bound & BOUND_VALUES != 0 { md.values.remove(&name); md.import_pub.remove(&(name, false)); }
+                if im.bound & BOUND_TYPES != 0 {
+                    md.types.remove(&name);
+                    md.import_pub.remove(&(name, true));
+                    md.import_vis.remove(&(name, true));
+                }
+                if im.bound & BOUND_VALUES != 0 {
+                    md.values.remove(&name);
+                    md.import_pub.remove(&(name, false));
+                    md.import_vis.remove(&(name, false));
+                }
             }
             let im = &mut self.imports[u.index];
             im.bind = u.bind;
             im.done = u.done;
             im.glob = u.glob;
             im.bound = u.bound;
-            for (is_type, name, d, flags) in u.gone {
+            for (is_type, name, d, flags, rvis) in u.gone {
                 let md = &mut self.mods[u.module as usize];
                 if is_type { md.types.insert(name, d); } else { md.values.insert(name, d); }
                 md.import_pub.insert((name, is_type), flags);
+                if let Some(vm) = rvis { md.import_vis.insert((name, is_type), vm); }
             }
         }
         self.forget_bindings();
@@ -3054,10 +3076,12 @@ impl Program {
             if bound & BOUND_VALUES != 0 {
                 md.values.remove(&name);
                 md.import_pub.remove(&(name, false));
+                md.import_vis.remove(&(name, false));
             }
             if bound & BOUND_TYPES != 0 {
                 md.types.remove(&name);
                 md.import_pub.remove(&(name, true));
+                md.import_vis.remove(&(name, true));
             }
         }
         self.imports_of_module.clear();
@@ -3183,6 +3207,7 @@ impl Program {
             globs: Vec::new(),
             anon_traits: Vec::new(),
             import_pub: HashMap::default(),
+            import_vis: HashMap::default(),
         });
         idx
     }
@@ -4088,7 +4113,8 @@ impl Program {
     /// item is not found.
     pub fn import_vis(&self, im: &Import) -> BindVis {
         let Some(f) = self.files.get(im.file as usize) else { return Some(self.mods[im.module as usize].normal) };
-        let item = f.ast.items.iter().find(|it| it.lo == im.pos && matches!(it.kind, ItemKind::Use { .. } | ItemKind::ExternCrate(_)));
+        let at_pos = || f.ast.items.iter().filter(|it| it.lo == im.pos && matches!(it.kind, ItemKind::Use { .. } | ItemKind::ExternCrate(_)));
+        let item = at_pos().find(|it| !it.vis().is_private() == im.is_pub).or_else(|| at_pos().next());
         match item {
             Some(it) => self.vis_module(im.file, im.module, &it.vis()),
             None => Some(self.mods[im.module as usize].normal),
@@ -4853,12 +4879,18 @@ impl Program {
             }
             return true;
         }
-        let is_pub = self.imports[i].is_pub;
         if self.imports_done && (tdef.is_some() || vdef.is_some()) {
             self.scope_cache.clear();
         }
         let (ext, ipos, ifile, injected) = (self.imports[i].ext, self.imports[i].pos, self.imports[i].file, self.imports[i].bound & BOUND_INJECTED != 0);
-        let flags = is_pub as u8 | if ext { IMPORT_EXTERN } else { 0 };
+        let imp_vis = self.open_import_vis(i as u32);
+        let normal = self.mods[module as usize].normal;
+        let (vis_flag, vis_mod) = match imp_vis {
+            None => (IMPORT_PUB, None),
+            Some(vm) if vm == normal => (0, None),
+            Some(vm) => (IMPORT_RESTRICTED, Some(vm)),
+        };
+        let flags = vis_flag | if ext { IMPORT_EXTERN } else { 0 };
         for (ns_type, found) in [(true, tdef), (false, vdef)] {
             let Some(d) = found else { continue };
             let (bit, clash) = if ns_type { (BOUND_TYPES, CLASH_TYPES) } else { (BOUND_VALUES, CLASH_VALUES) };
@@ -4868,6 +4900,11 @@ impl Program {
                 None => {
                     if ns_type { m.types.insert(bind, d); } else { m.values.insert(bind, d); }
                     m.import_pub.insert((bind, ns_type), flags);
+                    if let Some(vm) = vis_mod {
+                        m.import_vis.insert((bind, ns_type), vm);
+                    } else {
+                        m.import_vis.remove(&(bind, ns_type));
+                    }
                     self.imports[i].bound |= bit;
                 }
                 Some(old) => {
@@ -5027,15 +5064,21 @@ impl Program {
     /// Visibility of module `m`'s own binding `name` resolving to `d`.
     fn binding_vis(&self, m: u32, name: Sym, ns_type: bool, d: DefId) -> BindVis {
         let md = &self.mods[m as usize];
-        let is_pub = match md.import_pub.get(&(name, ns_type)) {
-            Some(p) => p & IMPORT_PUB != 0,
-            None => self.def(d).is_pub,
-        };
-        if is_pub {
-            None
-        } else {
-            Some(md.normal)
+        if let Some(&p) = md.import_pub.get(&(name, ns_type)) {
+            if p & IMPORT_PUB != 0 { return None; }
+            if p & IMPORT_RESTRICTED != 0 {
+                return Some(md.import_vis.get(&(name, ns_type)).copied().unwrap_or(self.crates[md.krate as usize].root_mod));
+            }
+            return Some(md.normal);
         }
+        let def = self.def(d);
+        if !def.is_pub { return Some(md.normal); }
+        if def.krate == md.krate && def.scope == m && def.item.0 != u32::MAX {
+            if let Some(it) = self.files.get(def.file as usize).and_then(|f| f.ast.items.get(def.item.0 as usize)) {
+                return self.vis_module(def.file, def.scope, &it.vis());
+            }
+        }
+        None
     }
 
     /// Whether this program's name resolutions recorded every import use they went through:
@@ -5296,7 +5339,7 @@ impl Program {
     /// Resolves a path to a container (module, enum, trait, type). `from_root`: 2015-style
     /// use paths are crate-relative.
     /// The module a visibility restricts an item declared in module `scope` to (None: `pub`,
-    /// visible everywhere): private / `pub(self)` its own module, `pub` the crate root,
+    /// visible everywhere): private / `pub(self)` its own module, `pub(crate)` the crate root,
     /// `pub(super)` the parent, `pub(in path)` that module (rustc ty::Visibility::Restricted).
     pub fn vis_module(&self, file: u32, scope: u32, vis: &Vis) -> Option<u32> {
         let normal = self.mods[scope as usize].normal;
@@ -5308,12 +5351,11 @@ impl Program {
             VisKind::In(p) => {
                 let p = self.files[file as usize].ast.row(p);
                 let segs = path_segs(self, file, p);
-                let d = self.resolve_mod_path(normal, p.global(), &segs, false, false)?;
-                if self.def(d).kind == DefKind::Mod {
-                    Some(self.def(d).sub)
-                } else {
-                    None
-                }
+                let run = import_run_active().then(|| IMPORT_RUN.with(|r| r.replace(ImportRun { block: false, ..r.get() })));
+                let target = self.resolve_mod_path(normal, p.global(), &segs, false, false);
+                if let Some(run) = run { IMPORT_RUN.with(|r| r.set(run)); }
+                let root = self.crates[self.mods[normal as usize].krate as usize].root_mod;
+                Some(target.map(|d| self.def(d)).filter(|d| d.kind == DefKind::Mod).map_or(root, |d| d.sub))
             }
         }
     }

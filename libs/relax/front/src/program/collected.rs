@@ -66,7 +66,10 @@ impl Codec for Module {
         if !self.macros.is_empty() { put_sym_def_map(&self.macros, w); }
         if !self.globs.is_empty() { self.globs.put(w); }
         if !self.anon_traits.is_empty() { self.anon_traits.put(w); }
-        if !self.import_pub.is_empty() { self.import_pub.put(w); }
+        if !self.import_pub.is_empty() {
+            self.import_pub.put(w);
+            self.import_vis.put(w);
+        }
     }
     fn get(r: &mut Decode<'_>) -> Option<Self> {
         let flags = u8::get(r)?;
@@ -81,8 +84,8 @@ impl Codec for Module {
         let macros = if flags & 16 != 0 { get_sym_def_map(r)? } else { Default::default() };
         let globs = if flags & 32 != 0 { Codec::get(r)? } else { Vec::new() };
         let anon_traits = if flags & 64 != 0 { Codec::get(r)? } else { Vec::new() };
-        let import_pub = if flags & 128 != 0 { Codec::get(r)? } else { Default::default() };
-        Some(Self { def, lexical_parent, normal, parent_mod, krate, file, types, values, macros, globs, anon_traits, import_pub })
+        let (import_pub, import_vis) = if flags & 128 != 0 { (Codec::get(r)?, Codec::get(r)?) } else { Default::default() };
+        Some(Self { def, lexical_parent, normal, parent_mod, krate, file, types, values, macros, globs, anon_traits, import_pub, import_vis })
     }
 }
 
@@ -808,15 +811,27 @@ mod collected_key_tests {
         assert_eq!((imback.module, imback.global, &imback.segs, imback.bind, imback.glob, imback.is_pub, imback.done, imback.file, imback.pos, imback.ext, imback.bound),
             (im.module, im.global, &im.segs, im.bind, im.glob, im.is_pub, im.done, im.file, im.pos, im.ext, im.bound));
 
-        // Module
+    }
+
+    #[test]
+    fn collected_module_codec_roundtrips_import_vis() {
         let mut types = HashMap::default();
         types.insert(10, DefId(50));
         types.insert(500, DefId(52));
-        let m = Module { def: DefId(1), lexical_parent: None, normal: 0, parent_mod: Some(0), krate: 2, file: 3, types, values: Default::default(), macros: Default::default(), globs: vec![], anon_traits: vec![(DefId(7), true)], import_pub: Default::default() };
+        let mut m = Module { def: DefId(1), lexical_parent: None, normal: 0, parent_mod: Some(0), krate: 2, file: 3, types, values: Default::default(), macros: Default::default(), globs: vec![], anon_traits: vec![(DefId(7), true)], import_pub: Default::default(), import_vis: Default::default() };
         let mb = crate::crate_image::encode(&m);
         let mback: Module = crate::crate_image::decode(&mb).unwrap();
         assert_eq!((mback.def, mback.lexical_parent, mback.normal, mback.parent_mod, mback.krate, mback.file, &mback.anon_traits),
             (m.def, m.lexical_parent, m.normal, m.parent_mod, m.krate, m.file, &m.anon_traits));
         assert_eq!(mback.types, m.types);
+        assert!(mback.import_pub.is_empty() && mback.import_vis.is_empty());
+
+        m.import_pub.insert((10, true), IMPORT_PUB);
+        m.values.insert(10, DefId(63));
+        m.import_pub.insert((10, false), IMPORT_RESTRICTED);
+        m.import_vis.insert((10, false), 7);
+        let back: Module = crate::crate_image::decode(&crate::crate_image::encode(&m)).unwrap();
+        assert_eq!(back.import_pub, m.import_pub);
+        assert_eq!(back.import_vis, m.import_vis);
     }
 }
