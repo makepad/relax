@@ -1099,8 +1099,15 @@ impl<'a> Parser<'a> {
         if self.meta_frags.contains_key(&{ self.toks.at(lo).lo }) {
             return Err(PErr { pos: self.toks.at(lo).lo, msg: "expected identifier, found metavariable".into() });
         }
+        let mut p = lo;
+        while p < hi && matches!(self.toks.at(p).kind, T::Ident | T::RawIdent | T::PathSep) {
+            p += 1;
+        }
+        if p >= hi || self.toks.at(p).kind != T::OpenParen {
+            return Ok(());
+        }
         let mut depth = 0i32;
-        for i in lo + 1..hi {
+        for i in p..hi {
             match self.toks.at(i).kind {
                 T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
                 T::CloseParen | T::CloseBracket | T::CloseBrace => depth -= 1,
@@ -8017,6 +8024,28 @@ mod diagnostic_tests {
         let src = "macro_rules! name { () => { \".data.relax\" } }\n#[cfg(any())]\nmod gone {\n    #[link_section = concat!(name!())]\n    static S: u32 = 0;\n}\n#[link_section = concat!(name!())]\nstatic LIVE: u32 = 0;\n";
         let r = parse_owned_ctx(sess, src.as_bytes().to_vec(), None, 2021, Some(scope), "test", Some(ctx), false).map(|_| ()).map_err(|(_, msg)| msg);
         assert_eq!(r, Ok(()), "a value macro in a configured-out module");
+    }
+
+    #[test]
+    fn expr_metavariable_inside_name_value_attribute_macro_parses_while_list_rejects_it() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", "/fake/doc_concat.rs", "test", &crate::cfg::CfgSet::host(sess, &[])));
+        let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+        let ok_src = "\
+macro_rules! choose { (Signed, $a:expr, $b:expr) => { $a }; }
+macro_rules! doc_comment { ($c:expr; $($tt:tt)*) => { #[doc = $c] $($tt)* }; }
+macro_rules! comment { ($($c:expr),* $(,)?; $($tt:tt)*) => { doc_comment! { concat!($($c),*); $($tt)* } }; }
+comment! { \"8\", \"-bit \", choose!(Signed, \"signed\", \"unsigned\"); pub struct S; }
+";
+        let r = parse_owned_ctx(sess, ok_src.as_bytes().to_vec(), None, 2021, Some(scope.clone()), "test", Some(ctx.clone()), false).map(|_| ()).map_err(|(_, msg)| msg);
+        assert_eq!(r, Ok(()), "name-value attribute value macro with expr metavariables");
+
+        let bad_src = "\
+macro_rules! list_attr { ($e:expr) => { #[my_attr($e)] pub struct Bad; }; }
+list_attr!(foo);
+";
+        let err = parse_owned_ctx(sess, bad_src.as_bytes().to_vec(), None, 2021, Some(scope), "test", Some(ctx), false).map(|_| ()).map_err(|(_, msg)| msg).unwrap_err();
+        assert!(err.contains("expected a literal"), "{err}");
     }
 
     /// `diagnostic_positions` answers as `diagnostic_pos` for every token of a file with nested
