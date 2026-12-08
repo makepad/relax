@@ -8,7 +8,7 @@
 //! Check-only (reports through the lint sink); `makepad run` never calls this.
 
 use crate::ast::*;
-use crate::lint::{self, Lint};
+use crate::lint;
 use crate::program::Program;
 use crate::tcx::Tcx;
 use crate::typeck::Body;
@@ -487,6 +487,3 @@ impl<'a> Cx<'a> {
         self.div = scrut.max(all);
     }
 }
-
-#[allow(dead_code)]
-fn _lint(_: &Lint) {}

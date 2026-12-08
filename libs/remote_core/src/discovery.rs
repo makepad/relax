@@ -136,7 +136,8 @@ impl App {
     }
 }
 
-pub(crate) fn alive(pid: u32) -> bool {
+#[doc(hidden)]
+pub fn alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         extern "C" {
@@ -171,7 +172,8 @@ pub(crate) fn alive(pid: u32) -> bool {
     }
 }
 
-pub(crate) fn string(b: &[u8], i: &mut usize) -> Option<String> {
+#[doc(hidden)]
+pub fn string(b: &[u8], i: &mut usize) -> Option<String> {
     if b.get(*i) != Some(&b'"') {
         return None;
     }
@@ -209,7 +211,8 @@ pub(crate) fn string(b: &[u8], i: &mut usize) -> Option<String> {
 }
 
 /// The top-level `"key": value` pairs of one JSON object (values kept as raw text).
-pub(crate) fn fields(text: &str) -> Vec<(String, String)> {
+#[doc(hidden)]
+pub fn fields(text: &str) -> Vec<(String, String)> {
     let b = text.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -345,13 +348,10 @@ fn rewrite_fields(file: &Path, updates: &[(&str, String)]) -> std::io::Result<()
 /// runtime dir; elsewhere the temp dir (macOS's is per user already). This crate's own tests use
 /// [`crate::carrier::unix::test_root`] instead.
 pub fn registry_dir() -> std::path::PathBuf {
-    #[cfg(not(test))]
-    {
-        registry_dir_of(std::env::var_os("MAKEPAD_REMOTE_REGISTRY"), std::env::var_os("XDG_RUNTIME_DIR"))
-    }
-    #[cfg(test)]
-    {
+    if crate::carrier::unix::using_test_root() {
         crate::carrier::unix::test_root()
+    } else {
+        registry_dir_of(std::env::var_os("MAKEPAD_REMOTE_REGISTRY"), std::env::var_os("XDG_RUNTIME_DIR"))
     }
 }
 
@@ -664,7 +664,8 @@ mod registry_tests {
         let (sock, disc) = crate::carrier::unix::paths(7);
         assert_eq!(disc.parent(), Some(super::registry_dir().as_path()));
         assert_eq!(sock.parent(), Some(crate::carrier::unix::socket_dir().as_path()));
-        assert_eq!(of(Some("/told".into()), Some("/".into())), PathBuf::from("/told"), "the registry a run is told comes first");
+        let told = if cfg!(windows) { r"C:\told" } else { "/told" };
+        assert_eq!(of(Some(told.into()), Some("/".into())), PathBuf::from(told), "the registry a run is told comes first");
         assert_eq!(of(Some("told".into()), None), std::env::temp_dir(), "a relative one is not a registry");
         let runtime = if cfg!(all(unix, not(target_os = "macos"))) { PathBuf::from("/") } else { std::env::temp_dir() };
         assert_eq!(of(None, Some("/".into())), runtime, "Linux: the session's runtime dir");

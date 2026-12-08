@@ -152,7 +152,7 @@ impl<'a> Lcx<'a> {
                 // rustc_mir_transform/src/promote_consts.rs: Validator::validate_call.
                 // Runtime calls require #[rustc_promotable], even in an unsafe fn.
                 let call = match self.kind(self.body_ty(f)) {
-                    TyKind::FnDef(d, ..) => self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.is_const && s.rustc_promotable)
+                    TyKind::FnDef(d, ..) => self.u.tcx.fn_sig(&self.u.prog, d).is_some_and(|s| s.is_const() && s.rustc_promotable())
                         && self.u.tcx.is_freeze(&self.u.prog, crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), t)
                         && self.promotable(f),
                     _ => false,
@@ -406,36 +406,36 @@ impl<'a> Lcx<'a> {
                         let v: f32 = num.parse().unwrap_or(0.0);
                         let d = self.f.vreg(Cls::F32);
                         self.emit(Inst::Fconst(d, v.to_bits() as u64, false));
-                        Val::L(vec![d])
+                        Val::L(SmallVRegs::single(d))
                     } else {
                         let v: f64 = num.parse().unwrap_or(0.0);
                         let d = self.f.vreg(Cls::F64);
                         self.emit(Inst::Fconst(d, v.to_bits(), true));
-                        Val::L(vec![d])
+                        Val::L(SmallVRegs::single(d))
                     }
                 }
                 _ if self.is_wide(t) => {
                     let v = crate::const_fold::parse_int_lit(&text).unwrap_or(0);
                     let lo = self.iconst(v as u64 as i64);
                     let hi = self.iconst((v >> 64) as u64 as i64);
-                    Val::L(vec![lo, hi])
+                    Val::L(SmallVRegs::pair(lo, hi))
                 }
                 _ => {
                     let v = crate::const_fold::parse_int_lit(&text).unwrap_or(0) as i64;
                     let it = self.int_ty(t);
                     let v = extend_const(v, it);
-                    Val::L(vec![self.iconst(v)])
+                    Val::L(SmallVRegs::single(self.iconst(v)))
                 }
             },
-            LitKind::Bool(b) => Val::L(vec![self.iconst(b as i64)]),
+            LitKind::Bool(b) => Val::L(SmallVRegs::single(self.iconst(b as i64))),
             LitKind::Char => {
                 let s = unescape_str(&text);
                 let c = s.chars().next().unwrap_or('\0');
-                Val::L(vec![self.iconst(c as i64)])
+                Val::L(SmallVRegs::single(self.iconst(c as i64)))
             }
             LitKind::Byte => {
                 let b = unescape_bytes(&text);
-                Val::L(vec![self.iconst(*b.first().unwrap_or(&0) as i64)])
+                Val::L(SmallVRegs::single(self.iconst(*b.first().unwrap_or(&0) as i64)))
             }
             LitKind::Str | LitKind::RawStr => {
                 let s = unescape_str(&text);
@@ -443,14 +443,14 @@ impl<'a> Lcx<'a> {
                 let p = self.f.vreg(Cls::I);
                 self.emit(Inst::Addr(p, addr));
                 let l = self.iconst(s.len() as i64);
-                Val::L(vec![p, l])
+                Val::L(SmallVRegs::pair(p, l))
             }
             LitKind::ByteStr => {
                 let b = unescape_bytes(&text);
                 let addr = self.u.lit_sym(&b);
                 let p = self.f.vreg(Cls::I);
                 self.emit(Inst::Addr(p, addr));
-                Val::L(vec![p])
+                Val::L(SmallVRegs::single(p))
             }
             LitKind::CStr => {
                 // a fat &CStr: the bytes with their nul (CStr { inner: [c_char] })
@@ -460,7 +460,7 @@ impl<'a> Lcx<'a> {
                 let p = self.f.vreg(Cls::I);
                 self.emit(Inst::Addr(p, addr));
                 let l = self.iconst(b.len() as i64);
-                Val::L(vec![p, l])
+                Val::L(SmallVRegs::pair(p, l))
             }
         }
     }
@@ -589,7 +589,7 @@ impl<'a> Lcx<'a> {
                     if leaves.len() == 1 {
                         let lf = leaves[0];
                         if let Some(v) = self.const_leaf_at(addr.plus(lf.off as i64), lf) {
-                            return Val::L(vec![v]);
+                            return Val::L(SmallVRegs::single(v));
                         }
                     }
                 }

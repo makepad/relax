@@ -67,7 +67,7 @@ pub fn signature_anon_consts(prog: &Program, tcx: &Tcx, krate: u32) -> Vec<DefId
 pub fn body_anon_consts(prog: &Program, tcx: &Tcx, krate: u32) -> Vec<(DefId, DefId, ExprId)> {
     use crate::def_collector::NodeId;
     anon_consts(prog, tcx, krate, true).into_iter().filter_map(|def| {
-        let (_, NodeId::AnonConst(e)) = *prog.def_id_to_node_id.get(&def)? else { return None };
+        let (_, NodeId::AnonConst(e)) = prog.def_node(def)? else { return None };
         Some((def, root_owner(prog, def), e))
     }).collect()
 }
@@ -81,15 +81,27 @@ pub(crate) fn root_owner(prog: &Program, def: DefId) -> DefId {
 fn anon_consts(prog: &Program, tcx: &Tcx, krate: u32, inside: bool) -> Vec<DefId> {
     use crate::def_collector::NodeId;
     let mut out = Vec::new();
-    for (&def, &(file, node)) in &prog.def_id_to_node_id {
+    for (def, (file, node)) in prog.def_nodes() {
         let NodeId::AnonConst(e) = node else { continue };
         let d = prog.def(def);
-        if d.krate != krate || d.kind != DefKind::AnonConst { continue; }
+        if d.krate != krate || d.kind != DefKind::AnonConst || !prog.is_current_version(file) { continue; }
         // rustc_ast_lowering/src/lib.rs:3005-3022: a trivial parameter path
         // lowers directly to Param, so it has no anonymous body to type-check.
         if tcx.const_ty(prog, def).is_none() { continue; }
         let lo = prog.files[file as usize].ast.expr(e).lo;
         if in_body(prog, root_owner(prog, def), file, lo) == inside { out.push(def); }
+    }
+    // a lazily parsed body's are body-local: those of the bodies opened (every body checked
+    // here was: Providers::check_body), after the skeleton's, by owner and ordinal
+    if inside {
+        for (owner, b) in prog.body_defs.owners() {
+            if prog.def(owner).krate != krate || !prog.is_current_version(b.file) { continue; }
+            for (i, node) in b.nodes.iter().enumerate() {
+                if !matches!(node, NodeId::AnonConst(_)) || b.defs[i].kind != DefKind::AnonConst { continue; }
+                let def = DefId::body_local(owner, i as u16);
+                if tcx.const_ty(prog, def).is_some() { out.push(def); }
+            }
+        }
     }
     out.sort_unstable_by_key(|d| d.0);
     out

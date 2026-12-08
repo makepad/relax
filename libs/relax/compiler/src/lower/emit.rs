@@ -69,6 +69,65 @@ impl<'a> Lcx<'a> {
                 }
                 i => i,
             }
+        } else if self.u.aot_target {
+            match i {
+                Inst::Call(Callee::Host(s), mut args, rets) => {
+                    let name = match self.u.syms.kind(s.id) { Some(crate::syms::SymKind::Rt(n)) => n, _ => "" };
+                    match name {
+                        "divrem128" | "str_eq" => {
+                            let helper = if name == "divrem128" { "__relax_divrem128" } else { "__relax_str_eq" };
+                            if let Some(def) = self.u.aot_builtins_fn(helper) {
+                                Inst::Call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
+                            } else {
+                                Inst::Call(Callee::Host(s), args, rets)
+                            }
+                        }
+                        "panic_site" | "panic_bounds" => {
+                            let site_reg = args.pop().expect("panic site argument");
+                            let mut site_id = None;
+                            for blk in &mut self.f.blocks {
+                                for inst in &mut blk.insts {
+                                    if let Inst::Addr(r, sym) = *inst {
+                                        if r == site_reg {
+                                            if let Some(crate::syms::SymKind::Site(n)) = self.u.syms.kind(sym.id) {
+                                                site_id = Some(n);
+                                                // Neutralize SymKind::Site so zero host panic-site symbols survive into RIR.
+                                                *inst = Inst::Iconst(r, 0);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if site_id.is_some() { break; }
+                            }
+                            let site_id = site_id.expect("AOT panic site must be a compile-time site");
+                            let (file, pos, msg) = {
+                                let sites = self.u.sites.lock().unwrap_or_else(|e| e.into_inner());
+                                let site = &sites[site_id as usize];
+                                (site.file, site.pos, site.msg.clone())
+                            };
+                            let (line, col) = self.u.prog.files[file as usize].location(pos);
+                            let file_path = self.u.prog.file_paths[file as usize].clone();
+                            let loc_sym = crate::lower::glue::location_const(self.u, &file_path, line as u32, col as u32);
+                            let loc_reg = self.sym_val(loc_sym);
+                            if name == "panic_site" {
+                                let msg_sym = self.u.lit_sym(msg.as_bytes());
+                                args.push(self.sym_val(msg_sym));
+                                args.push(self.iconst(msg.len() as i64));
+                                args.push(loc_reg);
+                                let def = self.u.core_path(&["panicking", "panic_str"]).expect("core::panicking::panic_str");
+                                Inst::Call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
+                            } else {
+                                args.push(loc_reg);
+                                let def = self.u.core_path(&["panicking", "panic_bounds"]).expect("core::panicking::panic_bounds");
+                                Inst::Call(Callee::Fn(self.u.fn_id(FnKey::Inst(def, Vec::new()))), args, rets)
+                            }
+                        }
+                        _ => Inst::Call(Callee::Host(s), args, rets),
+                    }
+                }
+                i => i,
+            }
         } else { i };
         // a call that may unwind while something needs dropping: an Invoke whose unwind edge
         // runs the drops (rustc MIR: the call terminator's `unwind: Cleanup(bb)`)
@@ -109,7 +168,7 @@ impl<'a> Lcx<'a> {
         if !self.unwind_on() {
             return false;
         }
-        !self.stmt_temps.is_empty() || self.scopes.iter().any(|s| !s.is_empty()) || self.scope_temps.iter().any(|s| !s.is_empty())
+        !self.stmt_temps.is_empty() || !self.scope_locals.is_empty() || !self.scope_temps.is_empty()
     }
 
     /// The cleanup pad for the current drop state: the drops an early return would run
@@ -141,14 +200,14 @@ impl<'a> Lcx<'a> {
                 h.write_usize(es.len());
             }
         };
-        for i in 0..self.scopes.len() {
+        for i in 0..self.scope_marks.len() {
             h.write_usize(0x5c09e);
-            h.write_usize(self.scope_marks.get(i).copied().unwrap_or(0));
-            h.write_usize(self.tail_marks.get(i).copied().flatten().map_or(usize::MAX, |t| t));
-            for &li in &self.scopes[i] {
+            h.write_usize(self.scope_marks[i].stmt);
+            h.write_usize(self.scope_marks[i].tail.unwrap_or(usize::MAX));
+            for &li in &self.scope_locals[self.scope_local_range(i)] {
                 h.write_u32(li);
-                h.write_u32(self.drop_flags[li as usize].map_or(u32::MAX, |f| f.0));
-                match &self.locals[li as usize] {
+                h.write_u32(self.scratch.drop_flags[li as usize].map_or(u32::MAX, |f| f.0));
+                match &self.scratch.locals[li as usize] {
                     Some(LocalSt::Slot(a)) => h.write_u32(a.0),
                     Some(LocalSt::Regs(r)) => {
                         h.write_usize(r.len() | 0x8000_0000);
@@ -162,15 +221,12 @@ impl<'a> Lcx<'a> {
                     h.write_usize(es.len());
                 }
             }
-            if let Some(ts) = self.scope_temps.get(i) {
-                for x in ts {
-                    temp(&mut h, x);
-                }
+            let range = self.scope_temp_range(i);
+            for x in &self.scope_temps[range.clone()] {
+                temp(&mut h, x);
             }
-            if let Some(ps) = self.scope_temp_pos.get(i) {
-                for p in ps {
-                    h.write_usize(*p);
-                }
+            for &p in &self.scope_temp_pos[range] {
+                h.write_usize(p);
             }
         }
         h.write_usize(0x7e3b);
@@ -401,10 +457,11 @@ impl<'a> Lcx<'a> {
 
     pub(super) fn resolve_instance(&mut self, d: DefId, args: &[TyId]) -> crate::instance::Instance {
         self.refresh_queries();
-        if let Some(found) = self.trait_methods.get(&d).and_then(|m| m.get(args)) { return found.clone(); }
+        let key = (d, self.u.tcx.tys.mk_list(args));
+        if let Some(found) = self.trait_methods.get(&key) { return found.clone(); }
         let found = crate::instance::Instance::expect_resolve(&self.u.tcx, &self.u.prog,
             crate::tcx::TypingEnv::fully_monomorphized(&self.u.prog), d, args);
-        self.trait_methods.entry(d).or_default().insert(args.to_vec(), found.clone());
+        self.trait_methods.insert(key, found.clone());
         found
     }
 
@@ -486,7 +543,7 @@ impl<'a> Lcx<'a> {
         let l = self.layout(t);
         match &l.leaves {
             Some(leaves) => {
-                let mut v = Vec::with_capacity(leaves.len());
+                let mut v = SmallVRegs::default();
                 for lf in leaves {
                     let d = self.f.vreg(lf.cls);
                     match lf.cls {
@@ -508,8 +565,8 @@ impl<'a> Lcx<'a> {
         matches!(self.u.tcx.tys.kind(t), TyKind::Float(Prim::F64))
     }
 
-    pub(super) fn fresh_leaves(&mut self, leaves: &[Leaf]) -> Vec<VReg> {
-        let mut v = Vec::with_capacity(leaves.len());
+    pub(super) fn fresh_leaves(&mut self, leaves: &[Leaf]) -> SmallVRegs {
+        let mut v = SmallVRegs::default();
         for l in leaves {
             v.push(self.f.vreg(l.cls));
         }
@@ -631,7 +688,7 @@ impl<'a> Lcx<'a> {
     /// of their statements' temporaries too. A scope's normal end leaves its temporaries to
     /// their statement's end (a pre-2024 block tail's live to the enclosing statement's).
     pub(super) fn end_scope_storage(&mut self, from: usize, exit: bool) {
-        let lo = self.sd_scope_marks.get(from).copied().unwrap_or(self.sd.len());
+        let lo = self.scope_marks.get(from).map_or(self.sd.len(), |m| m.sd);
         self.end_storage(lo, |life| life.map_or(exit, |l| l >= from));
     }
 

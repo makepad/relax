@@ -638,7 +638,7 @@ impl<'a> L2<'a> {
             };
         }
         let object = matches!(self.kind(t), TyKind::Dyn(..));
-        let inherent_like = object || (parent != crate::program::NO_DEF && self.prog.def(parent).kind == DefKind::Impl && self.tcx.impl_trait.get(&parent).is_none());
+        let inherent_like = object || (parent != crate::program::NO_DEF && self.prog.def(parent).kind == DefKind::Impl && self.tcx.impl_trait(self.prog, parent).is_none());
         if inherent_like {
             // avoid repeatedly adding unneeded `&*`s
             if m.derefs == 1 && m.autoref != 0 && matches!(self.kind(self_ty), TyKind::Ref(..)) { return; }
@@ -676,7 +676,7 @@ impl<'a> L2<'a> {
                     let _scratch = self.tcx.tys.enter_scratch_if_none();
                     let infcx = crate::infer::InferCtxt::new(self.tcx, self.env.mode, self.env.limit);
                     let var = infcx.next_ty_var();
-                    let r = infcx.type_implements_trait(self.prog, self.env.param_env, crate::next_solver::TraitRef { def_id: tr, args: vec![crate::consts::GenericArg::Type(self.tcx.tys.erase_regions(st)), crate::consts::GenericArg::Type(var)] });
+                    let r = infcx.type_implements_trait(self.prog, self.env.param_env, crate::next_solver::TraitRef { def_id: tr, args: self.tcx.tys.mk_list(&[crate::consts::GenericArg::Type(self.tcx.tys.erase_regions(st)), crate::consts::GenericArg::Type(var)]) });
                     if !r.may_apply() { return; }
                 }
             }
@@ -889,7 +889,7 @@ impl<'a> L2<'a> {
         match self.kind(t) {
             TyKind::Str | TyKind::Slice(_) | TyKind::Dyn(..) | TyKind::Foreign(_) => false,
             TyKind::Adt(..) | TyKind::Param(_) | TyKind::Alias(..) => match self.lang(LangItem::Sized) {
-                Some(s) => self.tcx.type_implements_trait(self.prog, self.env, crate::next_solver::TraitRef { def_id: s, args: vec![crate::consts::GenericArg::Type(t)] }).must_apply_modulo_regions(),
+                Some(s) => self.tcx.type_implements_trait(self.prog, self.env, crate::next_solver::TraitRef { def_id: s, args: self.tcx.tys.mk_list(&[crate::consts::GenericArg::Type(t)]) }).must_apply_modulo_regions(),
                 None => true,
             },
             _ => true,
@@ -1423,10 +1423,10 @@ fn unsafe_attrs(prog: &Program, file: u32, attrs: &[Attr], emit: &dyn Fn(u32, &s
 }
 
 /// The item-level `unsafe_code` checks over the definitions of the checked crates marked in `own`.
-pub fn check_items(prog: &Program, own: &[bool]) {
+pub fn check_items(prog: &Program, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if !own.get(d.krate as usize).copied().unwrap_or(false) { continue; }
+        if !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) { continue; }
         if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Static | DefKind::Trait | DefKind::Impl) { continue; }
         let id = DefId(i as u32);
         let ast = &prog.files[d.file as usize].ast;
@@ -1474,12 +1474,12 @@ impl<'a> L2<'a> {
 pub const INTERNAL_EQ_TRAIT_METHOD_IMPLS: Lint = lint::lint("internal_eq_trait_method_impls");
 
 /// `InternalEqTraitMethodImpls::check_impl_item`: a hand-written `Eq::assert_receiver_is_total_eq`.
-pub fn check_eq_impls(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub fn check_eq_impls(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || d.parent == crate::program::NO_DEF { continue; }
+        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) || d.parent == crate::program::NO_DEF { continue; }
         if prog.def(d.parent).kind != DefKind::Impl || prog.syms.str(d.name) != "assert_receiver_is_total_eq" { continue; }
-        let Some(&tr) = tcx.impl_trait.get(&d.parent) else { continue };
+        let Some(tr) = tcx.impl_trait(prog, d.parent) else { continue };
         let item = prog.traits[prog.def(tr).sub as usize].iter().copied().find(|&it| prog.def(it).name == d.name);
         if !item.is_some_and(|it| diag_name(prog, it).as_deref() == Some("assert_receiver_is_total_eq")) { continue; }
         let ast = &prog.files[d.file as usize].ast;
@@ -1520,11 +1520,12 @@ fn first_use_pos(ast: &Ast, t: &UseTree) -> Option<u32> {
 }
 
 /// `use` declarations of deprecated items (rustc stability `visit_path` of the use paths).
-pub fn check_use_deprecations(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub fn check_use_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     let dp = Dp { prog, tcx };
     for (m, md) in prog.mods.iter().enumerate() {
-        if !own.get(md.krate as usize).copied().unwrap_or(false) || md.lexical_parent.is_some() { continue; }
+        if !own.get(md.krate as usize).copied().unwrap_or(false) || !prog.is_live_mod(m as u32) || md.lexical_parent.is_some() { continue; }
         let (file, items) = crate::lint_dead::module_items(prog, m as u32);
+        if !lint::in_files(files, file) { continue; }
         let ast = &prog.files[file as usize].ast;
         for &it in &items {
             let item = ast.item(it);
@@ -1551,11 +1552,11 @@ pub fn check_use_deprecations(prog: &Program, tcx: &Tcx, own: &[bool]) {
 }
 
 /// Deprecated items named in item signatures (rustc stability `visit_path` of the types and bounds).
-pub fn check_signature_deprecations(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub fn check_signature_deprecations(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     let dp = Dp { prog, tcx };
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if !own.get(d.krate as usize).copied().unwrap_or(false) { continue; }
+        if !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) { continue; }
         if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn | DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TypeAlias | DefKind::Trait | DefKind::Impl | DefKind::Const | DefKind::AssocConst | DefKind::Static) { continue; }
         let ast = &prog.files[d.file as usize].ast;
         let item = *ast.item(d.item);
@@ -1642,8 +1643,8 @@ impl<'a> L2<'a> {
             if let Some(m) = self.ty_init_error(ft, init, depth + 1) { field_err = Some(m); break; }
         }
         // a constrained layout (NonNull, NonZero ...)
-        if a.valid_start.is_some() || a.valid_end.is_some() {
-            let non_null = a.valid_start.is_some_and(|s| s > 0);
+        if a.valid_start().is_some() || a.valid_end().is_some() {
+            let non_null = a.valid_start().is_some_and(|s| s > 0);
             let msg = if non_null { "must be non-null" } else if init == InitKind::Uninit { "must be initialized inside its custom valid range" } else { return field_err };
             let _ = ty;
             return Some(format!("`{}` {}", crate::typeck::ty_to_string(false, self.prog, self.tcx, ty), msg));
@@ -1750,11 +1751,11 @@ pub const REFINING_IMPL_TRAIT_INTERNAL: Lint = lint::lint("refining_impl_trait_i
 /// not an opaque of the impl method itself ("the hidden type is not an opaque": the first
 /// refinement test of `check_refining_return_position_impl_trait_in_trait`). The bound-set and
 /// capture comparisons are not ported.
-pub fn check_refining_impls(prog: &Program, tcx: &Tcx, own: &[bool]) {
+pub fn check_refining_impls(prog: &Program, tcx: &Tcx, own: &[bool], files: Option<&std::collections::HashSet<u32>>) {
     for i in 0..prog.defs.len() {
         let d = prog.defs[i];
-        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || d.parent == crate::program::NO_DEF { continue; }
-        if prog.def(d.parent).kind != DefKind::Impl || tcx.impl_trait.get(&d.parent).is_none() { continue; }
+        if d.kind != DefKind::AssocFn || !own.get(d.krate as usize).copied().unwrap_or(false) || !lint::in_files(files, d.file) || d.parent == crate::program::NO_DEF { continue; }
+        if prog.def(d.parent).kind != DefKind::Impl || tcx.impl_trait(prog, d.parent).is_none() { continue; }
         let id = DefId(i as u32);
         let Some(&trait_m) = prog.trait_item_def_id.get(&id) else { continue };
         // the trait method has return-position impl trait: some RPITIT synthesized for it

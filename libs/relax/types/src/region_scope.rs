@@ -104,10 +104,10 @@ pub fn region_scope_tree(prog: &Program, body: &Body) -> Result<ScopeTree, Strin
     // body of its own, resolved as a constant initializer (rustc region.rs resolve_body: a body
     // owner that is not a fn or closure)
     if d.kind == DefKind::AnonConst {
-        let Some((_, crate::def_collector::NodeId::AnonConst(e))) = prog.def_id_to_node_id.get(&body.def) else { return Err("anonymous constant without an expression".into()) };
+        let Some((_, crate::def_collector::NodeId::AnonConst(e))) = prog.def_node(body.def) else { return Err("anonymous constant without an expression".into()) };
         v.enter_body(Node::Expr(e.0), true);
-        v.extend_borrows(*e, None);
-        v.expr(*e, true);
+        v.extend_borrows(e, None);
+        v.expr(e, true);
         return Ok(v.tree);
     }
     match file.ast.item(d.item).kind {

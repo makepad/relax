@@ -64,9 +64,9 @@ impl crate::mir::transform::qualifs::ConstQualifsProvider for BuildProvider<'_> 
                 Some(o) => (o, def),
                 None => {
                     use crate::def_collector::NodeId;
-                    let kind = match self.prog.def_id_to_node_id.get(&def) {
-                        Some(&(_, NodeId::AnonConst(e))) => BodyKind::AnonConst(e),
-                        Some(&(_, NodeId::InlineConst(e))) => BodyKind::InlineConst(e),
+                    let kind = match self.prog.def_node(def) {
+                        Some((_, NodeId::AnonConst(e))) => BodyKind::AnonConst(e),
+                        Some((_, NodeId::InlineConst(e))) => BodyKind::InlineConst(e),
                         _ => return Err(Blocked("not a body owner")),
                     };
                     let mut root = self.prog.def(def).parent;

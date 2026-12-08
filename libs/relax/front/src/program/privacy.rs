@@ -83,7 +83,7 @@ impl Program {
             }
             if !visible {
                 if let Some((fd, ns)) = hidden {
-                    let flags = self.mods[m as usize].import_pub.get(&(name, ns)).copied();
+                    let flags = self.mods[m as usize].import_pub_get(&(name, ns));
                     return Some(PrivacyError { name, def: fd, import: flags.is_some(), ext: flags.map_or(false, |f| f & IMPORT_EXTERN != 0), ambiguous: false, lint: false });
                 }
             }
@@ -168,7 +168,7 @@ impl Program {
     /// two globs meet), so the answer is per (module, name, namespace) and cached.
     fn glob_ambiguity_in(&self, m: u32, name: Sym, ns_type: bool, skip_direct: bool, seen: &mut crate::fxhash::HashMap<u32, u8>) -> u8 {
         let md = &self.mods[m as usize];
-        if md.globs.is_empty() || (!skip_direct && (if ns_type { md.types.contains_key(&name) } else { md.values.contains_key(&name) })) {
+        if md.globs().is_empty() || (!skip_direct && (if ns_type { md.types.contains_key(&name) } else { md.values.contains_key(&name) })) {
             return 0;
         }
         if let Some(r) = self.glob_amb_cache.get(&(m, name, ns_type, skip_direct)) { return r; }
@@ -179,7 +179,7 @@ impl Program {
         // what each glob gives `m` (its own lookup's answers: in a glob cycle a lookup entering at
         // the glob's module can find another binding); a name `m` binds itself (`skip_direct`):
         // each glob's module looked up on its own
-        let answers = self.glob_answers(m, name, ns_type).unwrap_or_else(|| md.globs.iter().map(|&(g, _)| {
+        let answers = self.glob_answers(m, name, ns_type).unwrap_or_else(|| md.globs().iter().map(|&(g, _)| {
             let gd = self.def(g);
             (g, match gd.kind {
                 DefKind::Mod => self.glob_binding(gd.sub, name, ns_type),
@@ -197,7 +197,7 @@ impl Program {
             if !self.vis_visible(v, m) {
                 continue;
             }
-            let v = self.vis_min(md.globs.iter().find(|x| x.0 == g).and_then(|x| x.1), v);
+            let v = self.vis_min(md.globs().iter().find(|x| x.0 == g).and_then(|x| x.1), v);
             let mut inherited = || gd.kind == DefKind::Mod && self.glob_ambiguity_in(gd.sub, name, ns_type, false, seen) != 0;
             match found {
                 None => {
@@ -233,8 +233,10 @@ impl Program {
             if direct { return None; }
             // the first scope that binds the name settles it (late resolution reports no ambiguity
             // between a scope's glob and an outer scope)
-            if self.sim_ambiguity.as_ref().is_some_and(|t| self.sim_own.get(md.krate as usize).copied().unwrap_or(false) && t.contains_key(&(m, name, ns_type))) {
-                return None;
+            if self.sim_ambiguity.is_some() && self.sim_own.get(md.krate as usize).copied().unwrap_or(false) {
+                let bound_here = (if ns_type { md.types.contains_key(&name) } else { md.values.contains_key(&name) })
+                    || (!md.globs().is_empty() && self.lookup_in_module(m, name, ns_type, &mut Vec::new()).is_some());
+                if bound_here { return None; }
             }
             match md.lexical_parent {
                 Some(p) => m = p,
@@ -282,7 +284,7 @@ impl Program {
         let mut out = Vec::new();
         for (i, im) in self.imports.iter().enumerate() {
             let krate = self.mods[im.module as usize].krate;
-            if !j.has_crate(krate) || j.files.is_some_and(|fs| !fs.contains(&im.file)) || im.bound & BOUND_INJECTED != 0 {
+            if !j.has_crate(krate) || !self.is_current_version(im.file) || j.files.is_some_and(|fs| !fs.contains(&im.file)) || im.bound & BOUND_INJECTED != 0 {
                 continue;
             }
             let edition = self.crates[krate as usize].edition;

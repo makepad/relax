@@ -9,7 +9,7 @@
 use super::Carrier;
 use crate::endpoint::Endpoint;
 use crate::frame::FrameReader;
-use makepad_network::clone_tcp;
+use crate::os::clone_tcp;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
@@ -38,7 +38,7 @@ pub(crate) fn is_own(claim: &str) -> bool {
 /// 32 random bytes as hex.
 pub fn new_token() -> io::Result<String> {
     let mut b = [0u8; 32];
-    makepad_network::tls::os_random(&mut b)?;
+    crate::os::os_random(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 

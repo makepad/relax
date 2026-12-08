@@ -31,6 +31,9 @@ pub struct ServiceLimits {
     pub max_channels: usize,
 }
 
+/// The largest `audio` service message (makepad-remote's `audio::MAX_MESSAGE`).
+pub const AUDIO_MAX_MESSAGE: usize = 64 << 10;
+
 /// DATA message ceilings used on registration and on dial. A command write can contain a
 /// whole line, and an app reply or a relay can carry a whole file. A frame can contain a
 /// raw 16K-square RGBA image plus its record header.
@@ -41,7 +44,7 @@ pub(crate) fn service_limits(service: &str) -> ServiceLimits {
         "cmd" | "app" => (256 << 20, 8),
         "prof" | "gpuprof" => (512 << 20, 2), // sample and string tables, including GPU backfill
         "frames" => ((1 << 30) + crate::frame::MAX_PAYLOAD, 2),
-        "audio" => (crate::audio::MAX_MESSAGE, 2),
+        "audio" => (AUDIO_MAX_MESSAGE, 2),
         _ => ((1 << 30) + crate::frame::MAX_PAYLOAD, 8), // whole files and transparent relays
     };
     ServiceLimits { max_message, max_channels }

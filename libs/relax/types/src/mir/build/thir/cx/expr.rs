@@ -410,7 +410,7 @@ impl Cx<'_> {
             A::Closure(row) => return self.closure_expr(e, *ast.row(row), expr_ty),
             A::Path(_) => return self.convert_path_expr(e, expr_ty),
             A::ConstBlock(_) => {
-                let Some(&def) = self.prog().node_id_to_def_id.get(&(tb.file, crate::def_collector::NodeId::InlineConst(e))) else {
+                let Some(def) = self.prog().node_def_in_owner(Some(tb.def), tb.file, crate::def_collector::NodeId::InlineConst(e)) else {
                     return self.unresolved(span, "inline const definition");
                 };
                 let root_args = self.tcx().generic_indices_of(self.prog(), tb.def).identity_types_consts(&tcx.tys);
@@ -665,7 +665,7 @@ impl Cx<'_> {
             // an array receiver of a slice method: the borrow unsizes
             if let TyKind::Array(elem, _) = *tcx.tys.kind(cur.ty) {
                 if let Some(sig) = tcx.fn_sig(prog, m.def) {
-                    if let Some(&p0) = sig.params.first() {
+                    if let Some(&p0) = sig.params(&tcx.tys).first() {
                         let p0 = tcx.tys.subst(p0, tcx.tys.list(m.args));
                         let p0 = tcx.try_normalize_erasing_late_bound_regions(prog, self.root.cx.env, p0).unwrap_or(p0);
                         if matches!(*tcx.tys.kind(p0), TyKind::Ref(_, inner, _) if matches!(tcx.tys.kind(inner), TyKind::Slice(_))) {
@@ -933,7 +933,7 @@ impl Cx<'_> {
             TyKind::FnPtr(..) => Some(ty),
             TyKind::FnDef(d, args, regions) => {
                 let sig = tcx.fn_item_sig(prog, d).cloned()?;
-                let poly = tcx.tys.intern(TyKind::FnPtr(tcx.tys.mk_list(&sig.params), sig.ret, sig.header, sig.bound_regions));
+                let poly = tcx.tys.intern(TyKind::FnPtr(sig.params, sig.ret, sig.header, sig.bound_regions));
                 let args = tcx.complete_args(prog, d, tcx.tys.list(args), regions);
                 Some(tcx.tys.erase_regions(tcx.instantiate_ty(prog, d, &args, poly)))
             }

@@ -72,10 +72,10 @@ pub fn check(prog: &Program, tcx: &Tcx, body: &Body, block: BlockId) {
     let mut found = !(r.escape || r.cycle || !r.rec_seen);
     // check_drop_recursion: `fn drop(&mut self)` of an impl of `Drop`, its one input `&mut T`
     if !found && d.kind == DefKind::AssocFn && d.parent != crate::program::NO_DEF
-        && tcx.impl_trait.get(&d.parent).is_some_and(|&t| tcx.lang_items.get(crate::lang_items::LangItem::Drop) == Some(t))
+        && tcx.impl_trait(prog, d.parent).is_some_and(|t| tcx.lang_items.get(crate::lang_items::LangItem::Drop) == Some(t))
     {
         if let Some(sig) = tcx.fn_sig(prog, body.def) {
-            if let [input] = sig.params[..] {
+            if let [input] = sig.params(&tcx.tys)[..] {
                 if let TyKind::Ref(_, dropped, _) = *tcx.tys.kind(input) {
                     let mut r = Rec { prog, tcx, body, ast, env, caller: body.def, trait_args, escape: false, cycle: false, rec_seen: false, loops: Vec::new(), drop_for: Some(tcx.tys.erase_regions(dropped)) };
                     if r.block(block) { r.escape = true; }
@@ -106,7 +106,7 @@ impl<'a> Rec<'a> {
     fn is_recursive(&self, callee: DefId, args: crate::types::TyList, n: usize) -> bool {
         // the operand count of the callee must be the caller's argument count
         let caller_sig = match self.tcx.fn_sig(self.prog, self.caller) { Some(s) => s, None => return false };
-        if n != caller_sig.params.len() { return false; }
+        if n != caller_sig.params(&self.tcx.tys).len() { return false; }
         let args_v = self.tcx.tys.list(args).to_vec();
         let mut callee = callee;
         let mut call_args = args_v.clone();

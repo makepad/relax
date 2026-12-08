@@ -128,7 +128,8 @@ pub fn asked_cpu_ns() -> u64 {
 /// Counts what the calling connection thread has run since its last tick (since it started, at
 /// the first), as served (`serves`) or asked: a connection thread ticks after each piece of
 /// work, so the count follows its CPU.
-pub(crate) fn tick(serves: bool) {
+#[doc(hidden)]
+pub fn tick(serves: bool) {
     let now = thread_cpu_ns();
     let ran = now.saturating_sub(LAST.replace(now));
     let count = if serves { served() } else { &ASKED_NS };

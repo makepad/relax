@@ -119,12 +119,14 @@ pub struct Open {
 pub type OpenHandler = Arc<dyn Fn(&Conn, Open) -> Result<String, (u16, String)> + Send + Sync>;
 
 #[derive(Clone)]
-pub(crate) struct ServiceOpen {
+#[doc(hidden)]
+pub struct ServiceOpen {
     pub limits: ServiceLimits,
     pub handler: OpenHandler,
 }
 
-pub(crate) type ServiceLookup = Arc<dyn Fn(&str) -> Option<ServiceOpen> + Send + Sync>;
+#[doc(hidden)]
+pub type ServiceLookup = Arc<dyn Fn(&str) -> Option<ServiceOpen> + Send + Sync>;
 
 const STRICT_SLICE: usize = 16 << 10;
 /// Strict links answer at most four PINGs per second, with no accumulated burst allowance.
@@ -134,7 +136,8 @@ const PONG_INTERVAL: Duration = Duration::from_millis(250);
 pub struct ConnOptions {
     pub(crate) strict: bool,
     frame_slice: usize,
-    pub(crate) open_max_message: fn(&str) -> usize,
+    #[doc(hidden)]
+    pub open_max_message: fn(&str) -> usize,
 }
 
 impl Default for ConnOptions {
@@ -411,7 +414,8 @@ impl Conn {
         Self::start_registry(io, peer, initiator, lookup, hooks, options)
     }
 
-    pub(crate) fn start_registry(io: Io, peer: Hello, initiator: bool, lookup: Option<ServiceLookup>, hooks: Hooks, options: ConnOptions) -> Conn {
+    #[doc(hidden)]
+    pub fn start_registry(io: Io, peer: Hello, initiator: bool, lookup: Option<ServiceLookup>, hooks: Hooks, options: ConnOptions) -> Conn {
         let serves = lookup.is_some();
         let closed = Arc::new(AtomicBool::new(false));
         let mut reader = io.reader;
@@ -506,7 +510,7 @@ impl Conn {
     /// process that holds its end without serving it stays silent: a run that inherited a
     /// master's connection kept it open past that master's exec into its next build, and a request
     /// on it waited for good, never told the link had gone. Its open requests fail with
-    /// [`crate::link::Error::LinkLost`], and a client dials again for the next.
+    /// `makepad_remote::link::Error::LinkLost`, and a client dials again for the next.
     pub fn set_ping_limit(&self, limit: Duration) {
         self.0.ping_limit_ns.store(limit.as_nanos().min(u64::MAX as u128) as u64, Relaxed);
         self.0.work.notify_one();
@@ -1017,7 +1021,8 @@ pub struct Channel {
 impl Channel {
     /// Transfer a short-message echo service to the reader. Its writer returns the credit as it
     /// sends replies, so the reader never waits for space or a worker.
-    pub(crate) fn echo_on_reader(mut self) {
+    #[doc(hidden)]
+    pub fn echo_on_reader(mut self) {
         if let Some(c) = self.tx.current(&mut self.conn().0.st.lock().unwrap()) {
             c.echo = true;
         }
@@ -1097,6 +1102,29 @@ impl Drop for Channel {
 mod tests {
     use super::*;
 
+    /// A client connection to `ep` over a socket pair, and the endpoint's side of it.
+    #[cfg(unix)]
+    fn pair_served(ep: &crate::Endpoint) -> (Conn, Conn) {
+        use crate::hello::{self, Hello};
+        use std::os::unix::net::UnixStream;
+        let (a, b) = UnixStream::pair().unwrap();
+        let ep = ep.clone();
+        let served = std::thread::spawn(move || {
+            let (r, w, s) = (a.try_clone().unwrap(), a.try_clone().unwrap(), a);
+            ep.serve_with_options(Io { reader: FrameReader::new(Box::new(r)), writer: Box::new(w), shutdown: Box::new(move || {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }) }, "", 0, ConnOptions::default())
+        });
+        let (r, w, s) = (b.try_clone().unwrap(), b.try_clone().unwrap(), b);
+        let mut reader = FrameReader::new(Box::new(r));
+        let mut writer: Box<dyn Write + Send> = Box::new(w);
+        let ok = hello::client_handshake(&mut reader, &mut *writer, &Hello { name: "test".into(), link_id: "t".into(), ..Hello::default() }).unwrap();
+        let client = Conn::start(Io { reader, writer, shutdown: Box::new(move || {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }) }, ok, true, None, Hooks::default());
+        (client, served.join().unwrap().unwrap())
+    }
+
     #[test]
     fn strict_pongs_have_one_pending_reply_and_no_burst() {
         let mut st = State::default();
@@ -1123,7 +1151,7 @@ mod tests {
             tx.send(open.channel).unwrap();
             Ok(())
         }));
-        let (client, server) = crate::tests::pair_served(&ep);
+        let (client, server) = pair_served(&ep);
         let sender = client.open("frames", "").unwrap();
         let receiver = rx.recv().unwrap();
         let size = INITIAL_CREDIT * 2;

@@ -481,7 +481,7 @@ pub(super) unsafe fn compile_reachable_in(up: *mut Unit, roots: Vec<u32>, seeds:
                 continue;
             }
             let f = &(&*up).fns[id as usize];
-            if f.compiled || f.building || f.inflight || matches!(f.key, FnKey::Ctfe(_)) || crate::sandbox::is_sandboxed_slot(&*up, id) {
+            if f.compiled || f.building || f.inflight.load(std::sync::atomic::Ordering::Acquire) || matches!(f.key, FnKey::Ctfe(_)) || crate::sandbox::is_sandboxed_slot(&*up, id) {
                 continue;
             }
             wave.push(id);

@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
-pub(crate) fn wall_ms() -> u64 {
+#[doc(hidden)]
+pub fn wall_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 

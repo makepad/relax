@@ -21,14 +21,26 @@ pub fn paths(pid: u32) -> (PathBuf, PathBuf) {
 /// (0700, made by the first endpoint that listens). A phone's app writes only in its own temp
 /// dir, and that one is short. This crate's own tests use [`test_root`] instead.
 pub fn socket_dir() -> PathBuf {
-    #[cfg(not(test))]
-    {
+    if using_test_root() {
+        test_root()
+    } else {
         user_socket_dir()
     }
-    #[cfg(test)]
-    {
-        test_root()
-    }
+}
+
+/// Whether this process's sockets and registry are the tests' ([`test_root`]): this crate's own
+/// tests from the start, makepad-remote's once they ask ([`use_test_root`]).
+static USE_TEST_ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
+
+/// Moves this process's sockets and registry to [`test_root`]: for makepad-remote's unit tests,
+/// which build this crate without `cfg(test)`.
+#[doc(hidden)]
+pub fn use_test_root() {
+    USE_TEST_ROOT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn using_test_root() -> bool {
+    USE_TEST_ROOT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`socket_dir`] of every process of this user.
@@ -48,8 +60,8 @@ pub(crate) fn user_socket_dir() -> PathBuf {
 /// a live JIT runs is that JIT's process, and the JIT serves its own inspect endpoint there under
 /// the same pid: the tests' endpoint replaced its socket and discovery file, devhub's questions to
 /// the session reached the tests' fixture, and the run never went idle (11-11).
-#[cfg(test)]
-pub(crate) fn test_root() -> PathBuf {
+#[doc(hidden)]
+pub fn test_root() -> PathBuf {
     let root = user_socket_dir().join("tests");
     #[cfg(unix)]
     let _ = imp::make_own(&user_socket_dir()).and_then(|()| imp::make_own(&root));
@@ -420,7 +432,7 @@ mod imp {
             crate::cmd::wall_ms()
         );
         let _ = std::fs::remove_file(path);
-        makepad_network::tls::write_private(path, info.as_bytes())
+        crate::os::write_private(path, info.as_bytes())
     }
 
     /// The loopback address and token a [`listen_at`] file at `path` names.

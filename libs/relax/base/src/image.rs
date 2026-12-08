@@ -85,7 +85,7 @@ unsafe impl Pod for crate::ast::BlockAttrsRow {}
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RFI1");
 /// bump when a section's meaning changes (layouts are covered by the codegen identity: relax-base is in it)
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 20;
 
 const HEAD: usize = 16;
 const ENTRY: usize = 24;

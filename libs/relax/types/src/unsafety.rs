@@ -72,7 +72,7 @@ fn check_body_errors(prog: &Program, tcx: &Tcx, body: &Body) -> Vec<String> {
     let ast = &pf.ast;
     let sig = tcx.fn_sig(prog, body.def);
     let ctx = match sig {
-        Some(s) if s.header.safety == Safety::Unsafe && !s.safe_target_features => Ctx::UnsafeFn,
+        Some(s) if s.header.safety == Safety::Unsafe && !s.safe_target_features() => Ctx::UnsafeFn,
         _ => Ctx::Safe,
     };
     let mut v = V {
@@ -81,7 +81,7 @@ fn check_body_errors(prog: &Program, tcx: &Tcx, body: &Body) -> Vec<String> {
         op_in_unsafe_fn_allowed: lint::level(prog, body.def, &lint::UNSAFE_OP_IN_UNSAFE_FN) == Level::Allow,
         call_hi: 0,
         unused_unsafe_allowed: lint::level(prog, body.def, &lint::UNUSED_UNSAFE) == Level::Allow,
-        body_features: sig.map_or(Vec::new(), |s| s.target_features.iter().map(|f| f.name).collect()),
+        body_features: sig.map_or(Vec::new(), |s| s.target_features().iter().map(|f| f.name).collect()),
         errors: Vec::new(), unused: Vec::new(),
     };
     match ast.item(d.item).kind {
@@ -165,7 +165,7 @@ impl V<'_> {
         let def = self.prog.def(d);
         let parent = self.prog.def(def.parent);
         if parent.kind == DefKind::Impl {
-            if let Some(&t) = self.tcx.impl_self.get(&def.parent) {
+            if let Some(t) = self.tcx.impl_self(self.prog, def.parent) {
                 let s = crate::typeck::ty_to_string(false, self.prog, self.tcx, t);
                 return format!("{}::{}", s, self.prog.syms.str(def.name));
             }
@@ -229,9 +229,9 @@ impl V<'_> {
 
     fn call_def(&mut self, pos: u32, d: DefId) {
         let Some(sig) = self.tcx.fn_sig(self.prog, d) else { return };
-        if sig.header.safety == Safety::Unsafe && !sig.safe_target_features {
+        if sig.header.safety == Safety::Unsafe && !sig.safe_target_features() {
             self.requires_unsafe(pos, Op::CallToUnsafeFunction(Some(d)));
-        } else if !sig.target_features.iter().all(|f| self.body_features.contains(&f.name)) {
+        } else if !sig.target_features().iter().all(|f| self.body_features.contains(&f.name)) {
             self.requires_unsafe(pos, Op::CallToFunctionWith(d));
         }
     }
@@ -587,7 +587,7 @@ impl V<'_> {
         if !self.path_is_static_mut(recv) { return; }
         let Some(m) = self.body.methods.get(&e.0) else { return };
         let Some(sig) = self.tcx.fn_sig(self.prog, m.def) else { return };
-        if let Some(&p) = sig.params.first() {
+        if let Some(&p) = sig.params(&self.tcx.tys).first() {
             if let TyKind::Ref(mutable, _, _) = self.tcx.tys.kind(p) {
                 self.static_mut_ref_lint(self.ast.expr(e).lo, *mutable);
             }
@@ -663,7 +663,7 @@ pub fn impl_errors(prog: &Program, tcx: &Tcx, d: DefId) -> Option<Vec<String>> {
 
 fn impl_errors_inner(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
     let mut out = check_impl(prog, tcx, d);
-    let Some(&td) = tcx.impl_trait.get(&d) else { return out };
+    let Some(td) = tcx.impl_trait(prog, d) else { return out };
     let tdef = prog.def(td);
     let tast = &prog.files[tdef.file as usize].ast;
     let ItemKind::Trait(tr) = tast.item(tdef.item).kind else { return out };
@@ -701,7 +701,7 @@ pub fn check_impl(prog: &Program, tcx: &Tcx, d: DefId) -> Vec<String> {
         if imp.unsafe_ { err(path.lo, "E0198: negative impls cannot be unsafe".into()); }
         return out;
     }
-    let Some(&td) = tcx.impl_trait.get(&d) else { return out };
+    let Some(td) = tcx.impl_trait(prog, d) else { return out };
     let tdef = prog.def(td);
     let tast = &prog.files[tdef.file as usize].ast;
     let ItemKind::Trait(tr) = tast.item(tdef.item).kind else { return out };

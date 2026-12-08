@@ -225,6 +225,10 @@ pub const kCGEventSourceStateID: u32 = 45;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    #[cfg(target_os = "macos")]
+    pub fn CGPreflightScreenCaptureAccess() -> bool;
+    #[cfg(target_os = "macos")]
+    pub fn CGRequestScreenCaptureAccess() -> bool;
     pub fn CGEventSourceCreate(state_id: u32) -> ObjcId;
     pub fn CGEventSetIntegerValueField(event: ObjcId, field: u32, value: u64);
     pub fn CGEventGetIntegerValueField(event: ObjcId, field: u32) -> i64;
@@ -253,6 +257,14 @@ extern "C" {
     ) -> ObjcId;
     pub fn CGMainDisplayID() -> u32;
     pub fn CGDisplayPixelsHigh(display: u32) -> u64;
+    #[cfg(target_os = "macos")]
+    pub fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+    #[cfg(target_os = "macos")]
+    pub fn CGDisplayModeGetWidth(mode: *mut c_void) -> usize;
+    #[cfg(target_os = "macos")]
+    pub fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+    #[cfg(target_os = "macos")]
+    pub fn CGDisplayModeRelease(mode: *mut c_void);
     /// Pointer lock (FPS mouse capture): 0 freezes the hardware cursor
     /// while NSEvent deltaX/deltaY keep flowing; nonzero restores normal
     /// cursor-follows-mouse behaviour. boolean_t is a 32-BIT int — declared
@@ -525,6 +537,17 @@ extern "C" {
     ) -> OSStatus;
 
     pub fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVImageBufferRef;
+    pub fn CMSampleBufferGetNumSamples(sbuf: CMSampleBufferRef) -> isize;
+    pub fn CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sbuf: CMSampleBufferRef,
+        size_needed: *mut usize,
+        list: *mut AudioBufferList,
+        size: usize,
+        structure_allocator: CFAllocatorRef,
+        block_allocator: CFAllocatorRef,
+        flags: u32,
+        block: *mut CMBlockBufferRef,
+    ) -> OSStatus;
     /// The codec's own sample-description extensions — for HEVC this is where
     /// the ready-made `hvcC` atom lives, which an mp4 needs verbatim.
     pub fn CMFormatDescriptionGetExtension(
@@ -2018,6 +2041,7 @@ extern "C" {
     pub static SCContentFilter: ObjcId;
     pub static SCStreamConfiguration: ObjcId;
     pub static SCStream: ObjcId;
+    pub static SCStreamFrameInfoStatus: ObjcId;
 }
 
 #[link(name = "GameController", kind = "framework")]

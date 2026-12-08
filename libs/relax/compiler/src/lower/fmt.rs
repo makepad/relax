@@ -16,7 +16,7 @@ impl<'a> Lcx<'a> {
             let prog = &self.u.prog;
             let krate = prog.file_crate[self.b.file as usize];
             let on = crate::cfg::eval_tokens(prog.src(self.b.file), m.toks.lo as usize, m.toks.hi as usize, &prog.crates[krate as usize].cfg);
-            return Val::L(vec![self.iconst(on as i64)]);
+            return Val::L(SmallVRegs::single(self.iconst(on as i64)));
         }
         if m.args == NO_MAC_ARGS {
             return self.unit();
@@ -168,7 +168,7 @@ impl<'a> Lcx<'a> {
                 self.goto(join);
                 self.switch(join);
                 let _ = t;
-                Val::L(vec![res])
+                Val::L(SmallVRegs::single(res))
             }
             _ => self.unit(),
         }
