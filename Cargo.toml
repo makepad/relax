@@ -11,6 +11,7 @@ members = [
     "libs/relax/compiler",
     "libs/relax/inspect",
     "libs/relax/native_macros",
+    "libs/relax/pool_wire",
     "libs/relax_api",
     "libs/relax_api/macro",
     "libs/relax_api/macro_impl",
@@ -37,6 +38,7 @@ relax-inspect = { path = "libs/relax/inspect", version = "0.1.0" }
 relax-front = { path = "libs/relax/front", version = "0.1.0" }
 relax-light-http = { path = "tools/run/light_http", version = "0.1.0" }
 relax-native-macros = { path = "libs/relax/native_macros", version = "0.1.0" }
+relax-pool-wire = { path = "libs/relax/pool_wire", version = "0.1.0" }
 relax-session = { path = "libs/relax/session", version = "0.1.0" }
 relax-types = { path = "libs/relax/types", version = "0.1.0" }
 makepad-remote = { path = "libs/remote", version = "0.1.0" }
@@ -85,4 +87,6 @@ incremental = false
 [profile.release.package.relax-session]
 incremental = false
 [profile.release.package.relax-native-macros]
+incremental = false
+[profile.release.package.relax-pool-wire]
 incremental = false

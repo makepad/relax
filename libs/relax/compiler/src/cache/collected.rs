@@ -69,8 +69,10 @@ const FILE_CHUNK: usize = 64;
 /// What restores the files of a collected image: the crates' front stores, the certified index
 /// snapshot that locates each file's entries in them, and the folder of the run stores.
 struct FileRestore<'a> {
+    certified_roots: &'a [PathBuf],
     stores: &'a [Arc<Store>],
     indexes: Option<&'a MappedIndexes>,
+    defer_parts: bool,
     /// the sink the restored files report to
     sink: Option<Arc<dyn crate::parser::ImageSink>>,
     dir: &'a std::path::Path,
@@ -112,14 +114,23 @@ impl FileRestore<'_> {
         };
         let (loc, img) = front_file_entry_in(batch, store, main, store.index.get(main)?.key)?;
         lap(0);
-        let mut pf = crate::front::restore_certified(meta, img)?;
+        let mut pf = match self.indexes.and_then(|ix| ix.directories.get(f)).filter(|dir| dir.is_valid()) {
+            Some(dir) => crate::front::restore_from_dir(meta, img, dir, self.certified_roots)?,
+            None => crate::front::restore_certified_with_tree(meta, img, self.certified_roots)?,
+        };
         pf.image = Some(loc);
         pf.sink = self.sink.clone();
         lap(1);
         if let Some(i) = part {
-            let (loc, img) = front_file_entry_in(batch, store, i, store.index.get(i)?.key)?;
-            if !crate::front::apply_part(&meta.path, &mut pf, img, cfg, true) { return None; }
-            pf.part.get_mut()?.image = Some(loc);
+            // Only a collected index pins the main and part entries together.
+            // Legacy, verification and unindexed restores keep their eager checks.
+            if self.defer_parts && self.indexes.is_some_and(|ix| f < ix.files.len()) {
+                if !front_run::defer_part(&mut pf, store, i) { return None; }
+            } else {
+                let (loc, img) = front_file_entry_in(batch, store, i, store.index.get(i)?.key)?;
+                if !crate::front::apply_part(&meta.path, &mut pf, img, cfg, true) { return None; }
+                pf.part.get_mut()?.image = Some(loc);
+            }
         }
         lap(2);
         Some(pf)
@@ -249,11 +260,11 @@ fn fingerprint_refusal(graph: &crate::crate_image::GraphHead, recipe: &[crate::p
 /// version of some crate (run.rs: a check restores that image's prefix instead).
 pub(crate) const GRAPH_MOVED_ON: &str = "certificate mismatch (the crate graph changed since the image)";
 
-/// The collected program's key, scoped to the build, target, recipe and worktree.
+/// The collected program's key, scoped to the build, front layout, target, recipe and worktree.
 fn key(identity: u128) -> u128 {
     let mut h = Sip128::new();
-    h.str("collected-graph-v2");
-    h.u128(crate::codegen_id::id()); h.str(&crate::codegen_id::target_tag()); h.u128(identity);
+    h.str("collected-graph-v3");
+    h.u128(crate::codegen_id::id()); h.u128(crate::codegen_id::front_id()); h.str(&crate::codegen_id::target_tag()); h.u128(identity);
     // the worktree: payloads still hold its absolute paths (Target B removes this per payload)
     h.u128(crate::dirs::anchors_key());
     h.finish128()
@@ -278,7 +289,7 @@ pub(super) struct CollectedBoot<'p> {
     program: Arc<crate::image::Writer<'p>>,
     types: Arc<crate::image::Writer<'p>>,
     definitions: Arc<crate::image::Writer<'static>>,
-    files: Vec<(u32, String, u128)>,
+    files: Vec<(u32, String, u128, u32)>,
     interfaces: Vec<MappedKey>,
     check_extras: Vec<u8>,
 }
@@ -360,7 +371,7 @@ impl FrontImages {
             let c = &pre[i];
             let path = self.dir.join(front_store_name(&c.cfg.session.options, &c.name, graph.crates[i].1));
             let store = opened.and_then(|stores| stores.get(i)).filter(|s| s.path == path).cloned()
-                .or_else(|| Store::open(&path).map(Arc::new));
+                .or_else(|| legacy_mapped(Store::open(&path)).map(Arc::new));
             let mut ledger = None;
             let selection = (|| {
                 let store = store.as_ref().ok_or("store")?;
@@ -560,6 +571,12 @@ impl FrontImages {
     /// The program and type context restored from the collected image of `pre`'s graph. Err:
     /// which check refused it (the settle rebuild's deferral line and the boot's trace name it).
     pub fn restore_collected(&self, session: &Arc<crate::Session>, pre: &[crate::preload::PreCrate]) -> Result<(Program, Tcx, Option<CollectedCache>), String> {
+        self.restore_collected_with_progress(session, pre, &|_| {})
+    }
+
+    pub fn restore_collected_with_progress(
+        &self, session: &Arc<crate::Session>, pre: &[crate::preload::PreCrate], on_phase: &(dyn Fn(&str) + Sync),
+    ) -> Result<(Program, Tcx, Option<CollectedCache>), String> {
         let _profile = crate::load_profile::span(session.runtime.profile, "front-collected-restore", "main");
         // This handoff is scoped to one immutable load, never a later edit.
         self.pending_plan.lock().unwrap().take();
@@ -628,14 +645,14 @@ impl FrontImages {
         let (rpre, common) = base.as_ref().map_or((pre, pre.len()), |(p, n)| (p.as_slice(), *n));
         phase("validated");
         why = "collected store missing or unreadable";
-        let st = Arc::new(Store::open(&path(&self.dir, graph.identity))?);
+        let st = Arc::new(legacy_mapped(Store::open(&path(&self.dir, graph.identity)))?);
         // Like a front image: structure only here (bounds; the image reader checks every
         // section), the payload proven by Store::get_at (its epoch, or a check at its first
         // read), so a warm boot reads only the pages of the tables it uses, not the whole image.
         why = "no collected entry in its store";
         let at = st.index.binary_search_by(|e| { let k = e.key; k.cmp(&key(graph.identity)) }).ok()?;
         why = "collected entry unreadable";
-        let (kind, bytes) = st.get_mapped_at(at, key(graph.identity))?;
+        let (kind, bytes) = legacy_read(st.get_mapped_at(at, key(graph.identity)))?;
         why = "collected entry of another kind";
         if kind != KIND_COLLECTED { return None; }
         pin_front(&st);
@@ -679,6 +696,7 @@ impl FrontImages {
         phase("mapped");
         let options = crate::crate_image::parse_options(&session.options);
         // the image's files are in the stores of the crate versions it holds
+        on_phase("crate stores");
         let store_paths: Vec<PathBuf> = graph.crates.iter().zip(image_fps)
             .map(|(((name, _, _), _), fp)| self.dir.join(front_store_name_with(options, name, fp.get()))).collect();
         let stashed = self.records.lock().unwrap().take().filter(|(id, _)| *id == graph.identity).map(|(_, r)| r);
@@ -693,7 +711,7 @@ impl FrontImages {
                 why = "crate store missing or unreadable";
                 map_crates(store_paths.len(), |i| {
                     let path = &store_paths[i];
-                    opened.get(path.as_path()).map(|s| Arc::clone(s)).or_else(|| Store::open(path).map(Arc::new))
+                    opened.get(path.as_path()).map(|s| Arc::clone(s)).or_else(|| legacy_mapped(Store::open(path)).map(Arc::new))
                 }).into_iter().enumerate().map(|(i, s)| {
                     if s.is_none() { detail = graph.crates[i].0.0.clone(); }
                     s
@@ -731,9 +749,12 @@ impl FrontImages {
             }
         }
         phase("crate stores");
+        on_phase("Program");
         why = "Program";
         // (the run stores the files' references name: each opened once per thread that restores)
-        let files = FileRestore { stores: &stores, indexes: indexes.as_ref(), sink: self.sink(), dir: &self.dir, timed: crate::preload::trace() };
+        let certified_roots = if validated && whole { self.certified_roots(graph) } else { &[] };
+        let defer_parts = validated && whole && PoolBackendMode::selected() == PoolBackendMode::PoolV2 && !crate::front::verify();
+        let files = FileRestore { certified_roots, defer_parts, stores: &stores, indexes: indexes.as_ref(), sink: self.sink(), dir: &self.dir, timed: crate::preload::trace() };
         let mut restored_files = RestoredFiles::default();
         let prog = Program::restore_collected_batch(session, program, rpre, |crates, metas| {
             restored_files = files.all(crates, metas, PARALLEL_FILES);
@@ -761,9 +782,11 @@ impl FrontImages {
             detail = prog.syms.str(c.0.name).to_string();
             return None;
         }
+        on_phase("Tcx");
         why = "type context (Tcx)";
         let mut tcx = Tcx::restore_collected(types, prog.files.len(), prog.crates.len(), prog.ptr_bytes)?;
         phase("Tcx");
+        on_phase("prefix records");
         if let Some(plan) = plan.as_deref() {
             why = "demand selection";
             phase("prefix records");
@@ -819,6 +842,7 @@ impl FrontImages {
         detail.clear();
         phase("ledger replayed");
         prog.front_graph = Some(GraphRecipe { base: base.is_some().then_some(graph.identity), ..self.recipe(pre) });
+        on_phase("definitions");
         let image_defs = prog.defs.len();
         let mut kept = None;
         if prefix != pre.len() {
@@ -864,10 +888,13 @@ impl FrontImages {
             front_ledgers_verified: vec![true; prefix],
         });
         phase("demand contexts");
+        jit_obs().inc_crates_visited(graph.crates.len() as u64);
+        jit_obs().inc_crates_deserialized(prog.crates.len() as u64);
         drop(cert);
         self.end_load();
         // the graph store this restore's graph replaced, which no run reads any more, goes now:
-        // a check that restores everything ends before the cache opens (Cache::open_collected)
+        // a check that restores everything ends before the cache opens (Cache::open_collected).
+        // A hydration owes it instead
         if mode_from_env(&session.options) == Some(Mode::On) { retire_idle_graphs(&self.dir); }
         phase("restored");
         self.clean_prefix.store(clean, std::sync::atomic::Ordering::Relaxed);
@@ -944,10 +971,22 @@ impl CollectedInputs {
     /// image is committed, the frozen boot snapshot when the run has one, else the program
     /// captured now. The image owns its arrays: its store write needs no lock.
     pub(crate) fn encode_record(&self, prog: &Program, tcx: &Tcx, stop: &dyn Fn() -> bool) -> CollectedRecord<'static> {
+        self.encoder().encode_as(prog, tcx, stop, false, |boot| boot.into_owned(stop))
+    }
+
+    fn encoder(&self) -> Encoder<'_> {
         Encoder { mode: self.mode, dir: &self.dir, fps: &self.fps, iface_plain: &self.iface_plain,
             crate_path: &self.crate_path, crate_ident: &self.crate_ident, boot: self.boot.as_ref(), boot_types: self.boot_types.as_ref(), committed: self.committed,
             mapped: self.mapped.as_ref().map(|(m, n)| (m, *n)), recipe: None }
-            .encode_as(prog, tcx, stop, false, |boot| boot.into_owned(stop))
+    }
+
+    /// Keep a runtime addition out of the boot image. Capture under a worker's
+    /// front read, then move the owned image into the cache at publication.
+    pub(crate) fn freeze_boot(&self, prog: &Program, tcx: &Tcx) -> impl FnOnce(&mut Cache) {
+        let boot = self.encoder().capture_boot(prog, tcx, &|| false, &mut "recipe").and_then(|b| b.into_owned(&|| false));
+        move |cache| {
+            if !cache.collected_committed && cache.collected_boot.is_none() { cache.collected_boot = boot; }
+        }
     }
 
     /// The crate count a record of these inputs covers (verbose).
@@ -1016,17 +1055,21 @@ impl CollectedInputs {
     /// the boot's (the crate identities: definition keys are the ones it computes). Under the
     /// caller's front read.
     pub(crate) fn with_added(&self, prog: &Program, pre: &[crate::preload::PreCrate], boot: usize) -> Result<CollectedInputs, String> {
-        if self.fps.len() != boot || self.iface_plain.len() != boot || self.crate_path.len() != boot || pre.len() != prog.crates.len() || boot > pre.len() {
+        // A domain's registration extends the open cache over its crates (Cache::extend_crates):
+        // the boot's crates lead its tables, and only that prefix is taken as the boot's. The
+        // crate identities stay whole: a fresh open over the grown program makes the same ones.
+        if self.fps.len() < boot || self.iface_plain.len() < boot || self.crate_path.len() < boot
+            || pre.len() != prog.crates.len() || boot > pre.len() {
             return Err("the cache does not describe the boot's crates".into());
         }
-        let fps = crate::stable::crate_fingerprints_from(prog, &self.fps);
+        let fps = crate::stable::crate_fingerprints_from(prog, &self.fps[..boot]);
         let want: Vec<usize> = (0..prog.files.len()).filter(|&f| prog.file_crate.get(f).is_some_and(|&k| k as usize >= boot)).collect();
         let mut digests = vec![None; prog.files.len()];
         super::items::file_digests_of(prog, &want, &mut digests);
-        let iface_plain = super::items::crate_ifaces_from(prog, &fps, &digests, &self.iface_plain);
+        let iface_plain = super::items::crate_ifaces_from(prog, &fps, &digests, &self.iface_plain[..boot]);
         let recipe = GraphRecipe::new(pre);
         let fps = record_added_crates(prog, &self.dir, &GraphRecipe::new(&pre[..boot]), &recipe, &fps)?;
-        let crate_path = self.crate_path.iter().cloned().chain((boot..pre.len())
+        let crate_path = self.crate_path[..boot].iter().cloned().chain((boot..pre.len())
             .map(|ci| self.dir.join(front_store_name(&prog.session.options, &pre[ci].name, fps[ci])))).collect();
         Ok(CollectedInputs { mode: self.mode, dir: self.dir.clone(), fps, iface_plain, crate_path, crate_ident: self.crate_ident.clone(),
             mapped: self.mapped.clone(), recipe: Some(recipe), boot: None, boot_types: None, committed: false })
@@ -1038,6 +1081,11 @@ impl Cache {
         CollectedInputs { mode: self.mode, dir: self.dir.clone(), fps: self.fps.clone(), iface_plain: self.iface_plain.clone(),
             crate_path: self.crate_path.clone(), crate_ident: self.crate_ident.clone(),
             mapped: self.mapped_definitions.clone().map(|m| (m, self.crate_defs_n)), recipe: None, boot: None, boot_types: None, committed: false }
+    }
+
+    pub(crate) fn boot_inputs(&self) -> Option<CollectedInputs> {
+        (!self.collected_committed && self.collected_boot.is_none() && self.mode != Mode::ReadOnly)
+            .then(|| self.collected_record_inputs())
     }
 
     /// `collected_inputs` with the run's record state (its frozen boot snapshot, its commit), for
@@ -1107,6 +1155,17 @@ impl Cache {
         self.mapped_definitions = Some(mapped);
         self.crate_defs_n = prog.defs.len();
         true
+    }
+
+    /// Seal a target-only unit before checking bodies can extend its tables.
+    /// Its own cache slot must stay empty for target snapshot generation.
+    pub fn record_target_front(unit: &Unit, root: PathBuf, manifest_root: u32) -> Result<(), String> {
+        if !unit.cache_target_only || unit.cache.is_some() || !unit.prog.record_front
+            || crate::codegen_id::front_id() != crate::codegen_id::FRONT_ID_FULL {
+            return Err("target front requires a fresh, layout-compatible cache-only unit".into());
+        }
+        let mut cache = Self::open_in_collected_with_manifest(unit, Mode::On, root, None, manifest_root)?;
+        cache.record_collected_checked(&unit.prog, &unit.tcx)
     }
 
     /// Called with compilation quiescent. Never performs collection or forces a lazy query.
@@ -1184,7 +1243,7 @@ impl Encoder<'_> {
         let interfaces = self.iface_plain.iter().map(|&k| MappedKey::new(k)).collect();
         let files = prog.files.iter().enumerate().map(|(f, file)| {
             let path = prog.file_paths.get(f)?;
-            Some((*prog.file_crate.get(f)?, path.clone(), file.source_hash(path)))
+            Some((*prog.file_crate.get(f)?, path.clone(), file.source_hash(path), file.src_len))
         }).collect::<Option<Vec<_>>>()?;
         let check_extras = prog.boot_check_extras.get().filter(|v| v.len() == prog.crates.len())
             .map(crate::crate_image::encode).unwrap_or_default();
@@ -1234,9 +1293,12 @@ impl Encoder<'_> {
         let frozen = self.boot.filter(|_| !fresh);
         let recipe = frozen.map(|boot| &boot.recipe).or(self.recipe).or(prog.front_graph.as_ref()).ok_or("recipe")?;
         let graph = read_front_graph(self.dir, recipe.identity).ok_or("graph certificate")?;
+        // the recipe's crates lead the cache's tables: those an app domain added since (the
+        // cache took them on: register_for_domain) are no part of a boot frozen before them
+        let (fps, crate_path) = (self.fps.get(..recipe.crates.len()).unwrap_or(self.fps), self.crate_path.get(..recipe.crates.len()).unwrap_or(self.crate_path));
         if graph.crates.iter().map(|(key, _)| key).ne(recipe.crates.iter())
-            || graph.crates.iter().map(|(_, fp)| fp).ne(self.fps.iter()) {
-            return Err(fingerprint_refusal(&graph, &recipe.crates, self.fps));
+            || graph.crates.iter().map(|(_, fp)| fp).ne(fps.iter()) {
+            return Err(fingerprint_refusal(&graph, &recipe.crates, fps));
         }
         let captured;
         let boot: &CollectedBoot<'b> = match frozen {
@@ -1256,7 +1318,7 @@ impl Encoder<'_> {
         image.add_bytes(0, graph.fingerprint.to_le_bytes().to_vec());
         image.add_image(1, boot.program.clone()); image.add_image(2, boot.types.clone());
         image.add_image(3, boot.definitions.clone());
-        image.add_bytes(4, MappedIndexes::record(self.crate_path, &boot.files).map_err(|detail| format!("index snapshot: {detail}"))?);
+        image.add_bytes(4, MappedIndexes::record(self.dir, crate_path, &boot.files).map_err(|detail| format!("index snapshot: {detail}"))?);
         image.add_owned(5, &boot.interfaces);
         // each crate's fingerprint: a restore after the graph moved on keeps the crates it holds
         // as they are (restore_collected)
@@ -1292,18 +1354,18 @@ impl Cache {
         // (and a graph store this one replaced, which nothing reads any more, goes: retire_idle_graphs)
         let order = |written| { if let Some(dir) = dest.parent() { write_front_order(dir, &recipe); retire_idle_graphs(dir); } Ok(written) };
         let names_key = demand_stores_key(recipe.identity);
-        if let Some(current) = Store::open(&dest).filter(|s| s.matches_sum(key, KIND_COLLECTED, len, sum)) {
+        if let Some(current) = legacy_mapped(Store::open(&dest)).filter(|s| s.matches_sum(key, KIND_COLLECTED, len, sum)) {
             if current.get(names_key).is_some_and(|(kind, bytes)|
                 kind == KIND_DEMAND_STORES && bytes.as_ref() == stores.as_bytes()) {
                 return order(written);
             }
         } else {
-            crate::store::append(&dest, vec![CollectedEntry { key, payload: &payload, stop }], true)
+            legacy_written(crate::store::append(&dest, vec![CollectedEntry { key, payload: &payload, stop }], true))
                 .map_err(|e| format!("store::append: {e}"))?;
         }
         // A retry also repairs a missing list when the image itself was already committed.
         let named = NewEntry { key: names_key, kind: KIND_DEMAND_STORES, payload: stores.into_bytes() };
-        crate::store::append(&dest, vec![named], false).map_err(|e| format!("store::append: {e}"))?;
+        legacy_written(crate::store::append(&dest, vec![named], false)).map_err(|e| format!("store::append: {e}"))?;
         if let Some(n) = report { eprintln!("relax collected: recorded {} crates", n); }
         order(written)
     }
@@ -1316,11 +1378,11 @@ impl Cache {
     /// written (or unreadable), nothing was changed.
     pub(crate) fn adopt_collected(&self, prog: &mut Program, tcx: &mut Tcx, written: &CollectedWritten,
         retired: &mut Vec<Box<dyn Send>>, mut note: impl FnMut(&'static str, crate::collected::Adopt)) -> Option<()> {
-        let st = Arc::new(Store::open(&written.dest)?);
+        let st = Arc::new(legacy_mapped(Store::open(&written.dest))?);
         let at = st.index.binary_search_by(|e| { let k = e.key; k.cmp(&written.key) }).ok()?;
         let ix = st.index[at];
         if { ix.len } != written.len || { ix.sum } != written.sum || { ix.kind } != KIND_COLLECTED { return None; }
-        let (_, bytes) = st.get_mapped_at(at, written.key)?;
+        let (_, bytes) = legacy_read(st.get_mapped_at(at, written.key))?;
         // the mapping is pinned for the rest of the process: the tables point into it
         pin_front(&st);
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
@@ -1518,16 +1580,17 @@ pub(super) struct MappedIndexes {
     keys: &'static [MappedKey],
     locations: &'static [Location],
     files: &'static [FileLocation],
+    directories: &'static [crate::front::FileDir],
 }
 impl MappedIndexes {
-    fn record(paths: &[PathBuf], files: &[(u32, String, u128)]) -> Result<Vec<u8>, String> {
+    fn record(dir: &std::path::Path, paths: &[PathBuf], files: &[(u32, String, u128, u32)]) -> Result<Vec<u8>, String> {
         let mut image = crate::image::Writer::default();
         let mut metadata = Vec::new();
         let mut entries = std::collections::BTreeMap::new();
         let mut opened = Vec::with_capacity(paths.len());
         paths.len().put(&mut metadata);
         for (si, path) in paths.iter().enumerate() {
-            let store = Store::open(path).ok_or_else(|| format!("store open failed: {}", path.display()))?;
+            let store = legacy_mapped(Store::open(path)).ok_or_else(|| format!("store open failed: {}", path.display()))?;
             if !store.is_active_slot() { return Err(format!("inactive slot: {}", path.display())); }
             path.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("invalid store name: {}", path.display()))?.to_string().put(&mut metadata);
             store.generation.put(&mut metadata);
@@ -1537,26 +1600,35 @@ impl MappedIndexes {
                     entries.insert(e.key, Location { store: si as u32, entry: ei as u32 });
                 }
             }
-            opened.push(store);
+            opened.push(Arc::new(store));
         }
         let (keys, locations): (Vec<_>, Vec<_>) = entries.into_iter().map(|(k, loc)| (MappedKey::new(k), loc)).unzip();
         let find = |store: &Store, key: u128| store.index.binary_search_by_key(&key, |e| e.key).ok()
             .filter(|&i| store.index[i].logical_kind() == KIND_FRONT_REF).map(|i| i as u32);
-        let files = files.iter().map(|(krate, path, hash)| {
+        let mut batch = front_run::ResolveBatch::new(dir);
+        let mut file_locations = Vec::with_capacity(files.len());
+        let mut directories = Vec::with_capacity(files.len());
+        for (krate, path, hash, src_len) in files {
             let store = opened.get(*krate as usize).ok_or_else(|| format!("missing store for crate {krate} (file {path})"))?;
-            Ok(FileLocation { main: find(store, Cache::front_key(path, *hash))
-                .ok_or_else(|| format!("missing KIND_FRONT_REF for crate {krate} file {path}"))?,
-                part: find(store, Cache::front_part_key(path, *hash)).unwrap_or(u32::MAX) })
-        }).collect::<Result<Vec<_>, String>>()?;
+            let key = Cache::front_key(path, *hash);
+            let main = find(store, key).ok_or_else(|| format!("missing KIND_FRONT_REF for crate {krate} file {path}"))?;
+            let directory = front_file_entry_in(&mut batch, store, main as usize, key)
+                .and_then(|(_, img)| crate::front::extract_file_dir(path, *hash, img))
+                .filter(|dir| dir.accepts_src_len(*src_len))
+                .unwrap_or_else(crate::front::FileDir::fallback);
+            directories.push(directory);
+            file_locations.push(FileLocation { main, part: find(store, Cache::front_part_key(path, *hash)).unwrap_or(u32::MAX) });
+        }
         image.add_bytes(paths.len() as u32, metadata);
         image.add_owned(paths.len() as u32 + 1, &keys);
         image.add_owned(paths.len() as u32 + 2, &locations);
-        image.add_owned(paths.len() as u32 + 3, &files);
+        image.add_owned(paths.len() as u32 + 3, &file_locations);
+        image.add_owned(paths.len() as u32 + 4, &directories);
         Ok(image.finish())
     }
     fn read(bytes: &'static [u8], dir: &std::path::Path, opened: &FxHashMap<&std::path::Path, &Arc<Store>>) -> Option<Self> {
         let image = crate::image::Reader::new(bytes)?;
-        let n = image.len().checked_sub(4)?;
+        let n = image.len().checked_sub(5)?;
         let mut r = crate::crate_image::Decode::new(image.bytes(n, n as u32)?);
         if usize::get(&mut r)? != n { return None; }
         let mut expected = Vec::with_capacity(n);
@@ -1568,13 +1640,14 @@ impl MappedIndexes {
         let keys: &[MappedKey] = image.slice(n + 1, n as u32 + 1)?;
         let locations: &[Location] = image.slice(n + 2, n as u32 + 2)?;
         let files: &[FileLocation] = image.slice(n + 3, n as u32 + 3)?;
-        if !r.bytes.is_empty() || keys.len() != locations.len() { return None; }
+        let directories = image.slice(n + 4, n as u32 + 4)?;
+        if !r.bytes.is_empty() || keys.len() != locations.len() || files.len() != directories.len() { return None; }
         let stores = map_crates(n, |i| {
             let (path, generation, index) = &expected[i];
             opened.get(path.as_path()).filter(|s| s.is_certified_match(path, index, *generation))
                 .map(|s| Arc::clone(s)).or_else(|| Store::open_certified(path, index, *generation).map(Arc::new))
         }).into_iter().collect::<Option<_>>()?;
-        Some(Self { stores, keys, locations, files })
+        Some(Self { stores, keys, locations, files, directories })
     }
     pub(super) fn get(&self, key: u128) -> Option<(u32, u32)> {
         let loc = self.locations.get(find_key(self.keys, key)?)?;
@@ -1736,6 +1809,128 @@ mod tests {
     }
 
     #[test]
+    fn deferred_part_first_demand_and_checked_fallbacks() {
+        isolated_test!(deferred_part_first_demand_and_checked_fallbacks);
+        use crate::parser::{ImageLoc, LAZY_PARSED};
+        use crate::front::{PART_DEMANDS, PART_FALLBACKS, PARTS_MAPPED};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = std::env::temp_dir().join(format!("relax-deferred-{}", pack::nonce()));
+        pack::ensure_private_dir(&dir).unwrap();
+        let owner = dir.join("sample-0000000000000001.rcs");
+        let sess = Arc::new(crate::Session::default());
+        let cfg = crate::cfg::CfgSet::host(&sess, &[]);
+        let path = "sample.rs";
+        let parse = |src: &[u8]| {
+            let ctx = crate::builtins::FileCtx::new("sample", path, "sample", &cfg);
+            let scope = crate::macros::MacroScope::new(Arc::new(crate::macros::MacroTable::default()));
+            let (mut f, used) = crate::parser::parse_owned_ctx(&sess, src.to_vec(), None, 2021, Some(scope),
+                "sample", Some(std::rc::Rc::new(ctx)), true).unwrap();
+            let prep = crate::program::prepare_file(&mut f, &cfg);
+            let meta = crate::crate_image::file_meta(path, "sample", &f, &used.unwrap(), &prep, false);
+            (f, meta)
+        };
+        let (fresh, meta) = parse(b"fn a() { let f = |x| x + 1; f(5); } fn b() { let g = || line!(); g(); }");
+        let hash = fresh.source_hash(path);
+        let main = Cache::front_key(path, hash);
+        let part = Cache::front_part_key(path, hash);
+        let write = |base, bytes: &[u8]| {
+            let run = crate::store::RunStore::create(&dir, "front_run", 2).unwrap();
+            let crate::store::Appended::Done(key, _) = run.append(base, KIND_FRONT, bytes.len(), &|out| out.write_all(bytes))
+                else { panic!("append image") };
+            run.commit().unwrap();
+            ImageLoc { store: run.name.clone(), key }
+        };
+        let main_loc = write(main, &crate::front::encode(&fresh));
+        let fp = fresh.part(&cfg).unwrap();
+        assert_eq!(fp.bodies.len(), 2);
+        assert!(!fp.exp_map.is_empty());
+        let bytes = crate::front::encode_part(&fresh).unwrap();
+        let record = |loc: &ImageLoc| {
+            let entries = [(main, &main_loc), (part, loc)].map(|(key, loc)| NewEntry {
+                key, kind: KIND_FRONT_REF, payload: front_run::encode_ref(loc),
+            });
+            crate::store::append(&owner, entries.into(), true).unwrap();
+            let ix = MappedIndexes::record(&dir, std::slice::from_ref(&owner), &[(0, path.into(), hash, fresh.src_len)]).unwrap();
+            MappedIndexes::read(ix.leak(), &dir, &FxHashMap::default()).unwrap()
+        };
+        let restore = |ix: &MappedIndexes, defer_parts| {
+            let files = FileRestore { certified_roots: &[], stores: &ix.stores, indexes: Some(ix), defer_parts, sink: None, dir: &dir, timed: false };
+            let mut meta = crate::crate_image::decode(&meta).unwrap();
+            files.one(&mut front_run::ResolveBatch::new(&dir), 0, 0, &cfg, &mut meta, &mut Default::default()).unwrap()
+        };
+        let counts = || [PART_DEMANDS.load(Relaxed), PARTS_MAPPED.load(Relaxed), PART_FALLBACKS.load(Relaxed),
+            LAZY_PARSED[0].load(Relaxed), LAZY_PARSED[1].load(Relaxed)];
+        let loc = write(part, &bytes);
+        let ix = record(&loc);
+        // Even the run store itself can be absent until first demand.
+        let run = dir.join(&*loc.store);
+        let held = dir.join("held");
+        std::fs::rename(&run, &held).unwrap();
+        let before = counts();
+        let warm = restore(&ix, true);
+        assert_eq!(counts(), before);
+        assert!(warm.part.get().is_none() && warm.ast.part.get().is_none());
+        std::fs::rename(&held, &run).unwrap();
+        let eager = restore(&ix, false);
+        assert_eq!(eager.part.get().unwrap().image.as_ref(), Some(&loc));
+        let before = counts();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                start.wait();
+                // Demand the later item first. The earlier closure must still get the first IDs.
+                let body = warm.lazy_body(crate::ast::ItemId(1), &cfg).unwrap().unwrap();
+                (warm.part.get().unwrap().as_ref(), warm.ast.part.get().unwrap().as_ref(), body)
+            })).collect();
+            for w in workers {
+                let (p, a, body) = w.join().unwrap();
+                assert!(std::ptr::eq(p, warm.part(&cfg).unwrap()) && std::ptr::eq(a, &**warm.ast.part.get().unwrap()));
+                assert_eq!(p.image.as_ref(), Some(&loc));
+                assert_eq!(Some(Ok(body)), fp.bodies.get(1));
+                assert_eq!(a.exprs.iter().filter(|e| matches!(e.kind(), crate::ast::ExprKind::Closure(_))).count(), 2);
+            }
+        });
+        assert_eq!(counts(), [before[0]+1, before[1]+1, before[2], before[3], before[4]]);
+        assert_eq!(warm.numbering(), eager.numbering());
+        crate::front::verify_file(&warm, &eager);
+        crate::front::verify_file(&warm, &fresh);
+
+        for fault in ["missing", "corrupt", "truncated", "generation"] {
+            let loc = write(part, &bytes);
+            let ix = record(&loc);
+            let file = restore(&ix, true);
+            let run = dir.join(&*loc.store);
+            match fault {
+                "missing" => std::fs::remove_file(run).unwrap(),
+                "corrupt" => {
+                    let mut data = std::fs::read(&run).unwrap();
+                    *data.last_mut().unwrap() ^= 1;
+                    std::fs::write(run, data).unwrap();
+                }
+                "truncated" => std::fs::OpenOptions::new().write(true).open(run).unwrap().set_len(1).unwrap(),
+                _ => crate::store::append(&owner, vec![NewEntry { key: 42, kind: KIND_FRONT, payload: vec![1] }], false).unwrap(),
+            }
+            let before = counts();
+            assert!(file.part(&cfg).unwrap().image.is_none(), "{fault}");
+            assert!(file.lazy_body(crate::ast::ItemId(0), &cfg).unwrap().is_ok());
+            assert_eq!(counts(), [before[0]+1, before[1], before[2]+1, before[3]+1, before[4]+2], "{fault}");
+            assert_eq!(file.numbering(), fresh.numbering());
+            crate::front::verify_file(&file, &fresh);
+        }
+
+        let mut retired = restore(&record(&loc), true);
+        let (mut edited, _) = parse(b"fn a() { let f = |x| x + 2; f(5); } fn b() { let g = || line!(); g(); }");
+        assert_ne!(edited.source_hash(path), hash);
+        // Even moving a stale pending cell onto the replacement cannot reuse the old pair.
+        std::mem::swap(&mut retired.part, &mut edited.part);
+        let before = counts();
+        assert!(edited.part(&cfg).unwrap().image.is_none());
+        assert_eq!(counts(), [before[0]+1, before[1], before[2]+1, before[3]+1, before[4]+2]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn mapped_definitions_small_and_bucketed_roundtrip() {
         // Use alternate buckets, with many distinct keys sharing the same high word.
         let key = |n: u128| ((n % 64) << 122) | ((n + 1) * 2);
@@ -1857,6 +2052,7 @@ mod tests {
     #[test]
     fn restore_collected_batch_restores_many_files_in_order_on_the_pool() {
         isolated_test!(restore_collected_batch_restores_many_files_in_order_on_the_pool);
+        crate::store::set_epoch(0xa1);
         // (every module file is loaded with its crate, used or not)
         let mut session = crate::Session::default();
         session.options.source_eager = true;
@@ -1920,6 +2116,9 @@ mod tests {
         let n = whole.files.len();
         assert!(n >= 2 * MODS + names.len() && n >= PARALLEL_FILES && n > 2 * FILE_CHUNK, "{n} files: more than two chunks");
         let proof = proof.expect("a whole restore gives its stores");
+        let dirs = proof.indexes.as_ref().expect("certified index snapshot").directories;
+        assert_eq!(dirs.len(), n);
+        assert!(dirs.iter().all(|dir| dir.is_valid()), "every module restores from its recorded directory");
         // the files of the same image again, one by one and on the pool
         let identity = whole.front_graph.as_ref().unwrap().identity;
         let st = Arc::new(Store::open(&path(&store, identity)).expect("the collected store"));
@@ -1930,7 +2129,7 @@ mod tests {
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
         let program = crate::image::Reader::new(bytes).unwrap().bytes(1, 1).unwrap();
         let restore = |stores: &[Arc<Store>], indexes: Option<&MappedIndexes>, parallel_from: usize| {
-            let files = FileRestore { stores, indexes, sink: None, dir: &store, timed: false };
+            let files = FileRestore { certified_roots: &[], defer_parts: false, stores, indexes, sink: None, dir: &store, timed: false };
             let mut out = RestoredFiles::default();
             let prog = Program::restore_collected_batch(sess, program, &pre, |crates, metas| {
                 out = files.all(crates, metas, parallel_from);
@@ -1971,6 +2170,19 @@ mod tests {
         }
         assert_eq!(modules, 2 * MODS);
         assert_eq!(pooled.file_paths, whole.file_paths);
+
+        {
+            let _whole = crate::store::tests::whole_file_commits();
+            crate::store::set_epoch(0xb1);
+            // A new boot has no in-memory certificate or already-open crate stores.
+            let images = FrontImages { dir: store.clone(), ..Default::default() };
+            let checks = crate::store::tests::first_read_checks();
+            assert!(images.certified(&pre), "the previous boot's graph is current");
+            let (reopened, _, proof) = images.restore_collected(sess, &pre).expect("earlier boot restores");
+            assert!(proof.is_some());
+            assert_eq!(reopened.files.len(), n);
+            assert_eq!(crate::store::tests::first_read_checks(), checks, "no suspect payload checks on the pool");
+        }
 
         // one crate's store is another's: its files are found by key (no index snapshot), and
         // the first of them is missing. No program, one by one or on the pool.
